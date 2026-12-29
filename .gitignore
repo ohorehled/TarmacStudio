@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.cache/
+output/
+reference-worldlaps/
+*.zip
+*.kn5
+.env
+.env.*
+.DS_Store

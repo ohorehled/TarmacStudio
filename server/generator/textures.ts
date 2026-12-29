@@ -1,0 +1,879 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import jpeg from 'jpeg-js';
+import { PNG } from 'pngjs';
+import { encodeDdsDXT1, encodeDdsDXT5, encodeDdsRGBA8888 } from './ddsEncoder.js';
+import { SatelliteTexture } from '../services/satellite.js';
+import { BiomeProfile } from './biomes.js';
+
+const PBR_DIR = path.resolve(process.cwd(), 'assets', 'pbr');
+
+interface RawImage {
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+}
+
+const pbrImageCache = new Map<string, RawImage | null>();
+
+function clampByte(v: number): number {
+  return v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+}
+
+function hash2d(x: number, y: number, seed: number): number {
+  let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041);
+  n = (n ^ (n >>> 13)) >>> 0;
+  n = Math.imul(n, 1274126177) >>> 0;
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+
+function valueNoise2d(x: number, y: number, period: number, seed: number): number {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  const xf = x - xi;
+  const yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf);
+  const v = yf * yf * (3 - 2 * yf);
+  const x0 = ((xi % period) + period) % period;
+  const x1 = (x0 + 1) % period;
+  const y0 = ((yi % period) + period) % period;
+  const y1 = (y0 + 1) % period;
+  const n00 = hash2d(x0, y0, seed);
+  const n10 = hash2d(x1, y0, seed);
+  const n01 = hash2d(x0, y1, seed);
+  const n11 = hash2d(x1, y1, seed);
+  return (n00 * (1 - u) + n10 * u) * (1 - v) + (n01 * (1 - u) + n11 * u) * v;
+}
+
+function fbmTileable(u: number, v: number, baseFreq: number, octaves: number, seed: number): number {
+  let total = 0, amp = 0.5, freq = baseFreq, norm = 0;
+  for (let o = 0; o < octaves; o++) {
+    total += amp * valueNoise2d(u * freq, v * freq, freq, seed + o * 31);
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2;
+  }
+  return total / norm;
+}
+
+function resizeRgba(src: RawImage, targetW: number, targetH: number): RawImage {
+  if (src.width === targetW && src.height === targetH) {
+    return { width: targetW, height: targetH, rgba: new Uint8Array(src.rgba) };
+  }
+  const out = new Uint8Array(targetW * targetH * 4);
+  for (let y = 0; y < targetH; y++) {
+    const sy = (y / targetH) * src.height;
+    const y0 = Math.min(src.height - 1, Math.floor(sy));
+    const y1 = Math.min(src.height - 1, y0 + 1);
+    const dy = sy - y0;
+    for (let x = 0; x < targetW; x++) {
+      const sx = (x / targetW) * src.width;
+      const x0 = Math.min(src.width - 1, Math.floor(sx));
+      const x1 = Math.min(src.width - 1, x0 + 1);
+      const dx = sx - x0;
+
+      const i00 = (y0 * src.width + x0) * 4;
+      const i10 = (y0 * src.width + x1) * 4;
+      const i01 = (y1 * src.width + x0) * 4;
+      const i11 = (y1 * src.width + x1) * 4;
+      const o = (y * targetW + x) * 4;
+
+      const w00 = (1 - dx) * (1 - dy);
+      const w10 = dx * (1 - dy);
+      const w01 = (1 - dx) * dy;
+      const w11 = dx * dy;
+
+      out[o] = clampByte(src.rgba[i00] * w00 + src.rgba[i10] * w10 + src.rgba[i01] * w01 + src.rgba[i11] * w11);
+      out[o + 1] = clampByte(src.rgba[i00 + 1] * w00 + src.rgba[i10 + 1] * w10 + src.rgba[i01 + 1] * w01 + src.rgba[i11 + 1] * w11);
+      out[o + 2] = clampByte(src.rgba[i00 + 2] * w00 + src.rgba[i10 + 2] * w10 + src.rgba[i01 + 2] * w01 + src.rgba[i11 + 2] * w11);
+      out[o + 3] = clampByte(src.rgba[i00 + 3] * w00 + src.rgba[i10 + 3] * w10 + src.rgba[i01 + 3] * w01 + src.rgba[i11 + 3] * w11);
+    }
+  }
+  return { width: targetW, height: targetH, rgba: out };
+}
+
+function loadPbrFile(baseName: string, targetSize: number): RawImage | null {
+  const cacheKey = `${baseName}_${targetSize}`;
+  if (pbrImageCache.has(cacheKey)) return pbrImageCache.get(cacheKey)!;
+
+  for (const ext of ['jpg', 'png']) {
+    const filePath = path.join(PBR_DIR, `${baseName}.${ext}`);
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      const buf = fs.readFileSync(filePath);
+      let raw: RawImage;
+      if (ext === 'jpg') {
+        const dec = jpeg.decode(buf, { useTArray: true, formatAsRGBA: true });
+        raw = { width: dec.width, height: dec.height, rgba: dec.data };
+      } else {
+        const png = PNG.sync.read(buf);
+        raw = { width: png.width, height: png.height, rgba: new Uint8Array(png.data) };
+      }
+      const resized = resizeRgba(raw, targetSize, targetSize);
+      pbrImageCache.set(cacheKey, resized);
+      return resized;
+    } catch {
+      // ignore corrupted asset
+    }
+  }
+  pbrImageCache.set(cacheKey, null);
+  return null;
+}
+
+function tintCopy(src: RawImage, rMult: number, gMult: number, bMult: number): RawImage {
+  const out = new Uint8Array(src.rgba.length);
+  for (let i = 0; i < src.rgba.length; i += 4) {
+    out[i] = clampByte(src.rgba[i] * rMult);
+    out[i + 1] = clampByte(src.rgba[i + 1] * gMult);
+    out[i + 2] = clampByte(src.rgba[i + 2] * bMult);
+    out[i + 3] = src.rgba[i + 3];
+  }
+  return { width: src.width, height: src.height, rgba: out };
+}
+
+function flatNormalImage(size: number): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  for (let i = 0; i < size * size; i++) {
+    rgba[i * 4] = 128;
+    rgba[i * 4 + 1] = 128;
+    rgba[i * 4 + 2] = 255;
+    rgba[i * 4 + 3] = 255;
+  }
+  return { width: size, height: size, rgba };
+}
+
+function solidColorImage(size: number, r: number, g: number, b: number, a = 255): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  for (let i = 0; i < size * size; i++) {
+    rgba[i * 4] = r;
+    rgba[i * 4 + 1] = g;
+    rgba[i * 4 + 2] = b;
+    rgba[i * 4 + 3] = a;
+  }
+  return { width: size, height: size, rgba };
+}
+
+function rgbaToJpegDataUrl(img: RawImage, maxSize = 512, quality = 80): string {
+  const target = Math.min(maxSize, img.width);
+  const small = img.width > target ? resizeRgba(img, target, Math.round((img.height * target) / img.width)) : img;
+  const encoded = jpeg.encode({ data: Buffer.from(small.rgba), width: small.width, height: small.height }, quality);
+  return `data:image/jpeg;base64,${encoded.data.toString('base64')}`;
+}
+
+function rgbaToPngDataUrl(img: RawImage, maxSize = 256): string {
+  const target = Math.min(maxSize, img.width);
+  const small = img.width > target ? resizeRgba(img, target, Math.round((img.height * target) / img.width)) : img;
+  const png = new PNG({ width: small.width, height: small.height });
+  png.data = Buffer.from(small.rgba);
+  const buf = PNG.sync.write(png);
+  return `data:image/png;base64,${buf.toString('base64')}`;
+}
+
+/**
+ * Generates a realistic botanical alpha-tested leafy branch cluster (nt_leaves) for WorldLaps-style ksTree trees!
+ * Has woody twig stems radiating dozens of individual organic leaves with real daylight gaps so sunlight
+ * casts lacy dappled shadows onto the road!
+ */
+function generateBotanicalLeavesTexture(
+  size: number,
+  isPine: boolean,
+  tint: [number, number, number],
+  seed: number
+): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  const plotPixel = (x: number, y: number, r: number, g: number, b: number, a: number) => {
+    const ix = Math.round(x);
+    const iy = Math.round(y);
+    if (ix < 0 || ix >= size || iy < 0 || iy >= size) return;
+    const idx = (iy * size + ix) * 4;
+    if (a > rgba[idx + 3]) {
+      rgba[idx] = clampByte(r * tint[0]);
+      rgba[idx + 1] = clampByte(g * tint[1]);
+      rgba[idx + 2] = clampByte(b * tint[2]);
+      rgba[idx + 3] = clampByte(a);
+    }
+  };
+
+  let rng = seed * 9973 + 12345;
+  const rand = () => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return rng / 4294967296;
+  };
+
+  const drawSegment = (x0: number, y0: number, x1: number, y1: number, thick: number, rgb: [number, number, number]) => {
+    const dist = Math.hypot(x1 - x0, y1 - y0);
+    const steps = Math.max(1, Math.ceil(dist * 1.4));
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const cx = x0 + (x1 - x0) * t;
+      const cy = y0 + (y1 - y0) * t;
+      const rad = thick * (1 - t * 0.45);
+      for (let dy = -Math.ceil(rad); dy <= Math.ceil(rad); dy++) {
+        for (let dx = -Math.ceil(rad); dx <= Math.ceil(rad); dx++) {
+          if (dx * dx + dy * dy <= rad * rad) {
+            plotPixel(cx + dx, cy + dy, rgb[0], rgb[1], rgb[2], 255);
+          }
+        }
+      }
+    }
+  };
+
+  if (isPine) {
+    // Radiating pine boughs covered with hundreds of crisp dark-green needle sprays
+    const cx = size * 0.5;
+    const cy = size * 0.88;
+    const branches = 11;
+    for (let b = 0; b < branches; b++) {
+      const frac = b / (branches - 1);
+      const angle = -Math.PI * 0.88 + frac * Math.PI * 0.76 + (rand() - 0.5) * 0.14;
+      const len = size * (0.45 + Math.sin(frac * Math.PI) * 0.36);
+      const ex = cx + Math.cos(angle) * len;
+      const ey = cy + Math.sin(angle) * len;
+      drawSegment(cx, cy, ex, ey, size * 0.011, [74, 56, 38]);
+
+      // Sub-twigs & dense pine needles along each branch
+      const needleCount = 58;
+      for (let k = 0; k < needleCount; k++) {
+        const t = 0.12 + (k / needleCount) * 0.88;
+        const bx = cx + (ex - cx) * t;
+        const by = cy + (ey - cy) * t;
+        for (const side of [-1, 1]) {
+          const nAng = angle + side * (0.45 + rand() * 0.55);
+          const nLen = size * (0.045 + (1 - t * 0.5) * 0.055) * (0.7 + rand() * 0.5);
+          const shade = 0.55 + t * 0.45 + (rand() - 0.5) * 0.25;
+          drawSegment(
+            bx,
+            by,
+            bx + Math.cos(nAng) * nLen,
+            by + Math.sin(nAng) * nLen,
+            size * 0.0085,
+            [30 * shade, 64 * shade, 32 * shade]
+          );
+        }
+      }
+    }
+  } else {
+    // Deciduous oak/beech twig cluster with 180+ individual pointed leaves + real open sky gaps
+    const cx = size * 0.5;
+    const cy = size * 0.92;
+    const twigs = 9;
+    const leafSpots: Array<{ x: number; y: number; ang: number; sz: number; shade: number }> = [];
+
+    for (let b = 0; b < twigs; b++) {
+      const frac = b / (twigs - 1);
+      const angle = -Math.PI * 0.85 + frac * Math.PI * 0.70 + (rand() - 0.5) * 0.18;
+      const len = size * (0.46 + Math.sin(frac * Math.PI) * 0.34);
+      const ex = cx + Math.cos(angle) * len;
+      const ey = cy + Math.sin(angle) * len;
+      drawSegment(cx, cy, ex, ey, size * 0.01, [78, 60, 40]);
+
+      for (let k = 0; k < 24; k++) {
+        const t = 0.18 + rand() * 0.86;
+        const spread = (rand() - 0.5) * size * 0.14;
+        const px = cx + (ex - cx) * t - Math.sin(angle) * spread;
+        const py = cy + (ey - cy) * t + Math.cos(angle) * spread;
+        leafSpots.push({
+          x: px,
+          y: py,
+          ang: angle + (rand() - 0.5) * 2.2,
+          sz: size * (0.042 + rand() * 0.038),
+          shade: 0.55 + t * 0.45 + (rand() - 0.5) * 0.3,
+        });
+      }
+    }
+
+    // Draw pointed almond-shaped botanical leaves with central vein highlight
+    for (const lf of leafSpots) {
+      const cosA = Math.cos(lf.ang);
+      const sinA = Math.sin(lf.ang);
+      const rx = lf.sz;
+      const ry = lf.sz * 0.54;
+      const rInt = Math.ceil(rx + 2);
+      const warmShift = rand() > 0.72 ? 16 : 0;
+
+      for (let dy = -rInt; dy <= rInt; dy++) {
+        for (let dx = -rInt; dx <= rInt; dx++) {
+          const lx = (dx * cosA + dy * sinA) / rx;
+          const ly = (-dx * sinA + dy * cosA) / ry;
+          // Pointed oval leaf equation
+          const d = lx * lx + (ly * ly) / Math.max(0.2, 1 - Math.abs(lx) * 0.55);
+          if (d <= 1.0) {
+            const vein = Math.abs(ly) < 0.1 ? 1.12 : 1.0;
+            const edgeDark = 0.82 + (1 - d) * 0.25;
+            const m = lf.shade * vein * edgeDark;
+            plotPixel(
+              lf.x + dx,
+              lf.y + dy,
+              (48 + warmShift) * m,
+              (96 + warmShift * 0.5) * m,
+              34 * m,
+              255
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Fill transparent RGB pixels with dark foliage color so mipmaps never bleed white/black halos!
+  for (let i = 0; i < size * size; i++) {
+    if (rgba[i * 4 + 3] === 0) {
+      rgba[i * 4] = clampByte(38 * tint[0]);
+      rgba[i * 4 + 1] = clampByte(66 * tint[1]);
+      rgba[i * 4 + 2] = clampByte(28 * tint[2]);
+    }
+  }
+
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates ragged organic alpha-tested asphalt edge strip (asphalt_edge.dds) so road edges
+ * blend organically into gravel/grass without artificial straight lines!
+ */
+function generateAsphaltEdgeTexture(asphaltBase: RawImage, size = 256): RawImage {
+  const src = resizeRgba(asphaltBase, size, size);
+  const rgba = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size; // u=0 is inner asphalt side, u=1 is outer grass side
+      const noise = fbmTileable(u, v, 8, 4, 333);
+      const fine = hash2d(x, y, 334);
+      const threshold = 0.18 + noise * 0.62 + (fine - 0.5) * 0.15;
+      const alpha = u < threshold ? 255 : 0;
+      const i = (y * size + x) * 4;
+      // Dustier/gravelly toward outer edge
+      const dust = Math.min(1, u * 0.9);
+      rgba[i] = clampByte(src.rgba[i] * (1 - dust * 0.35) + 115 * dust * 0.35);
+      rgba[i + 1] = clampByte(src.rgba[i + 1] * (1 - dust * 0.35) + 106 * dust * 0.35);
+      rgba[i + 2] = clampByte(src.rgba[i + 2] * (1 - dust * 0.35) + 92 * dust * 0.35);
+      rgba[i + 3] = alpha;
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates alpha-tested roadside grass & weed tuft (verge_tuft.dds).
+ */
+function generateVergeTuftTexture(size: number, tint: [number, number, number]): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  let rng = 8821;
+  const rand = () => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return rng / 4294967296;
+  };
+
+  for (let b = 0; b < 46; b++) {
+    const startX = size * (0.14 + rand() * 0.72);
+    const lean = (rand() - 0.5) * size * 0.36;
+    const h = size * (0.35 + rand() * 0.56);
+    const dry = rand() > 0.65;
+    const baseR = dry ? 132 : 52 + rand() * 28;
+    const baseG = dry ? 124 : 92 + rand() * 44;
+    const baseB = dry ? 62 : 34 + rand() * 20;
+
+    for (let s = 0; s <= 40; s++) {
+      const t = s / 40;
+      const x = startX + lean * t * t;
+      const y = size - 1 - h * t;
+      const w = Math.max(1, (1 - t) * (size * 0.018));
+      const shade = 0.55 + t * 0.55;
+      for (let dx = -Math.ceil(w); dx <= Math.ceil(w); dx++) {
+        const ix = Math.round(x + dx);
+        const iy = Math.round(y);
+        if (ix >= 0 && ix < size && iy >= 0 && iy < size) {
+          const idx = (iy * size + ix) * 4;
+          rgba[idx] = clampByte(baseR * shade * tint[0]);
+          rgba[idx + 1] = clampByte(baseG * shade * tint[1]);
+          rgba[idx + 2] = clampByte(baseB * shade * tint[2]);
+          rgba[idx + 3] = 255;
+        }
+      }
+    }
+  }
+  for (let i = 0; i < size * size; i++) {
+    if (rgba[i * 4 + 3] === 0) {
+      rgba[i * 4] = 56;
+      rgba[i * 4 + 1] = 84;
+      rgba[i * 4 + 2] = 38;
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates wooden/metal garden fence texture with alpha cutouts (fence.dds).
+ */
+function generateFenceTexture(size = 256): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const picket = (x % 32) < 18 && v > 0.08;
+      const rail = Math.abs(v - 0.30) < 0.055 || Math.abs(v - 0.74) < 0.055;
+      const idx = (y * size + x) * 4;
+      if (picket || rail) {
+        const wood = fbmTileable(u * 4, v, 8, 3, 555);
+        rgba[idx] = clampByte(108 + (wood - 0.5) * 32);
+        rgba[idx + 1] = clampByte(84 + (wood - 0.5) * 24);
+        rgba[idx + 2] = clampByte(60 + (wood - 0.5) * 18);
+        rgba[idx + 3] = 255;
+      } else {
+        rgba[idx] = 90;
+        rgba[idx + 1] = 72;
+        rgba[idx + 2] = 54;
+        rgba[idx + 3] = 0;
+      }
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Composites real CC0 Poly Haven plaster/brick photo textures with crisp recessed European windows,
+ * window frames, sills, ground-floor doors/garages, and subtle weather streaking!
+ */
+function compositeBuildingTexture(
+  basePhoto: RawImage,
+  tint: [number, number, number],
+  isGroundFloor: boolean,
+  cols: number,
+  rows: number,
+  seed: number
+): RawImage {
+  const size = basePhoto.width;
+  const rgba = new Uint8Array(size * size * 4);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const idx = (y * size + x) * 4;
+
+      // Ground splash grime at bottom, subtle roof shadow at top
+      const grime = isGroundFloor ? Math.pow(v, 3) * 38 : Math.pow(1 - v, 4) * 22;
+      let r = basePhoto.rgba[idx] * tint[0] - grime;
+      let g = basePhoto.rgba[idx + 1] * tint[1] - grime;
+      let b = basePhoto.rgba[idx + 2] * tint[2] - grime;
+
+      if (isGroundFloor) {
+        // Stone plinth at bottom 16%
+        if (v > 0.84) {
+          const seam = (x % 64 < 2 || y % 32 < 2) ? -22 : 0;
+          r = r * 0.58 + 38 + seam;
+          g = g * 0.58 + 36 + seam;
+          b = b * 0.58 + 34 + seam;
+        } else {
+          // Ground floor: entrance door / garage door in bay 0, windows in remaining bays
+          const bay = Math.floor(u * cols);
+          const cellX = (u * cols) % 1;
+          if (bay === 0 && cellX > 0.20 && cellX < 0.80 && v > 0.26) {
+            // Wooden entrance / garage door
+            const frame = cellX < 0.26 || cellX > 0.74 || v < 0.31;
+            if (frame) {
+              r = 216; g = 212; b = 204;
+            } else {
+              const panel = (y % 28 < 2) ? -14 : 0;
+              r = 96 + panel; g = 74 + panel; b = 56 + panel;
+            }
+          } else if (cellX > 0.24 && cellX < 0.76 && v > 0.22 && v < 0.68) {
+            const isSill = v > 0.63;
+            const isFrame = cellX < 0.28 || cellX > 0.72 || v < 0.26 || Math.abs(cellX - 0.5) < 0.022;
+            if (isSill) { r = 210; g = 206; b = 198; }
+            else if (isFrame) { r = 232; g = 230; b = 224; }
+            else {
+              const grad = (v - 0.26) / 0.37;
+              r = 34 + grad * 32; g = 46 + grad * 40; b = 60 + grad * 46;
+            }
+          }
+        }
+      } else {
+        // Upper floors: crisp European recessed windows + subtle lintels & sills
+        const cx = u * cols;
+        const cy = v * rows;
+        const cellX = cx % 1;
+        const cellY = cy % 1;
+
+        if (cellX > 0.23 && cellX < 0.77 && cellY > 0.16 && cellY < 0.76) {
+          const isSill = cellY > 0.71;
+          const isFrame =
+            cellX < 0.28 || cellX > 0.72 || cellY < 0.21 ||
+            Math.abs(cellX - 0.5) < 0.022 || Math.abs(cellY - 0.42) < 0.018;
+          if (isSill) {
+            r = 214; g = 210; b = 202;
+          } else if (isFrame) {
+            r = 234; g = 232; b = 226;
+          } else {
+            const roomHash = hash2d(Math.floor(cx), Math.floor(cy), seed + 77);
+            const grad = (cellY - 0.21) / 0.50;
+            const blind = roomHash > 0.65 && cellY < 0.38 ? 65 : 0;
+            r = 30 + grad * 34 + blind;
+            g = 42 + grad * 44 + blind * 0.9;
+            b = 58 + grad * 52 + blind * 0.8;
+          }
+        }
+      }
+
+      rgba[idx] = clampByte(r);
+      rgba[idx + 1] = clampByte(g);
+      rgba[idx + 2] = clampByte(b);
+      rgba[idx + 3] = 255;
+    }
+  }
+
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates a scenic 360-degree distant mountain/forest horizon ring (horizon.dds).
+ */
+function generateHorizonTexture(biome: BiomeProfile): RawImage {
+  const w = 1024, h = 256;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let x = 0; x < w; x++) {
+    const u = x / w;
+    const ridge1 = 0.46 + 0.16 * Math.sin(u * Math.PI * 6) + 0.10 * fbmTileable(u, 0.2, 8, 4, 711);
+    const ridge2 = 0.58 + 0.12 * Math.cos(u * Math.PI * 10 + 1.2) + 0.08 * fbmTileable(u, 0.7, 12, 3, 712);
+
+    for (let y = 0; y < h; y++) {
+      const v = y / h; // 0 = top sky, 1 = bottom ground
+      const idx = (y * w + x) * 4;
+      if (v > ridge2) {
+        // Near forested hills
+        const haze = Math.max(0, 1 - (v - ridge2) * 3.5);
+        rgba[idx] = clampByte(68 * (1 - haze * 0.5) + 155 * haze * 0.5);
+        rgba[idx + 1] = clampByte(92 * (1 - haze * 0.5) + 178 * haze * 0.5);
+        rgba[idx + 2] = clampByte(64 * (1 - haze * 0.5) + 195 * haze * 0.5);
+        rgba[idx + 3] = 255;
+      } else if (v > ridge1) {
+        // Distant hazy blue-green mountain range
+        const haze = 0.65;
+        rgba[idx] = clampByte(96 * (1 - haze) + 172 * haze);
+        rgba[idx + 1] = clampByte(116 * (1 - haze) + 194 * haze);
+        rgba[idx + 2] = clampByte(124 * (1 - haze) + 216 * haze);
+        rgba[idx + 3] = 255;
+      } else {
+        rgba[idx] = 185;
+        rgba[idx + 1] = 208;
+        rgba[idx + 2] = 228;
+        rgba[idx + 3] = 0;
+      }
+    }
+  }
+  return { width: w, height: h, rgba };
+}
+
+export interface GeneratedTextureSet {
+  textures: Map<string, Buffer>;
+  previewTextures: Record<string, string>;
+}
+
+/**
+ * Generates the full WorldLaps-grade texture set combining real CC0 Poly Haven photo textures,
+ * biome-calibrated shading, alpha-tested foliage & road edges, and a landuse/slope RGBA terrain mask!
+ */
+export function generateTrackTextures(
+  satellite: SatelliteTexture | null,
+  terrainMaskRgba: Uint8Array | null,
+  terrainMaskSize: number,
+  biome: BiomeProfile
+): GeneratedTextureSet {
+  const textures = new Map<string, Buffer>();
+  const previewTextures: Record<string, string> = {};
+
+  const loadOrFallback = (name: string, size: number, fallbackRGB: [number, number, number]): RawImage => {
+    const loaded = loadPbrFile(name, size);
+    if (loaded) return loaded;
+    return name.endsWith('_nm') ? flatNormalImage(size) : solidColorImage(size, ...fallbackRGB);
+  };
+
+  // 1. REAL CC0 ASPHALT (Clean + Aged for narrow Czech/rally stages, NO hardcoded fake stripes!)
+  const asphaltCleanRaw = loadOrFallback('asphalt_clean_diff', 1024, [72, 74, 78]);
+  const asphaltClean = tintCopy(asphaltCleanRaw, biome.asphaltBrightness, biome.asphaltBrightness, biome.asphaltBrightness);
+  const asphaltCleanNm = loadOrFallback('asphalt_clean_nm', 512, [128, 128, 255]);
+
+  const asphaltAgedRaw = loadOrFallback('asphalt_aged_diff', 1024, [82, 82, 84]);
+  const asphaltAged = tintCopy(asphaltAgedRaw, biome.asphaltBrightness * 0.96, biome.asphaltBrightness * 0.96, biome.asphaltBrightness * 0.95);
+  const asphaltAgedNm = loadOrFallback('asphalt_aged_nm', 512, [128, 128, 255]);
+
+  // Subtle darker wheel-rut shading over clean/aged asphalt (preserves real photo aggregate!)
+  const addSubtleWheelRuts = (img: RawImage): RawImage => {
+    const out = new Uint8Array(img.rgba);
+    for (let y = 0; y < img.height; y++) {
+      for (let x = 0; x < img.width; x++) {
+        const u = x / img.width;
+        const rut =
+          Math.exp(-Math.pow((u - 0.25) / 0.10, 2)) + Math.exp(-Math.pow((u - 0.75) / 0.10, 2));
+        const mult = 1 - rut * 0.12;
+        const i = (y * img.width + x) * 4;
+        out[i] = clampByte(out[i] * mult);
+        out[i + 1] = clampByte(out[i + 1] * mult);
+        out[i + 2] = clampByte(out[i + 2] * mult);
+      }
+    }
+    return { width: img.width, height: img.height, rgba: out };
+  };
+
+  const asphaltBase = addSubtleWheelRuts(asphaltClean);
+  const asphaltAgedBase = addSubtleWheelRuts(asphaltAged);
+  const asphaltGrain = resizeRgba(asphaltCleanRaw, 512, 512);
+  const asphaltMask = solidColorImage(16, 255, 0, 0, 255); // R=1 for ksMultilayer_fresnel_nm!
+
+  textures.set('asphalt_base.dds', encodeDdsDXT1(asphaltBase.rgba, asphaltBase.width, asphaltBase.height));
+  textures.set('asphalt_aged.dds', encodeDdsDXT1(asphaltAgedBase.rgba, asphaltAgedBase.width, asphaltAgedBase.height));
+  textures.set('asphalt_grain.dds', encodeDdsDXT1(asphaltGrain.rgba, asphaltGrain.width, asphaltGrain.height));
+  textures.set('asphalt_mask.dds', encodeDdsDXT1(asphaltMask.rgba, asphaltMask.width, asphaltMask.height));
+  textures.set('asphalt_nm.dds', encodeDdsRGBA8888(asphaltCleanNm.rgba, asphaltCleanNm.width, asphaltCleanNm.height));
+  textures.set('asphalt_aged_nm.dds', encodeDdsRGBA8888(asphaltAgedNm.rgba, asphaltAgedNm.width, asphaltAgedNm.height));
+
+  previewTextures['road'] = rgbaToJpegDataUrl(asphaltBase, 512, 84);
+  previewTextures['road_aged'] = rgbaToJpegDataUrl(asphaltAgedBase, 512, 84);
+
+  // Ragged alpha-tested asphalt verge edge (exact WorldLaps asphalt_edge trick!)
+  const asphaltEdge = generateAsphaltEdgeTexture(asphaltAgedBase, 256);
+  textures.set('asphalt_edge.dds', encodeDdsDXT5(asphaltEdge.rgba, asphaltEdge.width, asphaltEdge.height));
+  previewTextures['asphalt_edge'] = rgbaToPngDataUrl(asphaltEdge, 256);
+
+  // Separate crisp lane marking texture (white or yellow for Japan Touge!)
+  {
+    const size = 128;
+    const rgba = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const wear = 0.85 + 0.15 * hash2d(x, y, 444);
+        const idx = (y * size + x) * 4;
+        rgba[idx] = clampByte((biome.centerLineYellow ? 235 : 228) * wear);
+        rgba[idx + 1] = clampByte((biome.centerLineYellow ? 185 : 226) * wear);
+        rgba[idx + 2] = clampByte((biome.centerLineYellow ? 42 : 218) * wear);
+        rgba[idx + 3] = 255;
+      }
+    }
+    textures.set('marking.dds', encodeDdsDXT1(rgba, size, size));
+    previewTextures['markings'] = rgbaToJpegDataUrl({ width: size, height: size, rgba }, 128, 85);
+  }
+
+  // 2. CC0 GRAVEL, KERB, RETAINING WALL, VERGE STONES
+  const gravelDiff = loadOrFallback('gravel_road_diff', 512, [122, 112, 96]);
+  const gravelNm = loadOrFallback('gravel_road_nm', 512, [128, 128, 255]);
+  textures.set('gravel_diff.dds', encodeDdsDXT1(gravelDiff.rgba, gravelDiff.width, gravelDiff.height));
+  textures.set('gravel_nm.dds', encodeDdsRGBA8888(gravelNm.rgba, gravelNm.width, gravelNm.height));
+  previewTextures['gravel'] = rgbaToJpegDataUrl(gravelDiff, 512, 78);
+
+  const kerbDiff = loadOrFallback('plaster_modern_diff', 256, [158, 158, 154]);
+  const kerbNm = loadOrFallback('plaster_modern_nm', 256, [128, 128, 255]);
+  textures.set('kerb_diff.dds', encodeDdsDXT1(kerbDiff.rgba, kerbDiff.width, kerbDiff.height));
+  textures.set('kerb_nm.dds', encodeDdsRGBA8888(kerbNm.rgba, kerbNm.width, kerbNm.height));
+  previewTextures['kerb'] = rgbaToJpegDataUrl(kerbDiff, 256, 76);
+
+  const retainDiff = loadOrFallback('retaining_stone_diff', 512, [132, 126, 118]);
+  const retainNm = loadOrFallback('retaining_stone_nm', 512, [128, 128, 255]);
+  textures.set('retaining_diff.dds', encodeDdsDXT1(retainDiff.rgba, retainDiff.width, retainDiff.height));
+  textures.set('retaining_nm.dds', encodeDdsRGBA8888(retainNm.rgba, retainNm.width, retainNm.height));
+  previewTextures['retaining'] = rgbaToJpegDataUrl(retainDiff, 256, 78);
+
+  // 3. TERRAIN MULTILAYER (ČÚZK Ortofoto / Esri + RGBA Landuse/Slope Mask + 4 CC0 Photo Detail Layers!)
+  const grassLush = tintCopy(loadOrFallback('grass_lush_diff', 512, [74, 102, 52]), ...biome.foliageTint);
+  const grassLushNm = loadOrFallback('grass_lush_nm', 512, [128, 128, 255]);
+  const forestFloor = loadOrFallback('forest_floor_diff', 512, [82, 70, 52]);
+  const soilDry = loadOrFallback('soil_dry_diff', 512, [124, 104, 78]);
+  const rockCliff = loadOrFallback('rock_cliff_diff', 512, [104, 102, 98]);
+  const rockCliffNm = loadOrFallback('rock_cliff_nm', 512, [128, 128, 255]);
+
+  if (satellite) {
+    textures.set('terrain_diff.dds', encodeDdsDXT1(satellite.rgba, satellite.width, satellite.height));
+  } else {
+    textures.set('terrain_diff.dds', encodeDdsDXT1(grassLush.rgba, grassLush.width, grassLush.height));
+    previewTextures['terrain'] = rgbaToJpegDataUrl(grassLush, 512, 80);
+  }
+
+  if (terrainMaskRgba) {
+    textures.set('terrain_mask.dds', encodeDdsDXT5(terrainMaskRgba, terrainMaskSize, terrainMaskSize));
+  } else {
+    const defMask = solidColorImage(64, 255, 0, 0, 0);
+    textures.set('terrain_mask.dds', encodeDdsDXT5(defMask.rgba, 64, 64));
+  }
+
+  textures.set('gl_grass_lush.dds', encodeDdsDXT1(grassLush.rgba, grassLush.width, grassLush.height));
+  textures.set('gl_forest_floor.dds', encodeDdsDXT1(forestFloor.rgba, forestFloor.width, forestFloor.height));
+  textures.set('gl_soil_dry.dds', encodeDdsDXT1(soilDry.rgba, soilDry.width, soilDry.height));
+  textures.set('gl_rock_cliff.dds', encodeDdsDXT1(rockCliff.rgba, rockCliff.width, rockCliff.height));
+  textures.set('gl_terrain_nm.dds', encodeDdsRGBA8888(grassLushNm.rgba, grassLushNm.width, grassLushNm.height));
+
+  // Verge stones reuse CC0 cliff rock texture
+  textures.set('verge_stone_diff.dds', encodeDdsDXT1(rockCliff.rgba, rockCliff.width, rockCliff.height));
+  textures.set('verge_stone_nm.dds', encodeDdsRGBA8888(rockCliffNm.rgba, rockCliffNm.width, rockCliffNm.height));
+  previewTextures['verge_stone'] = rgbaToJpegDataUrl(rockCliff, 256, 78);
+
+  // 4. WORLDLAPS-STYLE BUILDINGS: SEPARATE GROUND FLOORS + UPPER FACADES + CC0 ROOFS!
+  const plasterWarmPhoto = loadOrFallback('plaster_warm_diff', 512, [215, 198, 172]);
+  const plasterWarmNm = loadOrFallback('plaster_warm_nm', 512, [128, 128, 255]);
+  const plasterModPhoto = loadOrFallback('plaster_modern_diff', 512, [212, 214, 218]);
+  const plasterModNm = loadOrFallback('plaster_modern_nm', 512, [128, 128, 255]);
+  const brickPhoto = loadOrFallback('brick_wall_diff', 512, [166, 102, 82]);
+  const brickNm = loadOrFallback('brick_wall_nm', 512, [128, 128, 255]);
+
+  const groundWarm = compositeBuildingTexture(plasterWarmPhoto, [1.05, 1.01, 0.94], true, 4, 1, 701);
+  const facadeWarm = compositeBuildingTexture(plasterWarmPhoto, [1.06, 1.02, 0.95], false, 4, 3, 702);
+  const groundMod = compositeBuildingTexture(plasterModPhoto, [1.08, 1.08, 1.08], true, 4, 1, 711);
+  const facadeMod = compositeBuildingTexture(plasterModPhoto, [1.10, 1.10, 1.10], false, 5, 3, 712);
+  const groundBrick = compositeBuildingTexture(brickPhoto, [1.04, 0.98, 0.94], true, 4, 1, 721);
+  const facadeBrick = compositeBuildingTexture(brickPhoto, [1.04, 0.98, 0.94], false, 4, 3, 722);
+
+  textures.set('ground_warm_diff.dds', encodeDdsDXT1(groundWarm.rgba, 512, 512));
+  textures.set('facade_warm_diff.dds', encodeDdsDXT1(facadeWarm.rgba, 512, 512));
+  textures.set('facade_warm_nm.dds', encodeDdsRGBA8888(plasterWarmNm.rgba, 512, 512));
+
+  textures.set('ground_modern_diff.dds', encodeDdsDXT1(groundMod.rgba, 512, 512));
+  textures.set('facade_modern_diff.dds', encodeDdsDXT1(facadeMod.rgba, 512, 512));
+  textures.set('facade_modern_nm.dds', encodeDdsRGBA8888(plasterModNm.rgba, 512, 512));
+
+  textures.set('ground_brick_diff.dds', encodeDdsDXT1(groundBrick.rgba, 512, 512));
+  textures.set('facade_brick_diff.dds', encodeDdsDXT1(facadeBrick.rgba, 512, 512));
+  textures.set('facade_brick_nm.dds', encodeDdsRGBA8888(brickNm.rgba, 512, 512));
+
+  previewTextures['ground_warm'] = rgbaToJpegDataUrl(groundWarm, 512, 78);
+  previewTextures['building_warm'] = rgbaToJpegDataUrl(facadeWarm, 512, 78);
+  previewTextures['ground_modern'] = rgbaToJpegDataUrl(groundMod, 512, 78);
+  previewTextures['building_modern'] = rgbaToJpegDataUrl(facadeMod, 512, 78);
+  previewTextures['ground_brick'] = rgbaToJpegDataUrl(groundBrick, 512, 78);
+  previewTextures['building_brick'] = rgbaToJpegDataUrl(facadeBrick, 512, 78);
+
+  const roofClay = loadOrFallback('roof_clay_diff', 512, [152, 76, 54]);
+  const roofClayNm = loadOrFallback('roof_clay_nm', 512, [128, 128, 255]);
+  const roofSlate = loadOrFallback('roof_slate_diff', 512, [70, 74, 80]);
+  const roofSlateNm = loadOrFallback('roof_slate_nm', 512, [128, 128, 255]);
+
+  textures.set('roof_tile_diff.dds', encodeDdsDXT1(roofClay.rgba, 512, 512));
+  textures.set('roof_tile_nm.dds', encodeDdsRGBA8888(roofClayNm.rgba, 512, 512));
+  textures.set('roof_slate_diff.dds', encodeDdsDXT1(roofSlate.rgba, 512, 512));
+  textures.set('roof_slate_nm.dds', encodeDdsRGBA8888(roofSlateNm.rgba, 512, 512));
+  previewTextures['roof_tile'] = rgbaToJpegDataUrl(roofClay, 512, 80);
+  previewTextures['roof_slate'] = rgbaToJpegDataUrl(roofSlate, 512, 80);
+
+  // 5. WORLDLAPS-STYLE BOTANICAL TREES (CC0 Bark + Alpha-Tested Leaf/Pine Sprigs + Verge Tufts + Fences)
+  const barkDiff = loadOrFallback('tree_bark_diff', 512, [92, 72, 52]);
+  const barkNm = loadOrFallback('tree_bark_nm', 512, [128, 128, 255]);
+  textures.set('nt_bark.dds', encodeDdsDXT1(barkDiff.rgba, 512, 512));
+  textures.set('nt_bark_nm.dds', encodeDdsRGBA8888(barkNm.rgba, 512, 512));
+  previewTextures['trunk'] = rgbaToJpegDataUrl(barkDiff, 256, 78);
+
+  const leavesDecid = generateBotanicalLeavesTexture(512, false, biome.foliageTint, 101);
+  const leavesPine = generateBotanicalLeavesTexture(512, true, biome.foliageTint, 202);
+  textures.set('nt_leaves_decid.dds', encodeDdsDXT5(leavesDecid.rgba, 512, 512));
+  textures.set('nt_leaves_pine.dds', encodeDdsDXT5(leavesPine.rgba, 512, 512));
+  previewTextures['foliage_deciduous'] = rgbaToPngDataUrl(leavesDecid, 256);
+  previewTextures['foliage_pine'] = rgbaToPngDataUrl(leavesPine, 256);
+
+  const vergeTuft = generateVergeTuftTexture(256, biome.foliageTint);
+  textures.set('verge_tuft.dds', encodeDdsDXT5(vergeTuft.rgba, 256, 256));
+  previewTextures['verge_tuft'] = rgbaToPngDataUrl(vergeTuft, 256);
+
+  const fenceImg = generateFenceTexture(256);
+  textures.set('fence.dds', encodeDdsDXT5(fenceImg.rgba, 256, 256));
+  previewTextures['fence'] = rgbaToPngDataUrl(fenceImg, 256);
+
+  // 6. GUARDRAIL, BALCONY METAL, POSTS, CHEVRONS, BARRIERS, GANTRY, HORIZON
+  {
+    const w = 256, h = 128;
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      const v = y / h;
+      const wave = Math.sin(v * Math.PI * 4) * 32;
+      for (let x = 0; x < w; x++) {
+        const u = x / w;
+        const rust = fbmTileable(u, v, 8, 3, 1001);
+        const bolt = x % 64 < 5 && Math.abs(v - 0.5) < 0.08 ? -45 : 0;
+        const base = (biome.id === 'japan_touge' ? 210 : 172) + wave + (rust - 0.5) * 20 + bolt;
+        const idx = (y * w + x) * 4;
+        rgba[idx] = clampByte(base);
+        rgba[idx + 1] = clampByte(base + 2);
+        rgba[idx + 2] = clampByte(base + 5);
+        rgba[idx + 3] = 255;
+      }
+    }
+    textures.set('guardrail_diff.dds', encodeDdsDXT1(rgba, w, h));
+    previewTextures['guardrail'] = rgbaToJpegDataUrl({ width: w, height: h, rgba }, 256, 78);
+  }
+
+  {
+    const w = 64, h = 256;
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      const v = y / h;
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        let r = 236, g = 236, b = 234;
+        if (v < 0.07) { r = 30; g = 32; b = 36; }
+        else if (v > 0.16 && v < 0.34) {
+          if (x > 16 && x < 48 && v > 0.21 && v < 0.29) { r = 245; g = 65; b = 28; }
+          else { r = 28; g = 30; b = 34; }
+        } else if (v > 0.85) { r = 128; g = 124; b = 114; }
+        rgba[idx] = r; rgba[idx + 1] = g; rgba[idx + 2] = b; rgba[idx + 3] = 255;
+      }
+    }
+    textures.set('post_diff.dds', encodeDdsDXT1(rgba, w, h));
+    previewTextures['post'] = rgbaToJpegDataUrl({ width: w, height: h, rgba }, 128, 80);
+  }
+
+  {
+    const w = 128, h = 128;
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      const ny = Math.abs(y / h - 0.5) * 2;
+      for (let x = 0; x < w; x++) {
+        const nx = x / w;
+        const idx = (y * w + x) * 4;
+        const border = x < 6 || x > w - 7 || y < 6 || y > h - 7;
+        const arrow = Math.abs(nx - (0.72 - ny * 0.42)) < 0.17;
+        if (border) { rgba[idx] = 240; rgba[idx + 1] = 240; rgba[idx + 2] = 240; rgba[idx + 3] = 255; }
+        else if (arrow) { rgba[idx] = 225; rgba[idx + 1] = 36; rgba[idx + 2] = 32; rgba[idx + 3] = 255; }
+        else { rgba[idx] = 245; rgba[idx + 1] = 245; rgba[idx + 2] = 240; rgba[idx + 3] = 255; }
+      }
+    }
+    textures.set('chevron_diff.dds', encodeDdsDXT1(rgba, w, h));
+    previewTextures['chevron'] = rgbaToJpegDataUrl({ width: w, height: h, rgba }, 128, 82);
+  }
+
+  {
+    const w = 256, h = 128;
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const stripe = Math.floor((x + y * 0.6) / 32) % 2 === 0;
+        const idx = (y * w + x) * 4;
+        if (stripe) { rgba[idx] = 216; rgba[idx + 1] = 36; rgba[idx + 2] = 32; rgba[idx + 3] = 255; }
+        else { rgba[idx] = 236; rgba[idx + 1] = 236; rgba[idx + 2] = 232; rgba[idx + 3] = 255; }
+      }
+    }
+    textures.set('barrier_diff.dds', encodeDdsDXT1(rgba, w, h));
+    previewTextures['barrier'] = rgbaToJpegDataUrl({ width: w, height: h, rgba }, 256, 80);
+  }
+
+  {
+    const w = 256, h = 128;
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const isBorder = y < 12 || y > h - 12;
+        const isChecker = x < 48 || x > w - 48;
+        if (isBorder) { rgba[idx] = 235; rgba[idx + 1] = 62; rgba[idx + 2] = 24; rgba[idx + 3] = 255; }
+        else if (isChecker) {
+          const c = (((x >> 4) + (y >> 4)) & 1) === 0 ? 240 : 22;
+          rgba[idx] = c; rgba[idx + 1] = c; rgba[idx + 2] = c; rgba[idx + 3] = 255;
+        } else { rgba[idx] = 24; rgba[idx + 1] = 28; rgba[idx + 2] = 38; rgba[idx + 3] = 255; }
+      }
+    }
+    textures.set('gantry_diff.dds', encodeDdsDXT1(rgba, w, h));
+    previewTextures['gantry'] = rgbaToJpegDataUrl({ width: w, height: h, rgba }, 256, 80);
+  }
+
+  const horizon = generateHorizonTexture(biome);
+  textures.set('horizon.dds', encodeDdsDXT5(horizon.rgba, horizon.width, horizon.height));
+  previewTextures['horizon'] = rgbaToPngDataUrl(horizon, 512);
+
+  return { textures, previewTextures };
+}

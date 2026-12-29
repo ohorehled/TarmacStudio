@@ -1,0 +1,2392 @@
+import {
+  ElevationSample,
+  PreviewCategory,
+  PreviewChunk,
+  PreviewDummy,
+  TrackGenerationRequest,
+  TrackStats,
+} from '../../shared/types.js';
+import { ElevationProvider } from '../services/elevation.js';
+import { OsmMapData } from '../services/osm.js';
+import { LocalProjection, pointInPolygon } from './projection.js';
+import { BiomeProfile } from './biomes.js';
+import {
+  identityMat4,
+  Kn5BlendMode,
+  Kn5DepthMode,
+  Kn5Material,
+  Kn5MeshData,
+  Kn5Node,
+  Kn5NodeClass,
+  Kn5Scene,
+  Kn5ShaderProperty,
+  Kn5Texture,
+  Kn5TextureMapping,
+  makeDummyTransform,
+} from './kn5Writer.js';
+
+interface Vec2 {
+  x: number;
+  z: number;
+}
+
+interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+interface RoadSegment2D {
+  ax: number;
+  az: number;
+  ay: number;
+  bx: number;
+  bz: number;
+  by: number;
+  halfWidth: number;
+  isMainRoute: boolean;
+  hasShoulder: boolean;
+}
+
+const MAX_VERTS_PER_KN5_MESH = 48_000;
+
+class MeshAccumulator {
+  positions: number[] = [];
+  normals: number[] = [];
+  uvs: number[] = [];
+  tangents: number[] = [];
+  indices: number[] = [];
+
+  get vertexCount(): number {
+    return this.positions.length / 3;
+  }
+
+  get triangleCount(): number {
+    return this.indices.length / 3;
+  }
+
+  addVertex(
+    px: number, py: number, pz: number,
+    nx: number, ny: number, nz: number,
+    u: number, v: number,
+    tx = 1, ty = 0, tz = 0
+  ): number {
+    const idx = this.positions.length / 3;
+    this.positions.push(px, py, pz);
+    this.normals.push(nx, ny, nz);
+    this.uvs.push(u, v);
+    this.tangents.push(tx, ty, tz);
+    return idx;
+  }
+
+  addTriangle(a: number, b: number, c: number): void {
+    this.indices.push(a, b, c);
+  }
+
+  addQuad(a: number, b: number, c: number, d: number): void {
+    this.indices.push(a, b, c, a, c, d);
+  }
+
+  toKn5Nodes(
+    baseName: string,
+    materialId: number,
+    opts: { castShadows: boolean; isVisible: boolean; isTransparent: boolean; isRenderable: boolean; lodOut?: number }
+  ): Kn5Node[] {
+    const totalTris = this.indices.length / 3;
+    if (totalTris === 0) return [];
+
+    const nodes: Kn5Node[] = [];
+    let chunkIndex = 0;
+
+    let curPos: number[] = [];
+    let curNorm: number[] = [];
+    let curUv: number[] = [];
+    let curTan: number[] = [];
+    let curIdx: number[] = [];
+    let remap = new Map<number, number>();
+
+    const flush = () => {
+      if (curIdx.length === 0) return;
+      const mesh: Kn5MeshData = {
+        positions: new Float32Array(curPos),
+        normals: new Float32Array(curNorm),
+        uvs: new Float32Array(curUv),
+        tangents: new Float32Array(curTan),
+        indices: new Uint16Array(curIdx),
+        materialId,
+        castShadows: opts.castShadows,
+        isVisible: opts.isVisible,
+        isTransparent: opts.isTransparent,
+        isRenderable: opts.isRenderable,
+        lodIn: 0,
+        lodOut: opts.lodOut ?? 0,
+      };
+      nodes.push({
+        nodeClass: Kn5NodeClass.Mesh,
+        name: chunkIndex === 0 ? baseName : `${baseName}_${chunkIndex}`,
+        active: true,
+        children: [],
+        mesh,
+      });
+      chunkIndex++;
+      curPos = [];
+      curNorm = [];
+      curUv = [];
+      curTan = [];
+      curIdx = [];
+      remap = new Map<number, number>();
+    };
+
+    const getMapped = (origIdx: number): number => {
+      const existing = remap.get(origIdx);
+      if (existing !== undefined) return existing;
+      const next = curPos.length / 3;
+      const p = origIdx * 3;
+      const uv = origIdx * 2;
+      curPos.push(this.positions[p], this.positions[p + 1], this.positions[p + 2]);
+      curNorm.push(this.normals[p], this.normals[p + 1], this.normals[p + 2]);
+      curUv.push(this.uvs[uv], this.uvs[uv + 1]);
+      curTan.push(this.tangents[p], this.tangents[p + 1], this.tangents[p + 2]);
+      remap.set(origIdx, next);
+      return next;
+    };
+
+    for (let t = 0; t < totalTris; t++) {
+      if (remap.size >= MAX_VERTS_PER_KN5_MESH - 3) flush();
+      const a = getMapped(this.indices[t * 3]);
+      const b = getMapped(this.indices[t * 3 + 1]);
+      const c = getMapped(this.indices[t * 3 + 2]);
+      curIdx.push(a, b, c);
+    }
+    flush();
+
+    return nodes;
+  }
+
+  toPreviewChunk(
+    name: string,
+    category: PreviewCategory,
+    color: string,
+    textureKey?: string,
+    alphaTest = false,
+    doubleSided = false
+  ): PreviewChunk | null {
+    if (this.indices.length === 0) return null;
+    const round2 = (arr: number[]) => arr.map((v) => Math.round(v * 100) / 100);
+    return {
+      name,
+      category,
+      color,
+      textureKey,
+      alphaTest,
+      doubleSided,
+      positions: round2(this.positions),
+      normals: round2(this.normals),
+      indices: this.indices,
+      uvs: round2(this.uvs),
+    };
+  }
+}
+
+class RoadSpatialGrid {
+  private readonly cellSize = 35;
+  private readonly cells = new Map<string, RoadSegment2D[]>();
+  readonly allSegments: RoadSegment2D[] = [];
+
+  private cellKey(cx: number, cz: number): string {
+    return `${cx},${cz}`;
+  }
+
+  addSegment(seg: RoadSegment2D): void {
+    this.allSegments.push(seg);
+    const pad = seg.halfWidth + 18;
+    const minCx = Math.floor((Math.min(seg.ax, seg.bx) - pad) / this.cellSize);
+    const maxCx = Math.floor((Math.max(seg.ax, seg.bx) + pad) / this.cellSize);
+    const minCz = Math.floor((Math.min(seg.az, seg.bz) - pad) / this.cellSize);
+    const maxCz = Math.floor((Math.max(seg.az, seg.bz) + pad) / this.cellSize);
+
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      for (let cz = minCz; cz <= maxCz; cz++) {
+        const key = this.cellKey(cx, cz);
+        let bucket = this.cells.get(key);
+        if (!bucket) {
+          bucket = [];
+          this.cells.set(key, bucket);
+        }
+        bucket.push(seg);
+      }
+    }
+  }
+
+  queryNearest(
+    x: number,
+    z: number,
+    onlyMainRoute = false
+  ): { dist: number; roadY: number; halfWidth: number; seg: RoadSegment2D } | null {
+    const cx = Math.floor(x / this.cellSize);
+    const cz = Math.floor(z / this.cellSize);
+    let bestDist2 = Infinity;
+    let bestY = 0;
+    let bestHalfW = 3;
+    let bestSeg: RoadSegment2D | null = null;
+
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oz = -1; oz <= 1; oz++) {
+        const bucket = this.cells.get(this.cellKey(cx + ox, cz + oz));
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const s = bucket[i];
+          if (onlyMainRoute && !s.isMainRoute) continue;
+          const vx = s.bx - s.ax;
+          const vz = s.bz - s.az;
+          const len2 = vx * vx + vz * vz;
+          let t = 0;
+          if (len2 > 1e-6) {
+            t = Math.max(0, Math.min(1, ((x - s.ax) * vx + (z - s.az) * vz) / len2));
+          }
+          const px = s.ax + vx * t;
+          const pz = s.az + vz * t;
+          const dx = x - px;
+          const dz = z - pz;
+          const d2 = dx * dx + dz * dz;
+          if (d2 < bestDist2) {
+            bestDist2 = d2;
+            bestY = s.ay + (s.by - s.ay) * t;
+            bestHalfW = s.halfWidth;
+            bestSeg = s;
+          }
+        }
+      }
+    }
+
+    if (!bestSeg) return null;
+    return { dist: Math.sqrt(bestDist2), roadY: bestY, halfWidth: bestHalfW, seg: bestSeg };
+  }
+
+  queryNearestGlobal(
+    x: number,
+    z: number,
+    onlyMainRoute = false
+  ): { dist: number; roadY: number; halfWidth: number; seg: RoadSegment2D; px: number; pz: number } | null {
+    const projectSeg = (s: RoadSegment2D) => {
+      const vx = s.bx - s.ax;
+      const vz = s.bz - s.az;
+      const len2 = vx * vx + vz * vz;
+      const t = len2 > 1e-6 ? Math.max(0, Math.min(1, ((x - s.ax) * vx + (z - s.az) * vz) / len2)) : 0;
+      const px = s.ax + vx * t;
+      const pz = s.az + vz * t;
+      const dx = x - px;
+      const dz = z - pz;
+      return { d2: dx * dx + dz * dz, roadY: s.ay + (s.by - s.ay) * t, px, pz };
+    };
+
+    const local = this.queryNearest(x, z, onlyMainRoute);
+    if (local) {
+      const pr = projectSeg(local.seg);
+      return { ...local, px: pr.px, pz: pr.pz };
+    }
+
+    let bestDist2 = Infinity;
+    let bestY = 0;
+    let bestHalfW = 3;
+    let bestPx = x;
+    let bestPz = z;
+    let bestSeg: RoadSegment2D | null = null;
+
+    for (let i = 0; i < this.allSegments.length; i++) {
+      const s = this.allSegments[i];
+      if (onlyMainRoute && !s.isMainRoute) continue;
+      const pr = projectSeg(s);
+      if (pr.d2 < bestDist2) {
+        bestDist2 = pr.d2;
+        bestY = pr.roadY;
+        bestHalfW = s.halfWidth;
+        bestPx = pr.px;
+        bestPz = pr.pz;
+        bestSeg = s;
+      }
+    }
+
+    if (!bestSeg) return null;
+    return { dist: Math.sqrt(bestDist2), roadY: bestY, halfWidth: bestHalfW, seg: bestSeg, px: bestPx, pz: bestPz };
+  }
+}
+
+function resamplePolyline(points: Vec2[], stepMeters: number, closed = false): Vec2[] {
+  if (points.length < 2) return points;
+  const src = closed ? [...points, points[0]] : points;
+  const result: Vec2[] = [src[0]];
+  for (let i = 0; i < src.length - 1; i++) {
+    const a = src[i];
+    const b = src[i + 1];
+    const dist = Math.hypot(b.x - a.x, b.z - a.z);
+    if (dist < 0.2) continue;
+    const steps = Math.max(1, Math.ceil(dist / stepMeters));
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      result.push({ x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t });
+    }
+  }
+  return result;
+}
+
+function smoothPolyline2D(points: Vec2[], iterations = 1, closed = false): Vec2[] {
+  if (points.length < 3) return points;
+  let pts = points;
+  for (let iter = 0; iter < iterations; iter++) {
+    const next: Vec2[] = [];
+    if (!closed) next.push(pts[0]);
+    const end = closed ? pts.length : pts.length - 1;
+    for (let i = 0; i < end; i++) {
+      const p0 = pts[i];
+      const p1 = pts[(i + 1) % pts.length];
+      next.push({ x: p0.x * 0.75 + p1.x * 0.25, z: p0.z * 0.75 + p1.z * 0.25 });
+      next.push({ x: p0.x * 0.25 + p1.x * 0.75, z: p0.z * 0.25 + p1.z * 0.75 });
+    }
+    if (!closed) next.push(pts[pts.length - 1]);
+    pts = next;
+  }
+  return pts;
+}
+
+/**
+ * Smooths road elevation with a physical metric Gaussian filter + vertical curvature clamp (C2 smooth)
+ * so real hills, crests, and valleys are 100% preserved while 2-10m LiDAR spikes, ditches, and
+ * triangle creases are completely eliminated — silky smooth even at 200+ km/h in Assetto Corsa!
+ */
+function smoothRoadElevationProfile(
+  pts: Vec3[],
+  stepMeters: number,
+  closed = false,
+  windowMeters = 15.0
+): Vec3[] {
+  if (pts.length < 3) return pts;
+  const out = pts.map((p) => ({ ...p }));
+  const radius = Math.max(2, Math.min(24, Math.round(windowMeters / Math.max(1.5, stepMeters))));
+
+  // 3 Gaussian low-pass passes remove micro-bumps and culvert/ditch noise without shifting real hills
+  for (let pass = 0; pass < 3; pass++) {
+    const src = out.map((p) => p.y);
+    for (let i = 0; i < out.length; i++) {
+      let sum = 0;
+      let wSum = 0;
+      for (let k = -radius; k <= radius; k++) {
+        let idx = i + k;
+        if (closed) idx = ((idx % out.length) + out.length) % out.length;
+        else idx = Math.max(0, Math.min(out.length - 1, idx));
+        const w = Math.exp(-(k * k) / (radius * radius * 0.42));
+        sum += src[idx] * w;
+        wSum += w;
+      }
+      out[i].y = sum / wSum;
+    }
+  }
+
+  // Vertical curvature relaxation (clamps |d2y/ds2| <= 0.0055 m^-1, i.e., vertical curve radius >= 180m!)
+  const maxSecondDeriv = 0.0055;
+  for (let iter = 0; iter < 6; iter++) {
+    const src = out.map((p) => p.y);
+    const start = closed ? 0 : 1;
+    const end = closed ? out.length : out.length - 1;
+    for (let i = start; i < end; i++) {
+      const iPrev = closed ? (i - 1 + out.length) % out.length : i - 1;
+      const iNext = closed ? (i + 1) % out.length : i + 1;
+      const ds1 = Math.max(0.5, Math.hypot(out[i].x - out[iPrev].x, out[i].z - out[iPrev].z));
+      const ds2 = Math.max(0.5, Math.hypot(out[iNext].x - out[i].x, out[iNext].z - out[i].z));
+      const dsAvg = (ds1 + ds2) * 0.5;
+      const slope1 = (src[i] - src[iPrev]) / ds1;
+      const slope2 = (src[iNext] - src[i]) / ds2;
+      const curv = (slope2 - slope1) / dsAvg;
+      if (Math.abs(curv) > maxSecondDeriv) {
+        const targetY = (src[iPrev] * ds2 + src[iNext] * ds1) / (ds1 + ds2);
+        out[i].y = src[i] * 0.45 + targetY * 0.55;
+      }
+    }
+  }
+
+  return out;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Generates a realistic road ribbon + feathered alpha-tested asphalt_edge skirt + gravel verge + optional lane markings!
+ */
+function addRoadRibbon(
+  acc: MeshAccumulator,
+  edgeAcc: MeshAccumulator | null,
+  markingAcc: MeshAccumulator | null,
+  shoulderAcc: MeshAccumulator | null,
+  kerbAcc: MeshAccumulator | null,
+  pts: Vec3[],
+  width: number,
+  yOffset: number,
+  hasSidewalk: boolean,
+  hasMarkings: boolean,
+  spatialGrid: RoadSpatialGrid,
+  isMainRoute: boolean,
+  closed = false
+): number {
+  if (pts.length < 2) return 0;
+
+  const isLoop = closed && pts.length >= 3;
+  const ringCount = isLoop ? pts.length + 1 : pts.length;
+  const halfW = width * 0.5;
+  const edgeW = 0.45; // Ragged feathered asphalt_edge width!
+  const shoulderW = 3.4; // Wide shoulder bridging seamlessly down into deeply carved terrain!
+  const shoulderDrop = -0.82;
+  let totalDist = 0;
+
+  const leftRoadIdx: number[] = [];
+  const centerRoadIdx: number[] = [];
+  const rightRoadIdx: number[] = [];
+
+  const leftEdgeIn: number[] = [];
+  const leftEdgeOut: number[] = [];
+  const rightEdgeIn: number[] = [];
+  const rightEdgeOut: number[] = [];
+
+  const leftShIn: number[] = [];
+  const leftShOut: number[] = [];
+  const rightShIn: number[] = [];
+  const rightShOut: number[] = [];
+
+  const leftKerbInner: number[] = [];
+  const leftKerbOuter: number[] = [];
+  const rightKerbInner: number[] = [];
+  const rightKerbOuter: number[] = [];
+
+  const segMeta: Array<{ p: Vec3; rx: number; rz: number; py: number; dist: number }> = [];
+
+  for (let r = 0; r < ringCount; r++) {
+    const i = r % pts.length;
+    const p = pts[i];
+    if (r > 0) {
+      const prevSeg = pts[(r - 1) % pts.length];
+      totalDist += Math.hypot(p.x - prevSeg.x, p.z - prevSeg.z);
+      spatialGrid.addSegment({
+        ax: prevSeg.x,
+        az: prevSeg.z,
+        ay: prevSeg.y + yOffset,
+        bx: p.x,
+        bz: p.z,
+        by: p.y + yOffset,
+        halfWidth: halfW,
+        isMainRoute,
+        hasShoulder: shoulderAcc !== null,
+      });
+    }
+
+    const prev = isLoop ? pts[(i - 1 + pts.length) % pts.length] : pts[Math.max(0, i - 1)];
+    const next = isLoop ? pts[(i + 1) % pts.length] : pts[Math.min(pts.length - 1, i + 1)];
+    let tx = next.x - prev.x;
+    let tz = next.z - prev.z;
+    const tlen = Math.hypot(tx, tz) || 1;
+    tx /= tlen;
+    tz /= tlen;
+    const rx = -tz;
+    const rz = tx;
+
+    const vCoord = totalDist / 9.0;
+    const py = p.y + yOffset;
+    const crown = isMainRoute ? 0.015 : 0.010;
+
+    // Anti-fold protection on tight hairpins: shrink local half-width & shoulder so edges never fold across the opposite lane
+    let localHalfW = halfW;
+    let localShoulderW = shoulderW;
+    if (isLoop || (i > 0 && i < pts.length - 1)) {
+      const a = prev, c = next;
+      const v1x = p.x - a.x, v1z = p.z - a.z;
+      const v2x = c.x - p.x, v2z = c.z - p.z;
+      const l1 = Math.hypot(v1x, v1z) || 1;
+      const l2 = Math.hypot(v2x, v2z) || 1;
+      const dot = Math.max(-1, Math.min(1, (v1x * v2x + v1z * v2z) / (l1 * l2)));
+      if (dot < 0.72) {
+        localHalfW = Math.max(halfW * 0.78, Math.min(halfW, Math.min(l1, l2) * 1.15));
+      }
+      if (dot < 0.88) {
+        localShoulderW = Math.max(1.3, Math.min(shoulderW, Math.min(l1, l2) * 0.9));
+      }
+    }
+
+    segMeta.push({ p, rx, rz, py: py + crown, dist: totalDist });
+
+    const lRoadX = p.x - rx * localHalfW;
+    const lRoadZ = p.z - rz * localHalfW;
+    const rRoadX = p.x + rx * localHalfW;
+    const rRoadZ = p.z + rz * localHalfW;
+
+    leftRoadIdx.push(acc.addVertex(lRoadX, py, lRoadZ, -rx * 0.012, 0.9999, -rz * 0.012, 0.0, vCoord, rx, 0, rz));
+    centerRoadIdx.push(acc.addVertex(p.x, py + crown, p.z, 0, 1, 0, 0.5, vCoord, rx, 0, rz));
+    rightRoadIdx.push(acc.addVertex(rRoadX, py, rRoadZ, rx * 0.012, 0.9999, rz * 0.012, 1.0, vCoord, rx, 0, rz));
+
+    // Feathered alpha-tested ragged asphalt edge blending onto gravel/grass
+    if (edgeAcc && !hasSidewalk) {
+      const lEx = lRoadX - rx * edgeW;
+      const lEz = lRoadZ - rz * edgeW;
+      const rEx = rRoadX + rx * edgeW;
+      const rEz = rRoadZ + rz * edgeW;
+      leftEdgeIn.push(edgeAcc.addVertex(lRoadX + rx * 0.05, py + 0.012, lRoadZ + rz * 0.05, 0, 1, 0, 0.0, vCoord * 1.4, rx, 0, rz));
+      leftEdgeOut.push(edgeAcc.addVertex(lEx, py - 0.06, lEz, -rx * 0.12, 0.99, -rz * 0.12, 1.0, vCoord * 1.4, rx, 0, rz));
+      rightEdgeIn.push(edgeAcc.addVertex(rRoadX - rx * 0.05, py + 0.012, rRoadZ - rz * 0.05, 0, 1, 0, 0.0, vCoord * 1.4, rx, 0, rz));
+      rightEdgeOut.push(edgeAcc.addVertex(rEx, py - 0.06, rEz, rx * 0.12, 0.99, rz * 0.12, 1.0, vCoord * 1.4, rx, 0, rz));
+    }
+
+    if (shoulderAcc) {
+      const lOutX = p.x - rx * (localHalfW + localShoulderW);
+      const lOutZ = p.z - rz * (localHalfW + localShoulderW);
+      const rOutX = p.x + rx * (localHalfW + localShoulderW);
+      const rOutZ = p.z + rz * (localHalfW + localShoulderW);
+      leftShIn.push(shoulderAcc.addVertex(lRoadX, py - 0.02, lRoadZ, 0, 1, 0, 0.1, vCoord, rx, 0, rz));
+      leftShOut.push(shoulderAcc.addVertex(lOutX, py + shoulderDrop, lOutZ, -rx * 0.25, 0.96, -rz * 0.25, 0.9, vCoord, rx, 0, rz));
+      rightShIn.push(shoulderAcc.addVertex(rRoadX, py - 0.02, rRoadZ, 0, 1, 0, 0.1, vCoord, rx, 0, rz));
+      rightShOut.push(shoulderAcc.addVertex(rOutX, py + shoulderDrop, rOutZ, rx * 0.25, 0.96, rz * 0.25, 0.9, vCoord, rx, 0, rz));
+    }
+
+    if (hasSidewalk && kerbAcc) {
+      const sw = isMainRoute ? 0.85 : 1.35;
+      const ky = py + (isMainRoute ? 0.035 : 0.11);
+      leftKerbInner.push(kerbAcc.addVertex(lRoadX, ky, lRoadZ, 0, 1, 0, 0, vCoord, rx, 0, rz));
+      leftKerbOuter.push(kerbAcc.addVertex(lRoadX - rx * sw, ky - 0.03, lRoadZ - rz * sw, 0, 1, 0, 1, vCoord, rx, 0, rz));
+      rightKerbInner.push(kerbAcc.addVertex(rRoadX, ky, rRoadZ, 0, 1, 0, 0, vCoord, rx, 0, rz));
+      rightKerbOuter.push(kerbAcc.addVertex(rRoadX + rx * sw, ky - 0.03, rRoadZ + rz * sw, 0, 1, 0, 1, vCoord, rx, 0, rz));
+    }
+  }
+
+  for (let i = 0; i < ringCount - 1; i++) {
+    acc.addQuad(leftRoadIdx[i], centerRoadIdx[i], centerRoadIdx[i + 1], leftRoadIdx[i + 1]);
+    acc.addQuad(centerRoadIdx[i], rightRoadIdx[i], rightRoadIdx[i + 1], centerRoadIdx[i + 1]);
+
+    if (edgeAcc && !hasSidewalk) {
+      edgeAcc.addQuad(leftEdgeOut[i], leftEdgeIn[i], leftEdgeIn[i + 1], leftEdgeOut[i + 1]);
+      edgeAcc.addQuad(rightEdgeIn[i], rightEdgeOut[i], rightEdgeOut[i + 1], rightEdgeIn[i + 1]);
+    }
+    if (shoulderAcc) {
+      shoulderAcc.addQuad(leftShOut[i], leftShIn[i], leftShIn[i + 1], leftShOut[i + 1]);
+      shoulderAcc.addQuad(rightShIn[i], rightShOut[i], rightShOut[i + 1], rightShIn[i + 1]);
+    }
+    if (hasSidewalk && kerbAcc) {
+      kerbAcc.addQuad(leftKerbOuter[i], leftKerbInner[i], leftKerbInner[i + 1], leftKerbOuter[i + 1]);
+      kerbAcc.addQuad(rightKerbInner[i], rightKerbOuter[i], rightKerbOuter[i + 1], rightKerbInner[i + 1]);
+    }
+  }
+
+  // Separate crisp lane markings ONLY on roads wide enough for markings!
+  if (hasMarkings && markingAcc && segMeta.length >= 2) {
+    const lineHalfW = 0.065;
+    const yMark = 0.022;
+    const edgeOff = halfW - 0.22;
+
+    for (let i = 0; i < segMeta.length - 1; i++) {
+      const m0 = segMeta[i];
+      const m1 = segMeta[i + 1];
+
+      // Solid edge stripes
+      for (const side of [-1, 1] as const) {
+        const ax = m0.p.x + m0.rx * edgeOff * side;
+        const az = m0.p.z + m0.rz * edgeOff * side;
+        const bx = m1.p.x + m1.rx * edgeOff * side;
+        const bz = m1.p.z + m1.rz * edgeOff * side;
+        const v0 = markingAcc.addVertex(ax - m0.rx * lineHalfW, m0.py + yMark - 0.02, az - m0.rz * lineHalfW, 0, 1, 0, 0, 0);
+        const v1 = markingAcc.addVertex(ax + m0.rx * lineHalfW, m0.py + yMark - 0.02, az + m0.rz * lineHalfW, 0, 1, 0, 1, 0);
+        const v2 = markingAcc.addVertex(bx + m1.rx * lineHalfW, m1.py + yMark - 0.02, bz + m1.rz * lineHalfW, 0, 1, 0, 1, 1);
+        const v3 = markingAcc.addVertex(bx - m1.rx * lineHalfW, m1.py + yMark - 0.02, bz - m1.rz * lineHalfW, 0, 1, 0, 0, 1);
+        markingAcc.addQuad(v0, v1, v2, v3);
+      }
+
+      // Dashed center line (3m dash / 5m gap)
+      if ((m0.dist % 8.5) < 3.6) {
+        const v0 = markingAcc.addVertex(m0.p.x - m0.rx * lineHalfW, m0.py + yMark, m0.p.z - m0.rz * lineHalfW, 0, 1, 0, 0, 0);
+        const v1 = markingAcc.addVertex(m0.p.x + m0.rx * lineHalfW, m0.py + yMark, m0.p.z + m0.rz * lineHalfW, 0, 1, 0, 1, 0);
+        const v2 = markingAcc.addVertex(m1.p.x + m1.rx * lineHalfW, m1.py + yMark, m1.p.z + m1.rz * lineHalfW, 0, 1, 0, 1, 1);
+        const v3 = markingAcc.addVertex(m1.p.x - m1.rx * lineHalfW, m1.py + yMark, m1.p.z - m1.rz * lineHalfW, 0, 1, 0, 0, 1);
+        markingAcc.addQuad(v0, v1, v2, v3);
+      }
+    }
+  }
+
+  return totalDist;
+}
+
+function addBox(
+  acc: MeshAccumulator,
+  cx: number, cy: number, cz: number,
+  hx: number, hy: number, hz: number,
+  dirX: number, dirZ: number,
+  uScaleOverride?: number
+): void {
+  const len = Math.hypot(dirX, dirZ) || 1;
+  const fx = dirX / len;
+  const fz = dirZ / len;
+  const rx = -fz;
+  const rz = fx;
+
+  const p = (lx: number, ly: number, lz: number): [number, number, number] => [
+    cx + rx * lx + fx * lz,
+    cy + ly,
+    cz + rz * lx + fz * lz,
+  ];
+
+  const corners = [
+    p(-hx, -hy, -hz), p(hx, -hy, -hz), p(hx, -hy, hz), p(-hx, -hy, hz),
+    p(-hx, hy, -hz), p(hx, hy, -hz), p(hx, hy, hz), p(-hx, hy, hz),
+  ];
+
+  const uS = uScaleOverride ?? Math.max(1, hx * 0.5);
+  const addFace = (i0: number, i1: number, i2: number, i3: number, nx: number, ny: number, nz: number, uScale = 1, vScale = 1) => {
+    const a = acc.addVertex(corners[i0][0], corners[i0][1], corners[i0][2], nx, ny, nz, 0, vScale);
+    const b = acc.addVertex(corners[i1][0], corners[i1][1], corners[i1][2], nx, ny, nz, uScale, vScale);
+    const c = acc.addVertex(corners[i2][0], corners[i2][1], corners[i2][2], nx, ny, nz, uScale, 0);
+    const d = acc.addVertex(corners[i3][0], corners[i3][1], corners[i3][2], nx, ny, nz, 0, 0);
+    acc.addQuad(a, b, c, d);
+  };
+
+  addFace(4, 5, 6, 7, 0, 1, 0, 1, 1);
+  addFace(3, 2, 6, 7, fx, 0, fz, uS, 1);
+  addFace(1, 0, 4, 5, -fx, 0, -fz, uS, 1);
+  addFace(2, 1, 5, 6, rx, 0, rz, 1, 1);
+  addFace(0, 3, 7, 4, -rx, 0, -rz, 1, 1);
+}
+
+function addTaperedCylinder(
+  acc: MeshAccumulator,
+  x: number, yBottom: number, z: number,
+  height: number,
+  rBottom: number,
+  rTop: number,
+  sides: number,
+  angleOffset: number
+): void {
+  const ringBot: number[] = [];
+  const ringTop: number[] = [];
+  for (let i = 0; i <= sides; i++) {
+    const frac = i / sides;
+    const a = angleOffset + frac * Math.PI * 2;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    ringBot.push(acc.addVertex(x + ca * rBottom, yBottom, z + sa * rBottom, ca, 0.1, sa, frac * 2, height * 0.4));
+    ringTop.push(acc.addVertex(x + ca * rTop, yBottom + height, z + sa * rTop, ca, 0.1, sa, frac * 2, 0));
+  }
+  for (let i = 0; i < sides; i++) {
+    acc.addQuad(ringBot[i], ringBot[i + 1], ringTop[i + 1], ringTop[i]);
+  }
+}
+
+/**
+ * Adds a double-sided tilted alpha-tested botanical foliage branch card (WorldLaps nt_leaves / ksTree style).
+ */
+function addBranchCard(
+  acc: MeshAccumulator,
+  cx: number, cy: number, cz: number,
+  width: number, height: number,
+  yaw: number, tilt: number
+): void {
+  const hw = width * 0.5;
+  const hh = height * 0.5;
+  const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
+  const cosT = Math.cos(tilt), sinT = Math.sin(tilt);
+
+  // Local axes: right = (cosY, 0, sinY), up = (-sinY*sinT, cosT, cosY*sinT)
+  const rx = cosY, rz = sinY;
+  const ux = -sinY * sinT, uy = cosT, uz = cosY * sinT;
+  const nx = -sinY * cosT, ny = Math.max(0.35, sinT + 0.35), nz = cosY * cosT;
+  const nl = Math.hypot(nx, ny, nz) || 1;
+
+  const p0: [number, number, number] = [cx - rx * hw - ux * hh, cy - uy * hh, cz - rz * hw - uz * hh];
+  const p1: [number, number, number] = [cx + rx * hw - ux * hh, cy - uy * hh, cz + rz * hw - uz * hh];
+  const p2: [number, number, number] = [cx + rx * hw + ux * hh, cy + uy * hh, cz + rz * hw + uz * hh];
+  const p3: [number, number, number] = [cx - rx * hw + ux * hh, cy + uy * hh, cz - rz * hw + uz * hh];
+
+  // Front face
+  const v0 = acc.addVertex(p0[0], p0[1], p0[2], nx / nl, ny / nl, nz / nl, 0, 1);
+  const v1 = acc.addVertex(p1[0], p1[1], p1[2], nx / nl, ny / nl, nz / nl, 1, 1);
+  const v2 = acc.addVertex(p2[0], p2[1], p2[2], nx / nl, ny / nl, nz / nl, 1, 0);
+  const v3 = acc.addVertex(p3[0], p3[1], p3[2], nx / nl, ny / nl, nz / nl, 0, 0);
+  acc.addQuad(v0, v1, v2, v3);
+
+  // Back face
+  const b0 = acc.addVertex(p1[0], p1[1], p1[2], -nx / nl, ny / nl, -nz / nl, 0, 1);
+  const b1 = acc.addVertex(p0[0], p0[1], p0[2], -nx / nl, ny / nl, -nz / nl, 1, 1);
+  const b2 = acc.addVertex(p3[0], p3[1], p3[2], -nx / nl, ny / nl, -nz / nl, 1, 0);
+  const b3 = acc.addVertex(p2[0], p2[1], p2[2], -nx / nl, ny / nl, -nz / nl, 0, 0);
+  acc.addQuad(b0, b1, b2, b3);
+}
+
+/**
+ * WorldLaps-style Botanical 3D Tree:
+ * Real CC0 bark trunk + 6-9 multi-angle alpha-tested botanical branch/leaf clusters (ksTree)!
+ * Casts natural lacy shadows onto the asphalt and looks crisp up close AND at distance!
+ */
+function addBotanicalTree(
+  trunkAcc: MeshAccumulator,
+  leavesAcc: MeshAccumulator,
+  x: number, y: number, z: number,
+  height: number,
+  isPine: boolean,
+  seed: number
+): void {
+  const trunkH = isPine ? height * 0.72 : height * 0.62;
+  const trunkR = Math.max(0.18, height * (isPine ? 0.024 : 0.032));
+  addTaperedCylinder(trunkAcc, x, y - 0.5, z, trunkH + 0.5, trunkR * 1.35, trunkR * 0.25, 6, seed);
+
+  if (isPine) {
+    // 4 tiers of outward-splayed pine bough clusters
+    const tiers = 4;
+    for (let t = 0; t < tiers; t++) {
+      const frac = t / (tiers - 1);
+      const tierY = y + height * (0.28 + frac * 0.58);
+      const spread = height * (0.30 * (1 - frac * 0.62));
+      const cardW = spread * 2.1;
+      const cardH = height * (0.28 * (1 - frac * 0.35));
+      for (let k = 0; k < 2; k++) {
+        const yaw = seed + t * 1.1 + k * (Math.PI * 0.5);
+        addBranchCard(leavesAcc, x, tierY, z, cardW, cardH, yaw, 0.35);
+      }
+    }
+  } else {
+    // Lush multi-plane broadleaf canopy: 3 vertical crossing planes + 4 tilted upper crown boughs
+    const crownY = y + height * 0.66;
+    const crownW = height * 0.66;
+    const crownH = height * 0.56;
+
+    for (let k = 0; k < 3; k++) {
+      const yaw = seed + k * (Math.PI / 3);
+      addBranchCard(leavesAcc, x, crownY, z, crownW, crownH, yaw, 0.14);
+    }
+    for (let k = 0; k < 3; k++) {
+      const a = seed * 1.7 + k * ((Math.PI * 2) / 3);
+      const ox = Math.cos(a) * crownW * 0.26;
+      const oz = Math.sin(a) * crownW * 0.26;
+      addBranchCard(leavesAcc, x + ox, crownY + crownH * 0.16, z + oz, crownW * 0.72, crownH * 0.64, a + 0.5, 0.58);
+    }
+  }
+}
+
+/**
+ * Adds a roadside 3D boulder / verge stone (WorldLaps verge_stone style).
+ */
+function addVergeStone(acc: MeshAccumulator, cx: number, cy: number, cz: number, radius: number, seed: number): void {
+  const rings = 3, segs = 5;
+  const verts: number[][] = [];
+  for (let r = 0; r <= rings; r++) {
+    const phi = (r / rings) * Math.PI;
+    const sinP = Math.sin(phi), cosP = Math.cos(phi);
+    const row: number[] = [];
+    for (let s = 0; s <= segs; s++) {
+      const theta = (s / segs) * Math.PI * 2 + seed;
+      const j = 0.78 + 0.35 * Math.abs(Math.sin(theta * 2.3 + phi * 1.9 + seed));
+      const vx = cx + sinP * Math.cos(theta) * radius * j;
+      const vy = cy + cosP * radius * 0.65 * j + radius * 0.25;
+      const vz = cz + sinP * Math.sin(theta) * radius * j;
+      row.push(acc.addVertex(vx, vy, vz, sinP * Math.cos(theta), cosP, sinP * Math.sin(theta), s / segs, r / rings));
+    }
+    verts.push(row);
+  }
+  for (let r = 0; r < rings; r++) {
+    for (let s = 0; s < segs; s++) {
+      acc.addQuad(verts[r][s], verts[r][s + 1], verts[r + 1][s + 1], verts[r + 1][s]);
+    }
+  }
+}
+
+/**
+ * Adds a dense cross-card roadside grass/weed tuft (WorldLaps verge_tuft).
+ */
+function addVergeTuft(acc: MeshAccumulator, x: number, y: number, z: number, width: number, height: number, yaw: number): void {
+  addBranchCard(acc, x, y + height * 0.45, z, width, height, yaw, 0.08);
+  addBranchCard(acc, x, y + height * 0.45, z, width, height, yaw + Math.PI * 0.5, 0.08);
+}
+
+function addGuardrailRun(
+  guardAcc: MeshAccumulator,
+  pts: Vec3[],
+  startIdx: number,
+  endIdx: number,
+  side: -1 | 1,
+  offsetFromCenter: number
+): void {
+  if (endIdx - startIdx < 1) return;
+  const railBottom = 0.48, railTop = 0.82, railThick = 0.08;
+  let distAcc = 0;
+
+  for (let i = startIdx; i < endIdx; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const segLen = Math.hypot(dx, dz);
+    if (segLen < 0.3) continue;
+    const fx = dx / segLen, fz = dz / segLen;
+    const rx = -fz * side, rz = fx * side;
+
+    const ax = a.x + rx * offsetFromCenter, az = a.z + rz * offsetFromCenter;
+    const bx = b.x + rx * offsetFromCenter, bz = b.z + rz * offsetFromCenter;
+    const u0 = distAcc / 4.0, u1 = (distAcc + segLen) / 4.0;
+    const inAx = ax - rx * railThick, inAz = az - rz * railThick;
+    const inBx = bx - rx * railThick, inBz = bz - rz * railThick;
+
+    const v0 = guardAcc.addVertex(inAx, a.y + railBottom, inAz, -rx, 0, -rz, u0, 1);
+    const v1 = guardAcc.addVertex(inBx, b.y + railBottom, inBz, -rx, 0, -rz, u1, 1);
+    const v2 = guardAcc.addVertex(inBx, b.y + railTop, inBz, -rx, 0, -rz, u1, 0);
+    const v3 = guardAcc.addVertex(inAx, a.y + railTop, inAz, -rx, 0, -rz, u0, 0);
+    if (side === 1) guardAcc.addQuad(v0, v1, v2, v3);
+    else guardAcc.addQuad(v1, v0, v3, v2);
+
+    const o0 = guardAcc.addVertex(ax, a.y + railBottom, az, rx, 0, rz, u0, 1);
+    const o1 = guardAcc.addVertex(bx, b.y + railBottom, bz, rx, 0, rz, u1, 1);
+    const o2 = guardAcc.addVertex(bx, b.y + railTop, bz, rx, 0, rz, u1, 0);
+    const o3 = guardAcc.addVertex(ax, a.y + railTop, az, rx, 0, rz, u0, 0);
+    if (side === 1) { guardAcc.addQuad(o1, o0, o3, o2); guardAcc.addQuad(v3, v2, o2, o3); }
+    else { guardAcc.addQuad(o0, o1, o2, o3); guardAcc.addQuad(v2, v3, o3, o2); }
+
+    if (Math.floor((distAcc + segLen) / 4.0) > Math.floor(distAcc / 4.0) || i === startIdx) {
+      addBox(guardAcc, ax, a.y + 0.32, az, 0.06, 0.52, 0.06, fx, fz, 1);
+    }
+    distAcc += segLen;
+  }
+}
+
+/**
+ * Adds a stone retaining wall along steep uphill cuts next to mountain roads!
+ */
+function addRetainingWallRun(
+  retAcc: MeshAccumulator,
+  pts: Vec3[],
+  startIdx: number,
+  endIdx: number,
+  side: -1 | 1,
+  offsetFromCenter: number,
+  wallHeight = 2.6
+): void {
+  if (endIdx - startIdx < 1) return;
+  let distAcc = 0;
+  for (let i = startIdx; i < endIdx; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const segLen = Math.hypot(dx, dz);
+    if (segLen < 0.3) continue;
+    const fx = dx / segLen, fz = dz / segLen;
+    const rx = -fz * side, rz = fx * side;
+    const ax = a.x + rx * offsetFromCenter, az = a.z + rz * offsetFromCenter;
+    const bx = b.x + rx * offsetFromCenter, bz = b.z + rz * offsetFromCenter;
+    const u0 = distAcc / 4.0, u1 = (distAcc + segLen) / 4.0;
+    const y0a = a.y - 0.6, y1a = a.y + wallHeight;
+    const y0b = b.y - 0.6, y1b = b.y + wallHeight;
+
+    const v0 = retAcc.addVertex(ax, y0a, az, -rx, 0.1, -rz, u0, 1);
+    const v1 = retAcc.addVertex(bx, y0b, bz, -rx, 0.1, -rz, u1, 1);
+    const v2 = retAcc.addVertex(bx + rx * 0.25, y1b, bz + rz * 0.25, -rx, 0.1, -rz, u1, 0);
+    const v3 = retAcc.addVertex(ax + rx * 0.25, y1a, az + rz * 0.25, -rx, 0.1, -rz, u0, 0);
+    if (side === 1) retAcc.addQuad(v0, v1, v2, v3);
+    else retAcc.addQuad(v1, v0, v3, v2);
+    distAcc += segLen;
+  }
+}
+
+function addFenceOrWallPolyline(acc: MeshAccumulator, pts: Vec3[], height: number, doubleSided: boolean): void {
+  let uAcc = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.25) continue;
+    const nx = dz / len, nz = -dx / len;
+    const u0 = uAcc / 3.0, u1 = (uAcc + len) / 3.0;
+    uAcc += len;
+
+    const v0 = acc.addVertex(a.x, a.y - 0.15, a.z, nx, 0, nz, u0, 1);
+    const v1 = acc.addVertex(b.x, b.y - 0.15, b.z, nx, 0, nz, u1, 1);
+    const v2 = acc.addVertex(b.x, b.y + height, b.z, nx, 0, nz, u1, 0);
+    const v3 = acc.addVertex(a.x, a.y + height, a.z, nx, 0, nz, u0, 0);
+    acc.addQuad(v0, v1, v2, v3);
+
+    if (doubleSided) {
+      const b0 = acc.addVertex(b.x, b.y - 0.15, b.z, -nx, 0, -nz, u0, 1);
+      const b1 = acc.addVertex(a.x, a.y - 0.15, a.z, -nx, 0, -nz, u1, 1);
+      const b2 = acc.addVertex(a.x, a.y + height, a.z, -nx, 0, -nz, u1, 0);
+      const b3 = acc.addVertex(b.x, b.y + height, b.z, -nx, 0, -nz, u0, 0);
+      acc.addQuad(b0, b1, b2, b3);
+    }
+  }
+}
+
+function addRallyBarricade(
+  barrierAcc: MeshAccumulator,
+  legAcc: MeshAccumulator,
+  cx: number, groundY: number, cz: number,
+  halfWidth: number,
+  dirX: number, dirZ: number
+): void {
+  const len = Math.hypot(dirX, dirZ) || 1;
+  const fx = dirX / len, fz = dirZ / len;
+  const rx = -fz, rz = fx;
+
+  // Slender red-and-white horizontal European road-closure board at realistic waist height (0.85m)
+  addBox(barrierAcc, cx, groundY + 0.86, cz, halfWidth, 0.13, 0.035, fx, fz, Math.max(1, halfWidth * 0.9));
+  // Lower secondary reflective rail at 0.45m
+  addBox(barrierAcc, cx, groundY + 0.45, cz, halfWidth * 0.96, 0.07, 0.03, fx, fz, Math.max(1, halfWidth * 0.9));
+
+  // Two slim dark steel support trestle legs near the ends
+  const legOff = Math.max(0.45, halfWidth - 0.35);
+  for (const side of [-1, 1] as const) {
+    const lx = cx + rx * legOff * side;
+    const lz = cz + rz * legOff * side;
+    addBox(legAcc, lx, groundY + 0.52, lz, 0.035, 0.56, 0.04, fx, fz, 1);
+    addBox(legAcc, lx, groundY + 0.04, lz, 0.05, 0.04, 0.36, fx, fz, 1);
+  }
+}
+
+function addStartFinishGantry(gantryAcc: MeshAccumulator, pos: Vec3, dirX: number, dirZ: number, roadWidth: number): void {
+  const halfSpan = roadWidth * 0.5 + 3.2; // Extra-wide pillar clearance well off the road!
+  const rx = -dirZ, rz = dirX;
+  const pillarH = 6.4;
+  addBox(gantryAcc, pos.x - rx * halfSpan, pos.y + pillarH * 0.5 - 0.6, pos.z - rz * halfSpan, 0.30, pillarH * 0.5 + 0.6, 0.30, dirX, dirZ, 1);
+  addBox(gantryAcc, pos.x + rx * halfSpan, pos.y + pillarH * 0.5 - 0.6, pos.z + rz * halfSpan, 0.30, pillarH * 0.5 + 0.6, 0.30, dirX, dirZ, 1);
+  addBox(gantryAcc, pos.x, pos.y + pillarH - 0.65, pos.z, halfSpan + 0.4, 0.70, 0.35, dirX, dirZ, 1);
+}
+
+function addStreetLampPole(lampAcc: MeshAccumulator, x: number, y: number, z: number, towardRoadX: number, towardRoadZ: number): void {
+  addTaperedCylinder(lampAcc, x, y - 0.4, z, 6.8, 0.11, 0.065, 6, 0);
+  const armLen = 1.6;
+  addBox(lampAcc, x + towardRoadX * (armLen * 0.5), y + 6.3, z + towardRoadZ * (armLen * 0.5), 0.07, 0.06, armLen * 0.5, towardRoadX, towardRoadZ, 1);
+  addBox(lampAcc, x + towardRoadX * armLen, y + 6.22, z + towardRoadZ * armLen, 0.18, 0.08, 0.32, towardRoadX, towardRoadZ, 1);
+}
+
+function polygonSignedArea(pts: Vec2[]): number {
+  let area = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    area += a.x * b.z - b.x * a.z;
+  }
+  return area * 0.5;
+}
+
+/**
+ * WorldLaps-Grade Building Generator:
+ * - Separate ground floor (ground_*) & upper floors (facade_*)
+ * - True oriented Gable Roof with triangular gable end walls along the building's longest axis!
+ * - 3D Balconies with concrete floor slab + iron railings on multi-story residential buildings!
+ */
+function addWorldLapsBuilding(
+  groundAcc: MeshAccumulator,
+  facadeAcc: MeshAccumulator,
+  roofAcc: MeshAccumulator,
+  balconyAcc: MeshAccumulator,
+  footprintRaw: Vec2[],
+  baseY: number,
+  height: number,
+  levels: number,
+  roofShape: 'flat' | 'gabled',
+  addBalconies: boolean
+): void {
+  let pts = footprintRaw.slice();
+  if (pts.length > 2) {
+    const f = pts[0], l = pts[pts.length - 1];
+    if (Math.hypot(f.x - l.x, f.z - l.z) < 0.1) pts.pop();
+  }
+  if (pts.length < 3) return;
+  if (polygonSignedArea(pts) > 0) pts = pts.reverse();
+
+  const yBottom = baseY - 2.6;
+  const groundTop = baseY + Math.min(height, 3.3);
+  const yTop = baseY + height;
+
+  // Find principal axis from longest wall edge (for true oriented gable roof!)
+  let cx = 0, cz = 0;
+  for (const p of pts) { cx += p.x; cz += p.z; }
+  cx /= pts.length;
+  cz /= pts.length;
+
+  let bestEdgeLen = 0;
+  let axisX = 1, axisZ = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const len = Math.hypot(dx, dz);
+    if (len > bestEdgeLen) {
+      bestEdgeLen = len;
+      axisX = dx / (len || 1);
+      axisZ = dz / (len || 1);
+    }
+  }
+  const perpX = -axisZ;
+  const perpZ = axisX;
+
+  // Extrude Ground Floor (0..3.3m) and Upper Floors (3.3m..yTop) separately!
+  let uAccum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const edgeLen = Math.hypot(dx, dz);
+    if (edgeLen < 0.25) continue;
+    const nx = dz / edgeLen, nz = -dx / edgeLen;
+    const tx = dx / edgeLen, tz = dz / edgeLen;
+
+    const u0 = uAccum / 9.2;
+    const u1 = (uAccum + edgeLen) / 9.2;
+    uAccum += edgeLen;
+
+    // Ground floor quad
+    const g0 = groundAcc.addVertex(a.x, yBottom, a.z, nx, 0, nz, u0, 1.35, tx, 0, tz);
+    const g1 = groundAcc.addVertex(b.x, yBottom, b.z, nx, 0, nz, u1, 1.35, tx, 0, tz);
+    const g2 = groundAcc.addVertex(b.x, groundTop, b.z, nx, 0, nz, u1, 0, tx, 0, tz);
+    const g3 = groundAcc.addVertex(a.x, groundTop, a.z, nx, 0, nz, u0, 0, tx, 0, tz);
+    groundAcc.addQuad(g0, g1, g2, g3);
+
+    // Upper facade quad (if multi-story)
+    if (yTop > groundTop + 0.5) {
+      const upperH = yTop - groundTop;
+      const vUpper = Math.max(0.5, upperH / 8.8);
+      const f0 = facadeAcc.addVertex(a.x, groundTop, a.z, nx, 0, nz, u0, vUpper, tx, 0, tz);
+      const f1 = facadeAcc.addVertex(b.x, groundTop, b.z, nx, 0, nz, u1, vUpper, tx, 0, tz);
+      const f2 = facadeAcc.addVertex(b.x, yTop, b.z, nx, 0, nz, u1, 0, tx, 0, tz);
+      const f3 = facadeAcc.addVertex(a.x, yTop, a.z, nx, 0, nz, u0, 0, tx, 0, tz);
+      facadeAcc.addQuad(f0, f1, f2, f3);
+
+      // 3D Balcony on wide upper walls (floor slab + front/side railing!)
+      if (addBalconies && levels >= 2 && edgeLen >= 5.2 && i % 2 === 0) {
+        const balCount = Math.min(2, Math.floor(edgeLen / 5.2));
+        for (let bk = 0; bk < balCount; bk++) {
+          const frac = (bk + 0.5) / balCount;
+          const bx = a.x + dx * frac + nx * 0.58;
+          const bz = a.z + dz * frac + nz * 0.58;
+          for (let lv = 1; lv < Math.min(levels, 4); lv++) {
+            const by = baseY + lv * 3.15;
+            if (by + 1.1 >= yTop) continue;
+            // Balcony floor slab
+            addBox(balconyAcc, bx, by, bz, 1.35, 0.08, 0.58, nx, nz, 1);
+            // Front handrail + side rails
+            addBox(balconyAcc, bx + nx * 0.52, by + 0.52, bz + nz * 0.52, 1.35, 0.48, 0.04, nx, nz, 1);
+            addBox(balconyAcc, bx - tx * 1.32, by + 0.52, bz - tz * 1.32, 0.04, 0.48, 0.55, nx, nz, 1);
+            addBox(balconyAcc, bx + tx * 1.32, by + 0.52, bz + tz * 1.32, 0.04, 0.48, 0.55, nx, nz, 1);
+          }
+        }
+      }
+    }
+  }
+
+  // Oriented bounding box in principal axis coordinates (for true rectangular gable roof!)
+  let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+  for (const p of pts) {
+    const du = (p.x - cx) * axisX + (p.z - cz) * axisZ;
+    const dv = (p.x - cx) * perpX + (p.z - cz) * perpZ;
+    if (du < minU) minU = du;
+    if (du > maxU) maxU = du;
+    if (dv < minV) minV = dv;
+    if (dv > maxV) maxV = dv;
+  }
+
+  const lenU = maxU - minU;
+  const lenV = maxV - minV;
+  const isRectLike = pts.length === 4 || (lenU > 3 && lenV > 3 && lenU / lenV < 3.8);
+
+  if (roofShape === 'gabled' && isRectLike && lenV < 18) {
+    const eave = 0.45;
+    const ridgeH = Math.min(4.2, Math.max(1.8, lenV * 0.34));
+    const midV = (minV + maxV) * 0.5;
+
+    const toWorld = (u: number, v: number, y: number): [number, number, number] => [
+      cx + axisX * u + perpX * v,
+      y,
+      cz + axisZ * u + perpZ * v,
+    ];
+
+    // Ridge endpoints (with overhang along U)
+    const r0 = toWorld(minU - eave, midV, yTop + ridgeH);
+    const r1 = toWorld(maxU + eave, midV, yTop + ridgeH);
+    // Left eave (minV - eave) & Right eave (maxV + eave)
+    const l0 = toWorld(minU - eave, minV - eave, yTop - 0.12);
+    const l1 = toWorld(maxU + eave, minV - eave, yTop - 0.12);
+    const k0 = toWorld(minU - eave, maxV + eave, yTop - 0.12);
+    const k1 = toWorld(maxU + eave, maxV + eave, yTop - 0.12);
+
+    const slopeLen = Math.hypot(lenV * 0.5 + eave, ridgeH);
+    const uTile = (lenU + eave * 2) / 4.2;
+    const vTile = slopeLen / 3.8;
+
+    // Slope 1 (-perp normal)
+    const n1x = -perpX * (ridgeH / slopeLen), n1y = (lenV * 0.5 + eave) / slopeLen, n1z = -perpZ * (ridgeH / slopeLen);
+    const s1a = roofAcc.addVertex(l0[0], l0[1], l0[2], n1x, n1y, n1z, 0, vTile);
+    const s1b = roofAcc.addVertex(l1[0], l1[1], l1[2], n1x, n1y, n1z, uTile, vTile);
+    const s1c = roofAcc.addVertex(r1[0], r1[1], r1[2], n1x, n1y, n1z, uTile, 0);
+    const s1d = roofAcc.addVertex(r0[0], r0[1], r0[2], n1x, n1y, n1z, 0, 0);
+    roofAcc.addQuad(s1a, s1b, s1c, s1d);
+
+    // Slope 2 (+perp normal)
+    const n2x = perpX * (ridgeH / slopeLen), n2y = n1y, n2z = perpZ * (ridgeH / slopeLen);
+    const s2a = roofAcc.addVertex(k1[0], k1[1], k1[2], n2x, n2y, n2z, 0, vTile);
+    const s2b = roofAcc.addVertex(k0[0], k0[1], k0[2], n2x, n2y, n2z, uTile, vTile);
+    const s2c = roofAcc.addVertex(r0[0], r0[1], r0[2], n2x, n2y, n2z, uTile, 0);
+    const s2d = roofAcc.addVertex(r1[0], r1[1], r1[2], n2x, n2y, n2z, 0, 0);
+    roofAcc.addQuad(s2a, s2b, s2c, s2d);
+
+    // Two solid triangular gable end walls (in facade material, matching the house!)
+    const gStartL = toWorld(minU, minV, yTop);
+    const gStartR = toWorld(minU, maxV, yTop);
+    const gStartPeak = toWorld(minU, midV, yTop + ridgeH);
+    const ga = facadeAcc.addVertex(gStartR[0], gStartR[1], gStartR[2], -axisX, 0, -axisZ, 0, 0.45);
+    const gb = facadeAcc.addVertex(gStartL[0], gStartL[1], gStartL[2], -axisX, 0, -axisZ, lenV / 9, 0.45);
+    const gc = facadeAcc.addVertex(gStartPeak[0], gStartPeak[1], gStartPeak[2], -axisX, 0, -axisZ, lenV / 18, 0);
+    facadeAcc.addTriangle(ga, gb, gc);
+
+    const gEndL = toWorld(maxU, minV, yTop);
+    const gEndR = toWorld(maxU, maxV, yTop);
+    const gEndPeak = toWorld(maxU, midV, yTop + ridgeH);
+    const gd = facadeAcc.addVertex(gEndL[0], gEndL[1], gEndL[2], axisX, 0, axisZ, 0, 0.45);
+    const ge = facadeAcc.addVertex(gEndR[0], gEndR[1], gEndR[2], axisX, 0, axisZ, lenV / 9, 0.45);
+    const gf = facadeAcc.addVertex(gEndPeak[0], gEndPeak[1], gEndPeak[2], axisX, 0, axisZ, lenV / 18, 0);
+    facadeAcc.addTriangle(gd, ge, gf);
+  } else {
+    // Hip / flat roof fallback for complex L-shaped or industrial footprints
+    const eavePts = pts.map((p) => {
+      const dx = p.x - cx, dz = p.z - cz;
+      const d = Math.hypot(dx, dz) || 1;
+      return { x: p.x + (dx / d) * 0.35, z: p.z + (dz / d) * 0.35 };
+    });
+    const ridgeH = roofShape === 'gabled' ? Math.min(3.0, Math.max(1.4, height * 0.22)) : 0.2;
+    const centerIdx = roofAcc.addVertex(cx, yTop + ridgeH, cz, 0, 1, 0, 0.5, 0.5);
+    for (let i = 0; i < eavePts.length; i++) {
+      const a = eavePts[i], b = eavePts[(i + 1) % eavePts.length];
+      const va = roofAcc.addVertex(a.x, yTop - 0.05, a.z, 0, 1, 0, (a.x - cx) * 0.2, (a.z - cz) * 0.2);
+      const vb = roofAcc.addVertex(b.x, yTop - 0.05, b.z, 0, 1, 0, (b.x - cx) * 0.2, (b.z - cz) * 0.2);
+      roofAcc.addTriangle(centerIdx, vb, va);
+    }
+  }
+}
+
+/**
+ * Adds a 360-degree distant mountain/hill horizon cylinder surrounding the map so the world never drops into void!
+ */
+function addHorizonRing(acc: MeshAccumulator, cx: number, baseY: number, cz: number, radius: number, height: number): void {
+  const segs = 48;
+  const bot: number[] = [];
+  const top: number[] = [];
+  for (let i = 0; i <= segs; i++) {
+    const u = i / segs;
+    const a = u * Math.PI * 2;
+    const x = cx + Math.cos(a) * radius;
+    const z = cz + Math.sin(a) * radius;
+    const nx = -Math.cos(a), nz = -Math.sin(a);
+    bot.push(acc.addVertex(x, baseY - 60, z, nx, 0.15, nz, u * 3, 1));
+    top.push(acc.addVertex(x, baseY + height, z, nx, 0.15, nz, u * 3, 0));
+  }
+  for (let i = 0; i < segs; i++) {
+    acc.addQuad(bot[i + 1], bot[i], top[i], top[i + 1]);
+  }
+}
+
+/**
+ * Generates an RGBA terrain multilayer blend mask (R=grass, G=forest floor, B=dry soil/farmland, A=rocky slope)
+ * from OSM forests/landuses and real terrain slope!
+ */
+export function buildTerrainMultilayerMask(
+  req: TrackGenerationRequest,
+  osm: OsmMapData,
+  elevation: ElevationProvider,
+  maskSize = 256
+): Uint8Array {
+  const proj = LocalProjection.fromBounds(req.bounds);
+  const b = proj.boundsToMeters(req.bounds);
+  const forestPolys = osm.forests.map((f) => f.polygon.map((p) => proj.toLocal(p.lat, p.lon)));
+  const farmPolys = osm.landuses
+    .filter((l) => l.kind === 'farmland' || l.kind === 'industrial')
+    .map((l) => l.polygon.map((p) => proj.toLocal(p.lat, p.lon)));
+
+  const out = new Uint8Array(maskSize * maskSize * 4);
+  const exag = req.options.elevationExaggeration ?? 1.0;
+
+  for (let y = 0; y < maskSize; y++) {
+    const v = y / (maskSize - 1);
+    const z = b.minZ + v * b.height;
+    for (let x = 0; x < maskSize; x++) {
+      const u = x / (maskSize - 1);
+      const wx = b.minX + u * b.width;
+
+      // Estimate local slope from elevation
+      const ll0 = proj.toLatLng(wx, z);
+      const llX = proj.toLatLng(wx + 8, z);
+      const llZ = proj.toLatLng(wx, z + 8);
+      const h0 = elevation.sampleRelative(ll0.lat, ll0.lon, exag);
+      const hX = elevation.sampleRelative(llX.lat, llX.lon, exag);
+      const hZ = elevation.sampleRelative(llZ.lat, llZ.lon, exag);
+      const slope = Math.hypot(hX - h0, hZ - h0) / 8.0;
+
+      let wGrass = 0.85;
+      let wForest = 0.05;
+      let wDry = 0.10;
+      let wRock = 0.0;
+
+      // Check OSM forest polygons
+      for (let i = 0; i < forestPolys.length; i++) {
+        if (pointInPolygon(wx, z, forestPolys[i])) {
+          wForest = 0.82;
+          wGrass = 0.14;
+          wDry = 0.04;
+          break;
+        }
+      }
+
+      // Check OSM farmland polygons
+      if (wForest < 0.5) {
+        for (let i = 0; i < farmPolys.length; i++) {
+          if (pointInPolygon(wx, z, farmPolys[i])) {
+            wDry = 0.68;
+            wGrass = 0.30;
+            wForest = 0.02;
+            break;
+          }
+        }
+      }
+
+      // Steep terrain slopes get rocky cliff detail (A channel)!
+      if (slope > 0.42) {
+        const rockFactor = Math.min(0.92, (slope - 0.42) * 2.2);
+        wRock = rockFactor;
+        wGrass *= 1 - rockFactor;
+        wForest *= 1 - rockFactor;
+        wDry *= 1 - rockFactor;
+      }
+
+      const sum = wGrass + wForest + wDry + wRock || 1;
+      const idx = (y * maskSize + x) * 4;
+      out[idx] = Math.round((wGrass / sum) * 255);
+      out[idx + 1] = Math.round((wForest / sum) * 255);
+      out[idx + 2] = Math.round((wDry / sum) * 255);
+      out[idx + 3] = Math.round((wRock / sum) * 255);
+    }
+  }
+  return out;
+}
+
+export interface BuiltTrackResult {
+  kn5Scene: Kn5Scene;
+  previewChunks: PreviewChunk[];
+  dummies: PreviewDummy[];
+  routePath: [number, number, number][];
+  spine3D: Vec3[];
+  mainRouteHalfWidth: number;
+  elevationProfile: ElevationSample[];
+  boundsMeters: { minX: number; maxX: number; minZ: number; maxZ: number; minY: number; maxY: number };
+  roads2D: Array<{ points: Vec2[]; width: number; isMainRoute: boolean }>;
+  stats: Omit<TrackStats, 'kn5SizeBytes' | 'zipSizeBytes'>;
+  lampPositions: [number, number, number][];
+  biome: BiomeProfile;
+}
+
+function makeKsMaterial(
+  name: string,
+  shaderName: string,
+  mappings: Kn5TextureMapping[],
+  extraProps: Kn5ShaderProperty[] = [],
+  opts: {
+    ambient?: number;
+    diffuse?: number;
+    specular?: number;
+    specularExp?: number;
+    alphaTested?: boolean;
+    blendMode?: Kn5BlendMode;
+  } = {}
+): Kn5Material {
+  const props: Kn5ShaderProperty[] = [
+    { name: 'ksAmbient', valueA: opts.ambient ?? 0.36 },
+    { name: 'ksDiffuse', valueA: opts.diffuse ?? 0.42 },
+    { name: 'ksSpecular', valueA: opts.specular ?? 0.06 },
+    { name: 'ksSpecularEXP', valueA: opts.specularExp ?? 14 },
+    { name: 'ksEmissive', valueA: 0, valueC: [0, 0, 0] },
+    ...(opts.alphaTested ? [{ name: 'ksAlphaRef', valueA: 0.42 }] : []),
+    ...extraProps,
+  ];
+  return {
+    name,
+    shaderName,
+    blendMode: opts.blendMode ?? Kn5BlendMode.Opaque,
+    alphaTested: opts.alphaTested ?? false,
+    depthMode: Kn5DepthMode.DepthNormal,
+    shaderProperties: props,
+    textureMappings: mappings,
+  };
+}
+
+export function buildTrackGeometry(
+  req: TrackGenerationRequest,
+  osm: OsmMapData,
+  elevation: ElevationProvider,
+  texturesMap: Map<string, Buffer>,
+  hasSatelliteTexture: boolean,
+  biome: BiomeProfile,
+  imagerySource: string,
+  onLog?: (msg: string) => void
+): BuiltTrackResult {
+  const proj = LocalProjection.fromBounds(req.bounds);
+  const bMeters = proj.boundsToMeters(req.bounds);
+  const exag = req.options.elevationExaggeration ?? 1.0;
+  const roadScale = req.options.roadWidthScale ?? 1.0;
+
+  const clipPoly =
+    req.polygon && req.polygon.length >= 3
+      ? req.polygon.map((p) => proj.toLocal(p.lat, p.lon))
+      : null;
+
+  const sampleY = (x: number, z: number) => {
+    const ll = proj.toLatLng(x, z);
+    return elevation.sampleRelative(ll.lat, ll.lon, exag);
+  };
+
+  // Mesh accumulators
+  const roadCleanAcc = new MeshAccumulator();
+  const roadAgedAcc = new MeshAccumulator();
+  const routeAcc = new MeshAccumulator();
+  const asphaltEdgeAcc = new MeshAccumulator();
+  const markingAcc = new MeshAccumulator();
+  const gravelAcc = new MeshAccumulator();
+  const kerbAcc = new MeshAccumulator();
+  const terrainAcc = new MeshAccumulator();
+
+  const groundWarmAcc = new MeshAccumulator();
+  const groundModAcc = new MeshAccumulator();
+  const groundBrickAcc = new MeshAccumulator();
+  const facadeWarmAcc = new MeshAccumulator();
+  const facadeModAcc = new MeshAccumulator();
+  const facadeBrickAcc = new MeshAccumulator();
+  const roofTileAcc = new MeshAccumulator();
+  const roofSlateAcc = new MeshAccumulator();
+  const balconyAcc = new MeshAccumulator();
+  const fenceAcc = new MeshAccumulator();
+  const retainingAcc = new MeshAccumulator();
+
+  const trunkAcc = new MeshAccumulator();
+  const decidAcc = new MeshAccumulator();
+  const pineAcc = new MeshAccumulator();
+  const vergeStoneAcc = new MeshAccumulator();
+  const vergeTuftAcc = new MeshAccumulator();
+
+  const guardrailAcc = new MeshAccumulator();
+  const postAcc = new MeshAccumulator();
+  const chevronAcc = new MeshAccumulator();
+  const lampAcc = new MeshAccumulator();
+  const barrierAcc = new MeshAccumulator();
+  const gantryAcc = new MeshAccumulator();
+  const horizonAcc = new MeshAccumulator();
+
+  const spatialGrid = new RoadSpatialGrid();
+  const roads2D: Array<{ points: Vec2[]; width: number; isMainRoute: boolean }> = [];
+  const lampPositions: [number, number, number][] = [];
+
+  // 1. Main Route (Rally / Circuit)
+  let mainRoute3D: Vec3[] = [];
+  let routeLengthMeters = 0;
+  const isClosedCircuit = req.mode === 'circuit';
+  // Realistic narrow width on Rally stages (5.8m) vs wider circuit (9.2m)
+  const mainRouteWidth = (req.mode === 'circuit' ? 9.2 : 5.8) * roadScale;
+  const mainRouteUseAged = biome.preferAgedAsphaltOnNarrow && mainRouteWidth < 6.8;
+  const mainRouteHasMarkings = mainRouteWidth >= biome.markingMinWidthMeters;
+
+  if ((req.mode === 'rally' || req.mode === 'circuit') && req.route && req.route.length >= 2) {
+    onLog?.(`Generuji hladkou hlavní asfaltovou trasu (${biome.label})...`);
+    const raw2D = req.route.map((p) => proj.toLocal(p.lat, p.lon));
+    // Remove duplicate closing point from OSRM closed loops before periodic resampling
+    if (isClosedCircuit && raw2D.length > 2) {
+      const first = raw2D[0];
+      const last = raw2D[raw2D.length - 1];
+      if (Math.hypot(first.x - last.x, first.z - last.z) < 5.0) {
+        raw2D.pop();
+      }
+    }
+    const resampled = resamplePolyline(raw2D, 2.6, isClosedCircuit);
+    if (isClosedCircuit && resampled.length > 3) {
+      const first = resampled[0];
+      const last = resampled[resampled.length - 1];
+      if (Math.hypot(first.x - last.x, first.z - last.z) < 0.5) {
+        resampled.pop();
+      }
+    }
+    const smoothed2D = smoothPolyline2D(resampled, 1, isClosedCircuit);
+    const pts3D = smoothed2D.map((p) => ({ x: p.x, y: sampleY(p.x, p.z), z: p.z }));
+    mainRoute3D = smoothRoadElevationProfile(pts3D, 2.6, isClosedCircuit, 16.0);
+
+    routeLengthMeters = addRoadRibbon(
+      routeAcc,
+      asphaltEdgeAcc,
+      markingAcc,
+      gravelAcc,
+      req.mode === 'circuit' ? kerbAcc : null,
+      mainRoute3D,
+      mainRouteWidth,
+      0.16,
+      req.mode === 'circuit',
+      mainRouteHasMarkings,
+      spatialGrid,
+      true,
+      isClosedCircuit
+    );
+    roads2D.push({
+      points: isClosedCircuit && smoothed2D.length >= 3 ? [...smoothed2D, smoothed2D[0]] : smoothed2D,
+      width: mainRouteWidth,
+      isMainRoute: true,
+    });
+  }
+
+  // 2. Surrounding OSM Roads (strictly trimmed outside main route so intersections NEVER cause bumps!)
+  onLog?.('Generuji silniční síť, roztřepené okraje asfaltu a krajnice...');
+  let totalRoadLength = routeLengthMeters;
+  let roadCount = 0;
+  let longestRoad3D: Vec3[] = [];
+  let longestRoadLen = 0;
+
+  const isInsideArea = (x: number, z: number): boolean => {
+    const pad = 25;
+    if (x < bMeters.minX - pad || x > bMeters.maxX + pad || z < bMeters.minZ - pad || z > bMeters.maxZ + pad) return false;
+    if (clipPoly && !pointInPolygon(x, z, clipPoly)) return false;
+    return true;
+  };
+
+  // Preserve original unclipped side-road polylines for accurate junction barricade placement
+  const rawSideRoadsForBarriers: Array<{ points: Vec2[]; width: number }> = [];
+
+  // In Free Roam, build major roads first so minor roads blend smoothly into intersections without vertical steps
+  const roadPriority = (hw: string): number => {
+    if (hw === 'motorway' || hw === 'trunk' || hw === 'raceway') return 0;
+    if (hw === 'primary' || hw === 'primary_link') return 1;
+    if (hw === 'secondary' || hw === 'secondary_link') return 2;
+    if (hw === 'tertiary' || hw === 'tertiary_link') return 3;
+    if (hw === 'unclassified' || hw === 'residential' || hw === 'road') return 4;
+    return 5;
+  };
+  const orderedRoads = mainRoute3D.length === 0
+    ? [...osm.roads].sort((a, b) => roadPriority(a.highway) - roadPriority(b.highway))
+    : osm.roads;
+
+  for (const road of orderedRoads) {
+    const localPts = road.points.map((p) => proj.toLocal(p.lat, p.lon));
+    if (!localPts.some((p) => isInsideArea(p.x, p.z))) continue;
+    const resampled = resamplePolyline(localPts, 4.5, false);
+    if (resampled.length < 2) continue;
+
+    const w = road.widthMeters * roadScale;
+    const isGravel = road.surface === 'gravel' || road.surface === 'dirt';
+    const useAged = biome.preferAgedAsphaltOnNarrow && w < 6.4;
+    const hasMarkings = !isGravel && w >= biome.markingMinWidthMeters;
+
+    if (mainRoute3D.length > 0) {
+      rawSideRoadsForBarriers.push({ points: resampled, width: w });
+
+      // Split side road into clean sub-segments that stay strictly outside 1ROAD_MAIN!
+      // Eliminates overlapping physics meshes & vertical steps at every junction!
+      const subSegments: Vec2[][] = [];
+      let currentRun: Vec2[] = [];
+      for (const p of resampled) {
+        const near = spatialGrid.queryNearest(p.x, p.z, true);
+        const insideMain = near !== null && near.dist < near.halfWidth + 0.85;
+        if (!insideMain) {
+          currentRun.push(p);
+        } else {
+          if (currentRun.length >= 2) subSegments.push(currentRun);
+          currentRun = [];
+        }
+      }
+      if (currentRun.length >= 2) subSegments.push(currentRun);
+      if (subSegments.length === 0) continue;
+
+      for (const segPts of subSegments) {
+        const pts3D = segPts.map((p) => ({ x: p.x, y: sampleY(p.x, p.z), z: p.z }));
+        const smoothed3D = smoothRoadElevationProfile(pts3D, 4.5, false, 15.0);
+
+        // Smoothly match height right up to main road edge (slightly -0.04m lower so it NEVER pokes above!)
+        for (const p of smoothed3D) {
+          const near = spatialGrid.queryNearest(p.x, p.z, true);
+          if (near && near.dist < near.halfWidth + 16) {
+            const blend = 1 - smoothstep(near.halfWidth + 0.8, near.halfWidth + 16, near.dist);
+            p.y = p.y * (1 - blend) + (near.roadY - 0.16) * blend;
+          }
+        }
+
+        const len = addRoadRibbon(
+          isGravel ? gravelAcc : useAged ? roadAgedAcc : roadCleanAcc,
+          isGravel ? null : asphaltEdgeAcc,
+          markingAcc,
+          isGravel ? null : gravelAcc,
+          road.hasSidewalk ? kerbAcc : null,
+          smoothed3D,
+          w,
+          0.11,
+          road.hasSidewalk,
+          hasMarkings,
+          spatialGrid,
+          false
+        );
+        totalRoadLength += len;
+        roads2D.push({ points: segPts, width: w, isMainRoute: false });
+      }
+      roadCount++;
+    } else {
+      // Free Roam mode: smooth every road & blend junctions cleanly with higher-priority roads!
+      const pts3D = resampled.map((p) => ({ x: p.x, y: sampleY(p.x, p.z), z: p.z }));
+      const smoothed3D = smoothRoadElevationProfile(pts3D, 4.5, false, 15.0);
+
+      // Blend minor road endpoints smoothly into already-placed higher-priority roads at intersections
+      const prio = roadPriority(road.highway);
+      const yOff = Math.max(0.10, 0.145 - prio * 0.008);
+      if (spatialGrid.allSegments.length > 0) {
+        for (const p of smoothed3D) {
+          const near = spatialGrid.queryNearest(p.x, p.z, false);
+          if (near && near.dist < near.halfWidth + 12) {
+            const blend = 1 - smoothstep(near.halfWidth * 0.6, near.halfWidth + 12, near.dist);
+            p.y = p.y * (1 - blend) + (near.roadY - yOff - 0.015) * blend;
+          }
+        }
+      }
+
+      const len = addRoadRibbon(
+        isGravel ? gravelAcc : useAged ? roadAgedAcc : roadCleanAcc,
+        isGravel ? null : asphaltEdgeAcc,
+        markingAcc,
+        isGravel ? null : gravelAcc,
+        road.hasSidewalk ? kerbAcc : null,
+        smoothed3D,
+        w,
+        yOff,
+        road.hasSidewalk,
+        hasMarkings,
+        spatialGrid,
+        false
+      );
+
+      totalRoadLength += len;
+      roadCount++;
+      roads2D.push({ points: resampled, width: w, isMainRoute: false });
+      if (len > longestRoadLen && !isGravel) {
+        longestRoadLen = len;
+        longestRoad3D = smoothed3D;
+      }
+    }
+  }
+
+  if (mainRoute3D.length === 0 && longestRoad3D.length === 0) {
+    const fallback2D: Vec2[] = [];
+    for (let x = bMeters.minX * 0.6; x <= bMeters.maxX * 0.6; x += 6) fallback2D.push({ x, z: 0 });
+    const fallback3D = smoothRoadElevationProfile(
+      fallback2D.map((p) => ({ x: p.x, y: sampleY(p.x, p.z), z: p.z })),
+      6,
+      false,
+      15.0
+    );
+    addRoadRibbon(roadAgedAcc, asphaltEdgeAcc, markingAcc, gravelAcc, null, fallback3D, 6.2 * roadScale, 0.12, false, false, spatialGrid, true);
+    longestRoad3D = fallback3D;
+    roads2D.push({ points: fallback2D, width: 6.2 * roadScale, isMainRoute: true });
+    roadCount = 1;
+  }
+
+  const spine: Vec3[] = mainRoute3D.length >= 2 ? mainRoute3D : longestRoad3D;
+  const roadHalfW = mainRoute3D.length >= 2 ? mainRouteWidth * 0.5 : 3.2 * roadScale;
+
+  // 3. Roadside obstacles (barriers, guardrails, posts, chevrons, retaining walls, fences, tufts, lamp poles)
+  // intentionally disabled for completely clean, unobstructed driving!
+  // Only record invisible CSP night light coordinates along the route for nighttime illumination.
+  let rng = 2026;
+  const nextRand = () => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return rng / 4294967296;
+  };
+
+  if (spine.length >= 4) {
+    let distSinceLamp = 0;
+    for (let i = 1; i < spine.length - 1; i++) {
+      const a = spine[i - 1], b = spine[i];
+      const segD = Math.hypot(b.x - a.x, b.z - a.z);
+      distSinceLamp += segD;
+      if (distSinceLamp >= 75 && lampPositions.length < 100) {
+        distSinceLamp = 0;
+        const fx = (b.x - a.x) / (segD || 1), fz = (b.z - a.z) / (segD || 1);
+        const rx = -fz, rz = fx;
+        const side = lampPositions.length % 2 === 0 ? 1 : -1;
+        lampPositions.push([b.x + rx * (roadHalfW + 1.2) * side, b.y + 6.5, b.z + rz * (roadHalfW + 1.2) * side]);
+      }
+    }
+  }
+  const barrierCount = 0;
+  void rawSideRoadsForBarriers;
+
+  // 6. Mathematically Zero-Clipping Carved Terrain Mesh (NO terrain triangle can EVER poke above ANY road!)
+  onLog?.('Vytvářím 3D terénní síť s garancí nulového prorůstání do silnice...');
+  const spacingByRes = { low: 10.5, medium: 6.5, high: 4.5 };
+  const targetSpacing = spacingByRes[req.options.terrainResolution] ?? 6.5;
+  const padTerrain = 50;
+  const tMinX = bMeters.minX - padTerrain, tMaxX = bMeters.maxX + padTerrain;
+  const tMinZ = bMeters.minZ - padTerrain, tMaxZ = bMeters.maxZ + padTerrain;
+  const tWidth = tMaxX - tMinX, tHeight = tMaxZ - tMinZ;
+
+  // Higher terrain cap (340x340 -> automatically chunked into KN5-safe meshes <=48k verts!)
+  const segX = Math.max(32, Math.min(340, Math.round(tWidth / targetSpacing)));
+  const segZ = Math.max(32, Math.min(340, Math.round(tHeight / targetSpacing)));
+  const cols = segX + 1, rows = segZ + 1;
+  const dxStep = tWidth / segX, dzStep = tHeight / segZ;
+  const cellDiag = Math.hypot(dxStep, dzStep);
+
+  // Pass 1: Initial deep roadbed carving around every road
+  const flatShelfMargin = Math.max(3.6, cellDiag * 0.65);
+  const blendBand = 18.0;
+  const heightGrid = new Float32Array(cols * rows);
+  const posXGrid = new Float32Array(cols);
+  const posZGrid = new Float32Array(rows);
+  for (let ix = 0; ix < cols; ix++) posXGrid[ix] = tMinX + (ix / segX) * tWidth;
+  for (let iz = 0; iz < rows; iz++) posZGrid[iz] = tMinZ + (iz / segZ) * tHeight;
+
+  for (let iz = 0; iz < rows; iz++) {
+    const z = posZGrid[iz];
+    for (let ix = 0; ix < cols; ix++) {
+      const x = posXGrid[ix];
+      let y = sampleY(x, z);
+      const near = spatialGrid.queryNearest(x, z, false);
+      if (near) {
+        const innerR = near.halfWidth + flatShelfMargin;
+        const outerR = innerR + blendBand;
+        if (near.dist < outerR) {
+          const targetCarvedY = near.roadY - 0.85;
+          if (near.dist <= innerR) {
+            y = targetCarvedY;
+          } else {
+            const t = smoothstep(innerR, outerR, near.dist);
+            y = targetCarvedY * (1 - t) + y * t;
+          }
+        }
+      }
+      heightGrid[iz * cols + ix] = y;
+    }
+  }
+
+  // Pass 2A (EXACT SEGMENT-VS-QUAD ZERO-CLIP GUARANTEE!):
+  // Directly iterate over EVERY road segment and clamp ALL 4 corners of every terrain quad whose
+  // bounding box comes within (halfWidth + 2.0m) of that segment to <= min(ay, by) - 0.65m!
+  // Because every triangle is the convex hull of its vertices, NO hillside or valley-dip triangle
+  // can mathematically EVER cross above any road asphalt regardless of terrain resolution!
+  for (let si = 0; si < spatialGrid.allSegments.length; si++) {
+    const s = spatialGrid.allSegments[si];
+    const pad = s.halfWidth + 2.0;
+    const minSegY = Math.min(s.ay, s.by);
+    const maxAllowedY = minSegY - 0.65;
+
+    const ix0 = Math.max(0, Math.floor((Math.min(s.ax, s.bx) - pad - tMinX) / dxStep));
+    const ix1 = Math.min(segX - 1, Math.floor((Math.max(s.ax, s.bx) + pad - tMinX) / dxStep));
+    const iz0 = Math.max(0, Math.floor((Math.min(s.az, s.bz) - pad - tMinZ) / dzStep));
+    const iz1 = Math.min(segZ - 1, Math.floor((Math.max(s.az, s.bz) + pad - tMinZ) / dzStep));
+
+    const vx = s.bx - s.ax, vz = s.bz - s.az;
+    const len2 = vx * vx + vz * vz;
+    const maxDistFromCenter = pad + cellDiag * 0.55;
+    const maxDist2 = maxDistFromCenter * maxDistFromCenter;
+
+    for (let iz = iz0; iz <= iz1; iz++) {
+      const zm = (posZGrid[iz] + posZGrid[iz + 1]) * 0.5;
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const xm = (posXGrid[ix] + posXGrid[ix + 1]) * 0.5;
+        let t = 0;
+        if (len2 > 1e-6) {
+          t = Math.max(0, Math.min(1, ((xm - s.ax) * vx + (zm - s.az) * vz) / len2));
+        }
+        const dx = xm - (s.ax + vx * t);
+        const dz = zm - (s.az + vz * t);
+        if (dx * dx + dz * dz <= maxDist2) {
+          const i00 = iz * cols + ix;
+          const i10 = i00 + 1;
+          const i01 = (iz + 1) * cols + ix;
+          const i11 = i01 + 1;
+          if (heightGrid[i00] > maxAllowedY) heightGrid[i00] = maxAllowedY;
+          if (heightGrid[i10] > maxAllowedY) heightGrid[i10] = maxAllowedY;
+          if (heightGrid[i01] > maxAllowedY) heightGrid[i01] = maxAllowedY;
+          if (heightGrid[i11] > maxAllowedY) heightGrid[i11] = maxAllowedY;
+        }
+      }
+    }
+  }
+
+  // Pass 2B: Omit terrain quads that are 100% covered by solid asphalt + inner gravel shoulder!
+  // Zero terrain_main under the roadbed = ZERO possibility for CSP GrassFX to ever sprout on the road!
+  const skipQuad = new Uint8Array(segX * segZ);
+  for (let iz = 0; iz < segZ; iz++) {
+    const z0 = posZGrid[iz], z1 = posZGrid[iz + 1];
+    for (let ix = 0; ix < segX; ix++) {
+      const x0 = posXGrid[ix], x1 = posXGrid[ix + 1];
+      const corners: Array<[number, number]> = [
+        [x0, z0],
+        [x1, z0],
+        [x0, z1],
+        [x1, z1],
+      ];
+
+      let allCornersCovered = true;
+      for (let c = 0; c < 4; c++) {
+        const near = spatialGrid.queryNearest(corners[c][0], corners[c][1], false);
+        const coverRadius = near
+          ? near.halfWidth + (near.seg.hasShoulder ? 1.15 : -0.25)
+          : -1;
+        if (!near || near.dist > coverRadius) {
+          allCornersCovered = false;
+          break;
+        }
+      }
+
+      if (allCornersCovered) {
+        skipQuad[iz * segX + ix] = 1;
+      }
+    }
+  }
+
+  let minY = Infinity, maxY = -Infinity;
+  for (let i = 0; i < heightGrid.length; i++) {
+    if (heightGrid[i] < minY) minY = heightGrid[i];
+    if (heightGrid[i] > maxY) maxY = heightGrid[i];
+  }
+
+  for (let iz = 0; iz < rows; iz++) {
+    const z = posZGrid[iz];
+    for (let ix = 0; ix < cols; ix++) {
+      const x = posXGrid[ix];
+      const y = heightGrid[iz * cols + ix];
+      const yL = heightGrid[iz * cols + Math.max(0, ix - 1)];
+      const yR = heightGrid[iz * cols + Math.min(cols - 1, ix + 1)];
+      const yD = heightGrid[Math.max(0, iz - 1) * cols + ix];
+      const yU = heightGrid[Math.min(rows - 1, iz + 1) * cols + ix];
+      let nx = (yL - yR) / (2 * dxStep), ny = 1.0, nz = (yD - yU) / (2 * dzStep);
+      const nLen = Math.hypot(nx, ny, nz) || 1;
+      nx /= nLen; ny /= nLen; nz /= nLen;
+
+      const u = hasSatelliteTexture
+        ? Math.max(0, Math.min(1, (x - bMeters.minX) / (bMeters.width || 1)))
+        : x / 22.0;
+      const v = hasSatelliteTexture
+        ? Math.max(0, Math.min(1, (z - bMeters.minZ) / (bMeters.height || 1)))
+        : z / 22.0;
+
+      terrainAcc.addVertex(x, y, z, nx, ny, nz, u, v, 1, 0, 0);
+    }
+  }
+  for (let iz = 0; iz < segZ; iz++) {
+    for (let ix = 0; ix < segX; ix++) {
+      if (skipQuad[iz * segX + ix]) continue;
+      const v00 = iz * cols + ix;
+      terrainAcc.addQuad(v00, v00 + cols, v00 + cols + 1, v00 + 1);
+    }
+  }
+
+  // Add 360° scenic horizon ring around the map
+  const hCx = (bMeters.minX + bMeters.maxX) * 0.5;
+  const hCz = (bMeters.minZ + bMeters.maxZ) * 0.5;
+  const hRad = Math.max(1400, Math.hypot(bMeters.width, bMeters.height) * 0.85);
+  addHorizonRing(horizonAcc, hCx, Number.isFinite(minY) ? minY : 0, hCz, hRad, 340);
+
+  // 7. WORLDLAPS-GRADE BUILDINGS (separate ground/facade, true oriented gable roofs + 3D balconies!)
+  let buildingCount = 0;
+  const buildingCenters: Array<{ x: number; z: number; r: number }> = [];
+  if (req.options.includeBuildings && osm.buildings.length > 0) {
+    onLog?.('Stavím 3D budovy se sedlovými štíty, balkony a odděleným přízemím...');
+    for (const bldg of osm.buildings) {
+      if (buildingCount >= 2200) break;
+      const localFootprint = bldg.footprint.map((p) => proj.toLocal(p.lat, p.lon));
+      if (localFootprint.length < 3) continue;
+      const cx = localFootprint.reduce((s, p) => s + p.x, 0) / localFootprint.length;
+      const cz = localFootprint.reduce((s, p) => s + p.z, 0) / localFootprint.length;
+      if (!isInsideArea(cx, cz)) continue;
+
+      // Check EVERY vertex of the building footprint (not just center!) so no building corner ever touches a road!
+      let hitsRoad = false;
+      for (const fp of localFootprint) {
+        const nearFp = spatialGrid.queryNearest(fp.x, fp.z, false);
+        if (nearFp && nearFp.dist < nearFp.halfWidth + 2.2) {
+          hitsRoad = true;
+          break;
+        }
+      }
+      if (hitsRoad) continue;
+
+      const baseY = sampleY(cx, cz);
+      const rStyle = ((Math.abs(bldg.id) * 2654435761) >>> 0) / 4294967296;
+      const rRoof = ((Math.abs(bldg.id) * 1597334677) >>> 0) / 4294967296;
+
+      let gTarget = groundWarmAcc;
+      let fTarget = facadeWarmAcc;
+      if (bldg.levels >= 4 || rStyle > biome.facadeWarmWeight + biome.facadeBrickWeight) {
+        gTarget = groundModAcc;
+        fTarget = facadeModAcc;
+      } else if (rStyle > biome.facadeWarmWeight) {
+        gTarget = groundBrickAcc;
+        fTarget = facadeBrickAcc;
+      }
+
+      const roofTarget = bldg.roofShape === 'flat' || rRoof > biome.tileRoofRatio ? roofSlateAcc : roofTileAcc;
+      const addBalc = bldg.levels >= 2 && rRoof < biome.balconyChance;
+
+      addWorldLapsBuilding(
+        gTarget,
+        fTarget,
+        roofTarget,
+        balconyAcc,
+        localFootprint,
+        baseY,
+        bldg.heightMeters,
+        bldg.levels,
+        bldg.roofShape,
+        addBalc
+      );
+      buildingCenters.push({ x: cx, z: cz, r: 9 });
+      buildingCount++;
+    }
+  }
+
+  // 8. WORLDLAPS BOTANICAL TREES (CC0 bark trunks + alpha-tested ksTree leaf/pine branch clusters!)
+  let treeCount = 0;
+  if (req.options.includeTrees) {
+    onLog?.('Sázím botanické 3D stromy (kůra + ksTree větve s listy) dle lesů a biomu...');
+    const maxTrees = Math.round(1350 * biome.treeDensityMult);
+
+    const hitsBuilding = (x: number, z: number): boolean => {
+      for (let i = 0; i < buildingCenters.length; i++) {
+        const b = buildingCenters[i];
+        const dx = x - b.x, dz = z - b.z;
+        if (dx * dx + dz * dz < b.r * b.r) return true;
+      }
+      return false;
+    };
+
+    const tryPlaceTree = (x: number, z: number, height: number, preferPine: boolean, seed: number) => {
+      if (treeCount >= maxTrees) return;
+      if (!isInsideArea(x, z)) return;
+      const near = spatialGrid.queryNearest(x, z, false);
+      if (near && near.dist < near.halfWidth + 5.2) return;
+      if (hitsBuilding(x, z)) return;
+      const y = sampleY(x, z);
+      const isPine = preferPine ? nextRand() < Math.min(0.9, biome.pineRatio + 0.25) : nextRand() < biome.pineRatio;
+      addBotanicalTree(trunkAcc, isPine ? pineAcc : decidAcc, x, y, z, height, isPine, seed);
+      treeCount++;
+    };
+
+    for (let i = 0; i < osm.trees.length && treeCount < maxTrees; i++) {
+      const t = osm.trees[i];
+      const p = proj.toLocal(t.lat, t.lon);
+      tryPlaceTree(p.x, p.z, t.heightMeters, false, i * 1.37);
+    }
+
+    for (const forest of osm.forests) {
+      if (treeCount >= maxTrees) break;
+      const poly = forest.polygon.map((p) => proj.toLocal(p.lat, p.lon));
+      if (poly.length < 3) continue;
+      let fMinX = Infinity, fMaxX = -Infinity, fMinZ = Infinity, fMaxZ = -Infinity;
+      for (const p of poly) {
+        if (p.x < fMinX) fMinX = p.x;
+        if (p.x > fMaxX) fMaxX = p.x;
+        if (p.z < fMinZ) fMinZ = p.z;
+        if (p.z > fMaxZ) fMaxZ = p.z;
+      }
+      const step = 14;
+      for (let x = fMinX; x <= fMaxX && treeCount < maxTrees; x += step) {
+        for (let z = fMinZ; z <= fMaxZ && treeCount < maxTrees; z += step) {
+          const jx = x + (nextRand() - 0.5) * step * 0.85;
+          const jz = z + (nextRand() - 0.5) * step * 0.85;
+          if (pointInPolygon(jx, jz, poly)) {
+            tryPlaceTree(jx, jz, 9.0 + nextRand() * 9.5, true, nextRand() * 50);
+          }
+        }
+      }
+    }
+
+    // Natural treelines flanking the stage corridor
+    if (spine.length >= 2) {
+      for (let i = 1; i < spine.length; i += 2) {
+        if (treeCount >= maxTrees) break;
+        const a = spine[i - 1], b = spine[i];
+        const d = Math.hypot(b.x - a.x, b.z - a.z) || 1;
+        const rx = -(b.z - a.z) / d, rz = (b.x - a.x) / d;
+        for (const side of [-1, 1] as const) {
+          if (nextRand() > 0.42 * biome.treeDensityMult) continue;
+          const off = roadHalfW + 4.8 + nextRand() * 24.0;
+          tryPlaceTree(b.x + rx * off * side, b.z + rz * off * side, 8.5 + nextRand() * 8.5, false, nextRand() * 100);
+        }
+      }
+    }
+  }
+
+  // 9. Elevation Profile, Spawns, Timing Gates, and Start/Finish Gantries
+  let spineLength = 0;
+  for (let i = 1; i < spine.length; i++) {
+    spineLength += Math.hypot(spine[i].x - spine[i - 1].x, spine[i].z - spine[i - 1].z);
+  }
+  if (isClosedCircuit && spine.length >= 3) {
+    const last = spine[spine.length - 1];
+    const first = spine[0];
+    spineLength += Math.hypot(first.x - last.x, first.z - last.z);
+  }
+
+  const sampleSpineAtDistance = (distTarget: number): { pos: Vec3; forward: [number, number, number] } => {
+    if (spine.length < 2) return { pos: { x: 0, y: 0.3, z: 0 }, forward: [0, 0, 1] };
+    const segCount = isClosedCircuit && spine.length >= 3 ? spine.length : spine.length - 1;
+    let clamped = distTarget;
+    if (isClosedCircuit && spineLength > 1e-3) {
+      clamped = ((distTarget % spineLength) + spineLength) % spineLength;
+    } else {
+      clamped = Math.max(0, Math.min(spineLength, distTarget));
+    }
+
+    let accD = 0;
+    for (let i = 0; i < segCount; i++) {
+      const a = spine[i];
+      const b = spine[(i + 1) % spine.length];
+      const segD = Math.hypot(b.x - a.x, b.z - a.z);
+      if (accD + segD >= clamped || i === segCount - 1) {
+        const t = segD > 1e-4 ? Math.max(0, Math.min(1, (clamped - accD) / segD)) : 0;
+        const dx = b.x - a.x, dz = b.z - a.z;
+        const dl = Math.hypot(dx, dz) || 1;
+        return {
+          pos: { x: a.x + dx * t, y: a.y + (b.y - a.y) * t + 0.16, z: a.z + dz * t },
+          forward: [dx / dl, 0, dz / dl],
+        };
+      }
+      accD += segD;
+    }
+    const last = spine[spine.length - 1], prev = spine[spine.length - 2];
+    const dl = Math.hypot(last.x - prev.x, last.z - prev.z) || 1;
+    return { pos: { x: last.x, y: last.y + 0.16, z: last.z }, forward: [(last.x - prev.x) / dl, 0, (last.z - prev.z) / dl] };
+  };
+
+  const elevationProfile: ElevationSample[] = [];
+  let elevGain = 0, profileMinE = Infinity, profileMaxE = -Infinity;
+  const baseAbsElev = elevation.getBaseElevation();
+  if (spine.length >= 2) {
+    let dAcc = 0;
+    const step = Math.max(1, Math.floor(spine.length / 80));
+    let prevY = spine[0].y;
+    for (let i = 0; i < spine.length; i++) {
+      if (i > 0) {
+        const d = Math.hypot(spine[i].x - spine[i - 1].x, spine[i].z - spine[i - 1].z);
+        dAcc += d;
+        const dy = spine[i].y - prevY;
+        if (dy > 0) elevGain += dy;
+        prevY = spine[i].y;
+      }
+      const absElev = baseAbsElev + spine[i].y;
+      if (absElev < profileMinE) profileMinE = absElev;
+      if (absElev > profileMaxE) profileMaxE = absElev;
+      if (i % step === 0 || i === spine.length - 1) {
+        const ni = Math.min(spine.length - 1, i + 1), pi = Math.max(0, i - 1);
+        const run = Math.hypot(spine[ni].x - spine[pi].x, spine[ni].z - spine[pi].z) || 1;
+        elevationProfile.push({
+          distanceMeters: Math.round(dAcc),
+          elevationMeters: Math.round(absElev * 10) / 10,
+          gradePercent: Math.round((((spine[ni].y - spine[pi].y) / run) * 100) * 10) / 10,
+        });
+      }
+    }
+  }
+
+  onLog?.('Umisťuji startovní rošt, boxy, časomíru a startovní brány...');
+  const dummies: PreviewDummy[] = [];
+  const dummyNodes: Kn5Node[] = [];
+  const addDummy = (name: string, pos: [number, number, number], forward: [number, number, number]) => {
+    dummies.push({ name, position: pos, forward });
+    dummyNodes.push({
+      nodeClass: Kn5NodeClass.Base,
+      name,
+      active: true,
+      transform: makeDummyTransform(pos, forward),
+      children: [],
+    });
+  };
+
+  let spawnAnchor = sampleSpineAtDistance(Math.min(35, spineLength * 0.15));
+  if (req.mode === 'freeroam' && req.spawnPoint) {
+    const spLocal = proj.toLocal(req.spawnPoint.lat, req.spawnPoint.lon);
+    const near = spatialGrid.queryNearestGlobal(spLocal.x, spLocal.z, false);
+    if (near) {
+      const dx = near.seg.bx - near.seg.ax, dz = near.seg.bz - near.seg.az;
+      const dl = Math.hypot(dx, dz) || 1;
+      spawnAnchor = {
+        pos: { x: near.px, y: near.roadY, z: near.pz },
+        forward: [dx / dl, 0, dz / dl],
+      };
+    }
+  }
+
+  const pitCount = Math.max(2, Math.min(24, req.options.pitBoxes || 8));
+  const startDist = Math.min(28, spineLength * 0.08);
+
+  if (req.mode === 'rally' || req.mode === 'circuit') {
+    const startGate = sampleSpineAtDistance(startDist);
+    addStartFinishGantry(gantryAcc, startGate.pos, startGate.forward[0], startGate.forward[2], mainRouteWidth);
+    if (req.mode === 'rally' && spineLength > 80) {
+      const finishGate = sampleSpineAtDistance(Math.max(40, spineLength - 25));
+      addStartFinishGantry(gantryAcc, finishGate.pos, finishGate.forward[0], finishGate.forward[2], mainRouteWidth);
+    }
+  }
+
+  for (let i = 0; i < pitCount; i++) {
+    if (req.mode === 'freeroam') {
+      // Snap every Free Roam grid/pit slot directly onto real road asphalt following road direction!
+      const fx = spawnAnchor.forward[0], fz = spawnAnchor.forward[2];
+      const probeX = spawnAnchor.pos.x - fx * i * 6.5;
+      const probeZ = spawnAnchor.pos.z - fz * i * 6.5;
+      const near = spatialGrid.queryNearestGlobal(probeX, probeZ, false);
+      if (near && near.dist < 28) {
+        const sdx = near.seg.bx - near.seg.ax, sdz = near.seg.bz - near.seg.az;
+        const sdl = Math.hypot(sdx, sdz) || 1;
+        let sfx = sdx / sdl, sfz = sdz / sdl;
+        // Keep consistent heading with spawnAnchor
+        if (sfx * fx + sfz * fz < 0) { sfx = -sfx; sfz = -sfz; }
+        const srx = -sfz, srz = sfx;
+        const latOff = (i % 2 === 0 ? -1 : 1) * Math.min(1.4, Math.max(0.4, near.halfWidth * 0.35));
+        const px = near.px + srx * latOff;
+        const pz = near.pz + srz * latOff;
+        const py = near.roadY + 0.45;
+        addDummy(`AC_START_${i}`, [px, py, pz], [sfx, 0, sfz]);
+        addDummy(`AC_PIT_${i}`, [px, py, pz], [sfx, 0, sfz]);
+      } else {
+        const rx = -fz, rz = fx;
+        const latOff = i % 2 === 0 ? -1.2 : 1.2;
+        const sx = probeX + rx * latOff;
+        const sz = probeZ + rz * latOff;
+        const sy = (near ? near.roadY : sampleY(sx, sz)) + 0.45;
+        addDummy(`AC_START_${i}`, [sx, sy, sz], spawnAnchor.forward);
+        addDummy(`AC_PIT_${i}`, [sx, sy, sz], spawnAnchor.forward);
+      }
+    } else if (req.mode === 'circuit') {
+      // On a closed circuit, starting grid & pits line up BEHIND AC_TIME_0 wrapped around the loop!
+      const gridSample = sampleSpineAtDistance(startDist - 8.0 - i * 7.5);
+      const grx = -gridSample.forward[2], grz = gridSample.forward[0];
+      const latOff = i % 2 === 0 ? -2.0 : 2.0;
+      addDummy(
+        `AC_START_${i}`,
+        [gridSample.pos.x + grx * latOff, gridSample.pos.y + 0.45, gridSample.pos.z + grz * latOff],
+        gridSample.forward
+      );
+      const pitSample = sampleSpineAtDistance(startDist - 10.0 - i * 7.0);
+      const prx = -pitSample.forward[2], prz = pitSample.forward[0];
+      addDummy(
+        `AC_PIT_${i}`,
+        [pitSample.pos.x + prx * 2.1, pitSample.pos.y + 0.45, pitSample.pos.z + prz * 2.1],
+        pitSample.forward
+      );
+    } else {
+      const baseDist = Math.min(24, spineLength * 0.06);
+      const sample = sampleSpineAtDistance(Math.min(spineLength - 10, Math.max(4, baseDist + i * 7.0)));
+      addDummy(`AC_START_${i}`, [sample.pos.x, sample.pos.y + 0.45, sample.pos.z], sample.forward);
+      addDummy(`AC_PIT_${i}`, [sample.pos.x, sample.pos.y + 0.45, sample.pos.z], sample.forward);
+    }
+  }
+
+  const hotlap =
+    req.mode === 'freeroam'
+      ? spawnAnchor
+      : req.mode === 'circuit'
+      ? sampleSpineAtDistance(startDist - Math.min(60, spineLength * 0.12))
+      : sampleSpineAtDistance(Math.min(18, spineLength * 0.05));
+  addDummy('AC_HOTLAP_START_0', [hotlap.pos.x, hotlap.pos.y + 0.45, hotlap.pos.z], hotlap.forward);
+
+  const addTimingGate = (prefix: string, distMeters: number, halfGateWidth = 10) => {
+    const sample = sampleSpineAtDistance(distMeters);
+    const rx = -sample.forward[2], rz = sample.forward[0];
+    addDummy(`${prefix}_L`, [sample.pos.x - rx * halfGateWidth, sample.pos.y + 0.5, sample.pos.z - rz * halfGateWidth], sample.forward);
+    addDummy(`${prefix}_R`, [sample.pos.x + rx * halfGateWidth, sample.pos.y + 0.5, sample.pos.z + rz * halfGateWidth], sample.forward);
+  };
+
+  if (req.mode === 'rally') {
+    const finishDist = Math.max(startDist + 20, spineLength - 25);
+    addTimingGate('AC_AB_START', startDist, 10);
+    addTimingGate('AC_AB_FINISH', finishDist, 10);
+    addTimingGate('AC_TIME_0', startDist, 10);
+    addTimingGate('AC_TIME_1', (startDist + finishDist) * 0.5, 10);
+  } else if (req.mode === 'circuit') {
+    addTimingGate('AC_TIME_0', startDist, 12);
+    if (spineLength > 120) {
+      addTimingGate('AC_TIME_1', startDist + spineLength * 0.34, 12);
+      addTimingGate('AC_TIME_2', startDist + spineLength * 0.68, 12);
+    } else {
+      addTimingGate('AC_TIME_1', startDist + spineLength * 0.5, 12);
+    }
+  } else {
+    // Free Roam: place valid timing gates near spawn so Practice / Track Day loads cleanly
+    const rx = -spawnAnchor.forward[2], rz = spawnAnchor.forward[0];
+    const fx = spawnAnchor.forward[0], fz = spawnAnchor.forward[2];
+    const t0x = spawnAnchor.pos.x + fx * 12, t0z = spawnAnchor.pos.z + fz * 12;
+    const t1x = spawnAnchor.pos.x + fx * 60, t1z = spawnAnchor.pos.z + fz * 60;
+    addDummy('AC_TIME_0_L', [t0x - rx * 12, spawnAnchor.pos.y + 0.5, t0z - rz * 12], spawnAnchor.forward);
+    addDummy('AC_TIME_0_R', [t0x + rx * 12, spawnAnchor.pos.y + 0.5, t0z + rz * 12], spawnAnchor.forward);
+    addDummy('AC_TIME_1_L', [t1x - rx * 12, spawnAnchor.pos.y + 0.5, t1z - rz * 12], spawnAnchor.forward);
+    addDummy('AC_TIME_1_R', [t1x + rx * 12, spawnAnchor.pos.y + 0.5, t1z + rz * 12], spawnAnchor.forward);
+  }
+
+  // 10. WORLDLAPS-EXACT KN5 MATERIALS (ksMultilayer_fresnel_nm with txDetailNM[21], ksTree, ksPerPixelAT!)
+  const kn5Textures: Kn5Texture[] = [];
+  for (const [name, data] of texturesMap.entries()) {
+    kn5Textures.push({ name, active: true, data });
+  }
+
+  const terrainTileMult = hasSatelliteTexture ? Math.max(40, Math.round(bMeters.width / 4.5)) : 8;
+
+  const materials: Kn5Material[] = [
+    /* 0: Clean Asphalt (ksMultilayer_fresnel_nm, exact WorldLaps slots!) */
+    makeKsMaterial(
+      'asphalt',
+      'ksMultilayer_fresnel_nm',
+      [
+        { name: 'txDiffuse', slot: 0, texture: 'asphalt_base.dds' },
+        { name: 'txMask', slot: 1, texture: 'asphalt_mask.dds' },
+        { name: 'txDetailR', slot: 2, texture: 'asphalt_grain.dds' },
+        { name: 'txDetailG', slot: 3, texture: 'asphalt_grain.dds' },
+        { name: 'txDetailB', slot: 4, texture: 'asphalt_grain.dds' },
+        { name: 'txDetailA', slot: 5, texture: 'asphalt_grain.dds' },
+        { name: 'txDetailNM', slot: 21, texture: 'asphalt_nm.dds' },
+      ],
+      [
+        { name: 'multR', valueA: 14.0 },
+        { name: 'multG', valueA: 14.0 },
+        { name: 'multB', valueA: 14.0 },
+        { name: 'multA', valueA: 14.0 },
+        { name: 'magicMult', valueA: 1.15 },
+        { name: 'fresnelC', valueA: 0.0 },
+        { name: 'fresnelEXP', valueA: 5.0 },
+        { name: 'fresnelMaxLevel', valueA: 0.42 },
+        { name: 'tarmacSpecularMultiplier', valueA: 0.80 },
+        { name: 'detailNMMult', valueA: 0.0 },
+      ],
+      { ambient: 0.26, diffuse: 0.26, specular: 0.0, specularExp: 8 }
+    ),
+    /* 1: Aged Rural Asphalt (narrow village/rally stages, NO fake stripes!) */
+    makeKsMaterial(
+      'asphalt_aged',
+      'ksMultilayer_fresnel_nm',
+      [
+        { name: 'txDiffuse', slot: 0, texture: 'asphalt_aged.dds' },
+        { name: 'txMask', slot: 1, texture: 'asphalt_mask.dds' },
+        { name: 'txDetailR', slot: 2, texture: 'asphalt_grain.dds' },
+        { name: 'txDetailG', slot: 3, texture: 'asphalt_grain.dds' },
+        { name: 'txDetailB', slot: 4, texture: 'asphalt_grain.dds' },
+        { name: 'txDetailA', slot: 5, texture: 'asphalt_grain.dds' },
+        { name: 'txDetailNM', slot: 21, texture: 'asphalt_aged_nm.dds' },
+      ],
+      [
+        { name: 'multR', valueA: 16.0 },
+        { name: 'multG', valueA: 16.0 },
+        { name: 'multB', valueA: 16.0 },
+        { name: 'multA', valueA: 16.0 },
+        { name: 'magicMult', valueA: 1.15 },
+        { name: 'fresnelC', valueA: 0.0 },
+        { name: 'fresnelEXP', valueA: 5.0 },
+        { name: 'fresnelMaxLevel', valueA: 0.36 },
+        { name: 'tarmacSpecularMultiplier', valueA: 0.80 },
+        { name: 'detailNMMult', valueA: 0.0 },
+      ],
+      { ambient: 0.27, diffuse: 0.27, specular: 0.0, specularExp: 8 }
+    ),
+    /* 2: Feathered Alpha-Tested Asphalt Edge */
+    makeKsMaterial('asphalt_edge', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'asphalt_edge.dds' }], [], {
+      ambient: 0.26, diffuse: 0.26, specular: 0.02, specularExp: 8, alphaTested: true,
+    }),
+    /* 3: Road Markings (separate mesh!) */
+    makeKsMaterial('markings', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'marking.dds' }], [], {
+      ambient: 0.56, diffuse: 0.56, specular: 0.06, specularExp: 12,
+    }),
+    /* 4: Gravel / Shoulder */
+    makeKsMaterial(
+      'shoulder',
+      'ksPerPixelNM',
+      [
+        { name: 'txDiffuse', slot: 0, texture: 'gravel_diff.dds' },
+        { name: 'txNormal', slot: 1, texture: 'gravel_nm.dds' },
+      ],
+      [],
+      { ambient: 0.22, diffuse: 0.24, specular: 0.02, specularExp: 6 }
+    ),
+    /* 5: Sidewalk / Kerb */
+    makeKsMaterial(
+      'kerb',
+      'ksPerPixelNM',
+      [
+        { name: 'txDiffuse', slot: 0, texture: 'kerb_diff.dds' },
+        { name: 'txNormal', slot: 1, texture: 'kerb_nm.dds' },
+      ],
+      [],
+      { ambient: 0.28, diffuse: 0.28, specular: 0.06, specularExp: 14 }
+    ),
+    /* 6: Multilayer Terrain (ČÚZK Ortofoto/Esri + Landuse/Slope RGBA Mask + 4 CC0 Photo Details + txDetailNM[21]!) */
+    makeKsMaterial(
+      'terrain_main',
+      'ksMultilayer_fresnel_nm',
+      [
+        { name: 'txDiffuse', slot: 0, texture: 'terrain_diff.dds' },
+        { name: 'txMask', slot: 1, texture: 'terrain_mask.dds' },
+        { name: 'txDetailR', slot: 2, texture: 'gl_grass_lush.dds' },
+        { name: 'txDetailG', slot: 3, texture: 'gl_forest_floor.dds' },
+        { name: 'txDetailB', slot: 4, texture: 'gl_soil_dry.dds' },
+        { name: 'txDetailA', slot: 5, texture: 'gl_rock_cliff.dds' },
+        { name: 'txDetailNM', slot: 21, texture: 'gl_terrain_nm.dds' },
+      ],
+      [
+        { name: 'multR', valueA: terrainTileMult },
+        { name: 'multG', valueA: terrainTileMult * 0.85 },
+        { name: 'multB', valueA: terrainTileMult * 0.9 },
+        { name: 'multA', valueA: terrainTileMult * 0.65 },
+        { name: 'magicMult', valueA: 1.0 },
+        { name: 'fresnelC', valueA: 0.0 },
+        { name: 'fresnelEXP', valueA: 4.0 },
+        { name: 'fresnelMaxLevel', valueA: 0.0 },
+        { name: 'detailNMMult', valueA: 0.0 },
+      ],
+      { ambient: 0.46, diffuse: 0.25, specular: 0.0, specularExp: 5 }
+    ),
+    /* 7..12: Separate Ground Floors & Upper Facades (WorldLaps lighting calibrated!) */
+    makeKsMaterial('ground_0', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'ground_warm_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_warm_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.04, specularExp: 8 }),
+    makeKsMaterial('ground_1', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'ground_modern_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_modern_nm.dds' }], [], { ambient: 0.25, diffuse: 0.29, specular: 0.05, specularExp: 10 }),
+    makeKsMaterial('ground_2', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'ground_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.23, diffuse: 0.27, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_0', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_warm_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_warm_nm.dds' }], [], { ambient: 0.25, diffuse: 0.29, specular: 0.04, specularExp: 8 }),
+    makeKsMaterial('facade_1', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_modern_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_modern_nm.dds' }], [], { ambient: 0.26, diffuse: 0.30, specular: 0.05, specularExp: 10 }),
+    makeKsMaterial('facade_2', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.03, specularExp: 8 }),
+    /* 13..14: CC0 Normal-Mapped Clay & Slate Roofs */
+    makeKsMaterial('roof_tile', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'roof_tile_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'roof_tile_nm.dds' }], [], { ambient: 0.48, diffuse: 0.48, specular: 0.06, specularExp: 12 }),
+    makeKsMaterial('roof_slate', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'roof_slate_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'roof_slate_nm.dds' }], [], { ambient: 0.45, diffuse: 0.45, specular: 0.08, specularExp: 16 }),
+    /* 15..16: Retaining Stone Wall & Alpha-Tested Garden Fence */
+    makeKsMaterial('retaining', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'retaining_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'retaining_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('fence', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'fence.dds' }], [], { ambient: 0.45, diffuse: 0.45, specular: 0.12, specularExp: 16, alphaTested: true }),
+    /* 17..19: WorldLaps Botanical Trees (nt_bark + ksTree leaves!) */
+    makeKsMaterial('nt_bark', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.30, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('nt_leaves_decid', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid.dds' }], [], { ambient: 0.36, diffuse: 0.15, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('nt_leaves_pine', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_pine.dds' }], [], { ambient: 0.36, diffuse: 0.15, specular: 0.0, specularExp: 20, alphaTested: true }),
+    /* 20..21: Verge Stones & Alpha-Tested Roadside Grass Tufts */
+    makeKsMaterial('verge_stone', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'verge_stone_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'verge_stone_nm.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.04, specularExp: 8 }),
+    makeKsMaterial('verge_tuft', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'verge_tuft.dds' }], [], { ambient: 0.36, diffuse: 0.15, specular: 0.0, specularExp: 20, alphaTested: true }),
+    /* 22..27: Guardrail, Guide Posts, Chevrons, Barriers, Gantry, Horizon */
+    makeKsMaterial('guardrail', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'guardrail_diff.dds' }], [], { ambient: 0.48, diffuse: 0.48, specular: 0.48, specularExp: 40 }),
+    makeKsMaterial('road_post', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'post_diff.dds' }], [], { ambient: 0.50, diffuse: 0.55, specular: 0.20, specularExp: 28 }),
+    makeKsMaterial('turn_chevron', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'chevron_diff.dds' }], [], { ambient: 0.52, diffuse: 0.58, specular: 0.22, specularExp: 28 }),
+    makeKsMaterial('barrier', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'barrier_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.12, specularExp: 22 }),
+    makeKsMaterial('gantry', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'gantry_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.18, specularExp: 32 }),
+    makeKsMaterial('horizon', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'horizon.dds' }], [], { ambient: 0.72, diffuse: 0.30, specular: 0.0, specularExp: 4, alphaTested: true }),
+  ];
+
+  // 11. Assemble KN5 Scene Nodes
+  const meshNodes: Kn5Node[] = [
+    ...routeAcc.toKn5Nodes('1ROAD_MAIN', mainRouteUseAged ? 1 : 0, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...roadCleanAcc.toKn5Nodes('1ROAD_NET', 0, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...roadAgedAcc.toKn5Nodes('1ROAD_AGED', 1, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...asphaltEdgeAcc.toKn5Nodes('ROAD_EDGE_DECAL', 2, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...markingAcc.toKn5Nodes('ROAD_MARKINGS', 3, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...gravelAcc.toKn5Nodes('1GRAVEL_SHOULDER', 4, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...kerbAcc.toKn5Nodes('1KERB_NET', 5, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...terrainAcc.toKn5Nodes('1GRASS_TERRAIN', 6, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...groundWarmAcc.toKn5Nodes('1WALL_GROUND_0', 7, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...groundModAcc.toKn5Nodes('1WALL_GROUND_1', 8, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...groundBrickAcc.toKn5Nodes('1WALL_GROUND_2', 9, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...facadeWarmAcc.toKn5Nodes('1WALL_FACADE_0', 10, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...facadeModAcc.toKn5Nodes('1WALL_FACADE_1', 11, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...facadeBrickAcc.toKn5Nodes('1WALL_FACADE_2', 12, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...roofTileAcc.toKn5Nodes('BLDG_ROOF_TILE', 13, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...roofSlateAcc.toKn5Nodes('BLDG_ROOF_SLATE', 14, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...balconyAcc.toKn5Nodes('BLDG_BALCONIES', 22, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 500 }),
+    ...retainingAcc.toKn5Nodes('1WALL_RETAINING', 15, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...fenceAcc.toKn5Nodes('GARDEN_FENCES', 16, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
+    ...trunkAcc.toKn5Nodes('1WALL_TRUNKS', 17, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900 }),
+    ...decidAcc.toKn5Nodes('TREES_DECID', 18, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
+    ...pineAcc.toKn5Nodes('TREES_PINE', 19, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
+    ...vergeStoneAcc.toKn5Nodes('VERGE_STONES', 20, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 320 }),
+    ...vergeTuftAcc.toKn5Nodes('VERGE_TUFTS', 21, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 260 }),
+    ...guardrailAcc.toKn5Nodes('1WALL_GUARDRAIL', 22, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...postAcc.toKn5Nodes('ROAD_POSTS', 23, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 450 }),
+    ...chevronAcc.toKn5Nodes('TURN_CHEVRONS', 24, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 550 }),
+    ...lampAcc.toKn5Nodes('STREET_LAMPS', 22, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 750 }),
+    ...barrierAcc.toKn5Nodes('1WALL_BARRIER', 25, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...gantryAcc.toKn5Nodes('START_GANTRY', 26, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...horizonAcc.toKn5Nodes('HORIZON_RING', 27, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+  ];
+
+  const kn5Scene: Kn5Scene = {
+    version: 5,
+    textures: kn5Textures,
+    materials,
+    rootNode: {
+      nodeClass: Kn5NodeClass.Base,
+      name: 'TRACK_ROOT',
+      active: true,
+      transform: identityMat4(),
+      children: [...meshNodes, ...dummyNodes],
+    },
+  };
+
+  // Three.js preview chunks (preserving alpha-test flags for realistic botanical leaves & feathered edges!)
+  const previewChunks: PreviewChunk[] = [];
+  const pushChunk = (c: PreviewChunk | null) => { if (c) previewChunks.push(c); };
+  pushChunk(terrainAcc.toPreviewChunk('Terrain', 'terrain', '#4f703f', hasSatelliteTexture ? undefined : 'terrain'));
+  pushChunk(gravelAcc.toPreviewChunk('Gravel', 'gravel', '#ffffff', 'gravel'));
+  pushChunk(roadCleanAcc.toPreviewChunk('Roads', 'road', '#ffffff', 'road'));
+  pushChunk(roadAgedAcc.toPreviewChunk('RoadsAged', 'road_aged', '#ffffff', 'road_aged'));
+  pushChunk(routeAcc.toPreviewChunk('MainRoute', 'route', '#ffffff', mainRouteUseAged ? 'road_aged' : 'road'));
+  pushChunk(asphaltEdgeAcc.toPreviewChunk('AsphaltEdge', 'asphalt_edge', '#ffffff', 'asphalt_edge', true, false));
+  pushChunk(markingAcc.toPreviewChunk('Markings', 'markings', '#ffffff', 'markings'));
+  pushChunk(kerbAcc.toPreviewChunk('Sidewalks', 'kerb', '#ffffff', 'kerb'));
+  pushChunk(groundWarmAcc.toPreviewChunk('GroundWarm', 'ground_warm', '#ffffff', 'ground_warm'));
+  pushChunk(groundModAcc.toPreviewChunk('GroundMod', 'ground_modern', '#ffffff', 'ground_modern'));
+  pushChunk(groundBrickAcc.toPreviewChunk('GroundBrick', 'ground_brick', '#ffffff', 'ground_brick'));
+  pushChunk(facadeWarmAcc.toPreviewChunk('BldgWarm', 'building_warm', '#ffffff', 'building_warm'));
+  pushChunk(facadeModAcc.toPreviewChunk('BldgMod', 'building_modern', '#ffffff', 'building_modern'));
+  pushChunk(facadeBrickAcc.toPreviewChunk('BldgBrick', 'building_brick', '#ffffff', 'building_brick'));
+  pushChunk(roofTileAcc.toPreviewChunk('RoofTile', 'roof_tile', '#ffffff', 'roof_tile'));
+  pushChunk(roofSlateAcc.toPreviewChunk('RoofSlate', 'roof_slate', '#ffffff', 'roof_slate'));
+  pushChunk(balconyAcc.toPreviewChunk('Balconies', 'balcony', '#d4d4d8', 'guardrail'));
+  pushChunk(retainingAcc.toPreviewChunk('Retaining', 'retaining', '#ffffff', 'retaining'));
+  pushChunk(fenceAcc.toPreviewChunk('Fences', 'fence', '#ffffff', 'fence', true, true));
+  pushChunk(trunkAcc.toPreviewChunk('Trunks', 'trunk', '#ffffff', 'trunk'));
+  pushChunk(decidAcc.toPreviewChunk('Deciduous', 'foliage_deciduous', '#ffffff', 'foliage_deciduous', true, true));
+  pushChunk(pineAcc.toPreviewChunk('Pine', 'foliage_pine', '#ffffff', 'foliage_pine', true, true));
+  pushChunk(vergeStoneAcc.toPreviewChunk('VergeStones', 'verge_stone', '#ffffff', 'verge_stone'));
+  pushChunk(vergeTuftAcc.toPreviewChunk('VergeTufts', 'verge_tuft', '#ffffff', 'verge_tuft', true, true));
+  pushChunk(guardrailAcc.toPreviewChunk('Guardrails', 'guardrail', '#ffffff', 'guardrail'));
+  pushChunk(postAcc.toPreviewChunk('Posts', 'post', '#ffffff', 'post'));
+  pushChunk(chevronAcc.toPreviewChunk('Chevrons', 'chevron', '#ffffff', 'chevron'));
+  pushChunk(lampAcc.toPreviewChunk('Lamps', 'lamp', '#8b949e', 'guardrail'));
+  pushChunk(barrierAcc.toPreviewChunk('Barriers', 'barrier', '#ffffff', 'barrier'));
+  pushChunk(gantryAcc.toPreviewChunk('Gantry', 'gantry', '#ffffff', 'gantry'));
+  pushChunk(horizonAcc.toPreviewChunk('Horizon', 'horizon', '#ffffff', 'horizon', true, true));
+
+  let totalVertices = 0, totalTriangles = 0;
+  for (const n of meshNodes) {
+    if (n.mesh) {
+      totalVertices += n.mesh.positions.length / 3;
+      totalTriangles += n.mesh.indices.length / 3;
+    }
+  }
+
+  return {
+    kn5Scene,
+    previewChunks,
+    dummies,
+    routePath: spine.map((p) => [Math.round(p.x * 100) / 100, Math.round((p.y + 0.5) * 100) / 100, Math.round(p.z * 100) / 100]),
+    spine3D: spine,
+    mainRouteHalfWidth: roadHalfW,
+    elevationProfile,
+    boundsMeters: {
+      minX: bMeters.minX,
+      maxX: bMeters.maxX,
+      minZ: bMeters.minZ,
+      maxZ: bMeters.maxZ,
+      minY: Number.isFinite(minY) ? minY : 0,
+      maxY: Number.isFinite(maxY) ? maxY : 0,
+    },
+    roads2D,
+    lampPositions,
+    biome,
+    stats: {
+      areaKm2: Math.round(((bMeters.width * bMeters.height) / 1_000_000) * 1000) / 1000,
+      roadCount,
+      roadLengthMeters: Math.round(totalRoadLength),
+      routeLengthMeters: Math.round(routeLengthMeters || spineLength),
+      buildingCount,
+      treeCount,
+      barrierCount,
+      minElevation: Number.isFinite(profileMinE) ? Math.round(profileMinE) : Math.round(baseAbsElev),
+      maxElevation: Number.isFinite(profileMaxE) ? Math.round(profileMaxE) : Math.round(baseAbsElev),
+      elevationGain: Math.round(elevGain),
+      triangleCount: Math.round(totalTriangles),
+      vertexCount: totalVertices,
+      meshNodes: meshNodes.length,
+      elevationSource: elevation.sourceLabel,
+      imagerySource,
+      biomeLabel: biome.label,
+    },
+  };
+}
