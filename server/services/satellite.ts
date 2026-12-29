@@ -4,8 +4,11 @@ import jpeg from 'jpeg-js';
 import { BoundingBox } from '../../shared/types.js';
 import { latLonToTileFloat } from '../generator/projection.js';
 import { isInsideCzechia } from './elevation.js';
+import { getAppPaths } from '../paths.js';
 
-const CACHE_DIR = path.resolve(process.cwd(), '.cache', 'sat');
+function getSatCacheDir(): string {
+  return path.join(getAppPaths().cacheDir, 'sat');
+}
 
 export interface SatelliteTexture {
   width: number;
@@ -34,7 +37,8 @@ export async function fetchSatelliteTexture(
   targetSize = 2048,
   onLog?: (msg: string) => void
 ): Promise<SatelliteTexture | null> {
-  await fs.mkdir(CACHE_DIR, { recursive: true });
+  const cacheDir = getSatCacheDir();
+  await fs.mkdir(cacheDir, { recursive: true });
 
   const useCuzk = isInsideCzechia(bounds);
   const providerPrefix = useCuzk ? 'cuzk' : 'esri';
@@ -65,7 +69,7 @@ export async function fetchSatelliteTexture(
 
   const loadTile = async (tx: number, ty: number) => {
     const key = `${providerPrefix}_${zoom}_${tx}_${ty}`;
-    const cachePath = path.join(CACHE_DIR, `${key}.jpg`);
+    const cachePath = path.join(cacheDir, `${key}.jpg`);
     let buf: Buffer | null = null;
     try {
       buf = await fs.readFile(cachePath);

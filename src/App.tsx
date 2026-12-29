@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Map as MapIcon,
   Mountain,
@@ -12,17 +12,27 @@ import {
   Loader2,
   CheckCircle2,
   AlertTriangle,
-  Sliders,
   Square,
   Pentagon,
   Flag,
   ChevronRight,
+  FolderKanban,
+  HardDriveDownload,
+  Settings2,
+  Play,
+  Minus,
+  Maximize2,
+  Minimize2,
+  X,
+  ChevronDown,
 } from 'lucide-react';
 import {
   AreaEstimate,
   BoundingBox,
+  DesktopSettings,
   GenerationJob,
   LatLng,
+  SavedTrackItem,
   TrackMode,
   TrackOptions,
   TrackPreviewData,
@@ -30,15 +40,22 @@ import {
 } from '../shared/types';
 import {
   estimateArea,
+  fetchDesktopSettings,
   fetchJob,
   fetchPreview,
+  fetchSavedTracks,
   getDownloadUrl,
+  installTrackToAc,
   snapRoute,
   startGeneration,
 } from './api';
+import { getDesktopApi } from './desktop';
 import { LOCATION_PRESETS, LocationPreset } from './presets';
 import { FreeRoamTool, MapEditor } from './components/MapEditor';
 import { Track3DPreview } from './components/Track3DPreview';
+import { BrandLogo } from './components/BrandLogo';
+import { MyTracksView } from './components/MyTracksView';
+import { AcSettingsModal } from './components/AcSettingsModal';
 
 function computeBoundsFromPoints(pts: LatLng[], padMeters = 180): BoundingBox | null {
   if (pts.length === 0) return null;
@@ -61,13 +78,25 @@ function computeBoundsFromPoints(pts: LatLng[], padMeters = 180): BoundingBox | 
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'map' | 'preview'>('map');
+  const desktop = getDesktopApi();
+
+  const [activeTab, setActiveTab] = useState<'map' | 'preview' | 'library'>('map');
   const [mode, setMode] = useState<TrackMode>('rally');
   const [freeRoamTool, setFreeRoamTool] = useState<FreeRoamTool>('rect');
 
-  const [trackName, setTrackName] = useState('Ecce Homo Šternberk');
-  const [country, setCountry] = useState<string>('Czech Republic');
-  const [city, setCity] = useState<string>('Šternberk');
+  const [trackName, setTrackName] = useState(LOCATION_PRESETS[0].label);
+  const [country, setCountry] = useState<string>(LOCATION_PRESETS[0].country);
+  const [city, setCity] = useState<string>(LOCATION_PRESETS[0].city);
+
+  // Desktop window & AC integration state
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [desktopSettings, setDesktopSettings] = useState<DesktopSettings | null>(null);
+  const [savedTracks, setSavedTracks] = useState<SavedTrackItem[]>([]);
+  const [loadingLibrary, setLoadingLibrary] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showPresetsMenu, setShowPresetsMenu] = useState(false);
+  const [installingSlug, setInstallingSlug] = useState<string | null>(null);
+  const [installBanner, setInstallBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // Map selection state
   const [freeBounds, setFreeBounds] = useState<BoundingBox | null>(null);
@@ -86,7 +115,12 @@ export default function App() {
     lon: number;
     zoom: number;
     nonce: number;
-  } | null>(null);
+  } | null>({
+    lat: LOCATION_PRESETS[0].center.lat,
+    lon: LOCATION_PRESETS[0].center.lon,
+    zoom: LOCATION_PRESETS[0].zoom,
+    nonce: 1,
+  });
 
   // Generation options
   const [options, setOptions] = useState<TrackOptions>({
@@ -95,7 +129,7 @@ export default function App() {
     includeBuildings: true,
     includeTrees: true,
     includeSatelliteTexture: true,
-    blockSideRoads: true,
+    blockSideRoads: false,
     includeCspConfig: true,
     pitBoxes: 8,
     elevationExaggeration: 1.0,
@@ -109,6 +143,30 @@ export default function App() {
   const [job, setJob] = useState<GenerationJob | null>(null);
   const [preview, setPreview] = useState<TrackPreviewData | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const refreshLibrary = useCallback(async () => {
+    setLoadingLibrary(true);
+    try {
+      const [tracks, settings] = await Promise.all([
+        fetchSavedTracks(),
+        fetchDesktopSettings(),
+      ]);
+      setSavedTracks(tracks);
+      setDesktopSettings(settings);
+    } catch {
+      // ignore transient network errors on startup
+    } finally {
+      setLoadingLibrary(false);
+    }
+  }, []);
+
+  // Load saved tracks & AC settings on mount + listen to maximize state in Electron
+  useEffect(() => {
+    void refreshLibrary();
+    if (!desktop) return;
+    desktop.isMaximized().then(setIsMaximized).catch(() => {});
+    return desktop.onMaximizedChanged(setIsMaximized);
+  }, [desktop, refreshLibrary]);
 
   // Auto-snap waypoints whenever they change in Rally or Circuit mode
   useEffect(() => {
@@ -188,6 +246,7 @@ export default function App() {
           const prev = await fetchPreview(updated.id);
           setPreview(prev);
           setActiveTab('preview');
+          void refreshLibrary();
         } else if (updated.status === 'failed') {
           clearInterval(interval);
           setErrorMsg(updated.error || 'Generování tratě selhalo.');
@@ -198,7 +257,7 @@ export default function App() {
     }, 650);
 
     return () => clearInterval(interval);
-  }, [job?.id, job?.status]);
+  }, [job?.id, job?.status, refreshLibrary]);
 
   const applyPreset = (preset: LocationPreset) => {
     setMode(preset.mode);
@@ -207,15 +266,14 @@ export default function App() {
     setCity(preset.city);
     setErrorMsg(null);
     setActiveTab('map');
+    setShowPresetsMenu(false);
 
     if (preset.mode === 'freeroam') {
       setPolygon([]);
       setSpawnPoint(null);
       setFreeBounds(preset.bounds ?? null);
-      setOptions((o) => ({ ...o, blockSideRoads: false }));
     } else {
       setWaypoints(preset.waypoints ?? []);
-      setOptions((o) => ({ ...o, blockSideRoads: true }));
     }
 
     setFlyToTarget({
@@ -230,16 +288,16 @@ export default function App() {
     setMode(nextMode);
     setActiveTab('map');
     setErrorMsg(null);
-    setOptions((o) => ({ ...o, blockSideRoads: nextMode !== 'freeroam' }));
   };
 
   const handleGenerate = async () => {
     setErrorMsg(null);
+    setInstallBanner(null);
     if (!effectiveBounds) {
       setErrorMsg(
         mode === 'freeroam'
-          ? 'Vyberte nejprve oblast na mapě (tlačítko „Vybrat aktuální výřez“ nebo Shift + tažení).'
-          : 'Naklikejte na mapu alespoň 2 body trasy.'
+          ? 'Vyber oblast na mapě (klikni 2 rohy, použij Polygon nebo „Vybrat aktuální výřez“).'
+          : 'Naklikej na mapu alespoň 2 body trasy.'
       );
       return;
     }
@@ -264,6 +322,58 @@ export default function App() {
     }
   };
 
+  const handleInstallSlugToAc = async (slug: string, displayName: string) => {
+    if (!desktopSettings?.acInstallDir) {
+      setShowSettingsModal(true);
+      return;
+    }
+    setInstallingSlug(slug);
+    setInstallBanner(null);
+    try {
+      await installTrackToAc(slug);
+      await refreshLibrary();
+      setInstallBanner({
+        kind: 'ok',
+        text: `Trať „${displayName}“ byla nainstalována přímo do Assetto Corsa.`,
+      });
+    } catch (err) {
+      setInstallBanner({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Instalace do Assetto Corsa selhala.',
+      });
+    } finally {
+      setInstallingSlug(null);
+    }
+  };
+
+  const handleExportCurrentZip = async (slug: string, jobId?: string) => {
+    if (desktop) {
+      try {
+        const res = await desktop.exportTrackZip(slug);
+        if (res.saved && res.path) {
+          setInstallBanner({ kind: 'ok', text: `ZIP exportován do ${res.path}` });
+        }
+      } catch (err) {
+        setInstallBanner({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'Export ZIP selhal.',
+        });
+      }
+    } else if (jobId) {
+      window.location.href = getDownloadUrl(jobId);
+    }
+  };
+
+  const activePreviewInstalled = useMemo(() => {
+    if (!preview) return false;
+    return savedTracks.some((t) => t.slug === preview.slug && t.installedInAc);
+  }, [preview, savedTracks]);
+
+  const activeJobInstalled = useMemo(() => {
+    if (!job?.slug) return false;
+    return savedTracks.some((t) => t.slug === job.slug && t.installedInAc);
+  }, [job?.slug, savedTracks]);
+
   const isGenerating = job?.status === 'queued' || job?.status === 'running';
   const canGenerate =
     !isGenerating &&
@@ -271,496 +381,630 @@ export default function App() {
     (mode === 'freeroam' || waypoints.length >= 2);
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#090b10] text-zinc-100 overflow-hidden select-none">
-      {/* TOP BAR */}
-      <header className="h-14 shrink-0 border-b border-zinc-800/90 bg-zinc-950/90 px-4 flex items-center justify-between gap-4 z-30">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-orange-500 to-red-600 flex items-center justify-center shadow-lg shadow-orange-500/20">
-            <Mountain className="w-4.5 h-4.5 text-white" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="font-bold text-sm tracking-tight text-white">TrackForge AC</span>
-              <span className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-orange-500/15 text-orange-400 border border-orange-500/25">
-                Real-World to KN5
-              </span>
-            </div>
-            <p className="text-[11px] text-zinc-400 leading-none mt-0.5">
-              OpenStreetMap + AWS DEM + Satelit → Assetto Corsa Mod
-            </p>
-          </div>
-        </div>
+    <div className="h-screen w-screen flex flex-col bg-[#08090C] text-[#E8ECF2] overflow-hidden select-none">
+      {/* CUSTOM DESKTOP TITLEBAR (Frameless Electron drag bar + main workspace tabs) */}
+      <header className="h-11 shrink-0 border-b border-[#232836] ts-carbon-bar flex items-center justify-between gap-3 pl-3.5 pr-0 relative z-[1600] ts-drag-region">
+        <div className="flex items-center gap-4 ts-no-drag">
+          <BrandLogo />
 
-        {/* Center view switcher */}
-        <div className="flex items-center bg-zinc-900 border border-zinc-800 rounded-xl p-1">
-          <button
-            type="button"
-            onClick={() => setActiveTab('map')}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-              activeTab === 'map'
-                ? 'bg-zinc-800 text-white shadow'
-                : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <MapIcon className="w-3.5 h-3.5 text-orange-400" />
-            Mapa & Výběr
-          </button>
-          <button
-            type="button"
-            disabled={!preview}
-            onClick={() => setActiveTab('preview')}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
-              !preview
-                ? 'text-zinc-600 cursor-not-allowed'
-                : activeTab === 'preview'
-                ? 'bg-zinc-800 text-white shadow cursor-pointer'
-                : 'text-zinc-300 hover:text-white cursor-pointer'
-            }`}
-          >
-            <Box className="w-3.5 h-3.5 text-cyan-400" />
-            3D Náhled
-            {preview && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
-          </button>
-        </div>
-
-        {/* Right: Quick Presets */}
-        <div className="hidden xl:flex items-center gap-1.5 overflow-x-auto">
-          <span className="text-[11px] text-zinc-500 mr-1">Rychlé tratě:</span>
-          {LOCATION_PRESETS.map((p) => (
+          {/* Primary Workstation Views */}
+          <nav className="flex items-center bg-[#08090C] border border-[#232836] rounded-md p-0.5">
             <button
-              key={p.id}
               type="button"
-              onClick={() => applyPreset(p)}
-              title={p.subtitle}
-              className="px-2.5 py-1 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 hover:border-zinc-700 rounded-lg text-[11px] text-zinc-300 hover:text-white transition whitespace-nowrap cursor-pointer"
+              onClick={() => {
+                setShowPresetsMenu(false);
+                setActiveTab('map');
+              }}
+              className={`px-3 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                activeTab === 'map'
+                  ? 'bg-[#1A1F2C] text-white'
+                  : 'text-[#8A93A5] hover:text-[#E8ECF2]'
+              }`}
             >
-              {p.label}
+              <MapIcon className={`w-3.5 h-3.5 ${activeTab === 'map' ? 'text-[#FF4D1A]' : 'text-[#6E788B]'}`} />
+              Editor mapy
             </button>
-          ))}
+            <button
+              type="button"
+              disabled={!preview}
+              onClick={() => {
+                setShowPresetsMenu(false);
+                setActiveTab('preview');
+              }}
+              className={`px-3 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition ${
+                !preview
+                  ? 'text-[#4B5365] cursor-not-allowed'
+                  : activeTab === 'preview'
+                  ? 'bg-[#1A1F2C] text-white cursor-pointer'
+                  : 'text-[#8A93A5] hover:text-[#E8ECF2] cursor-pointer'
+              }`}
+            >
+              <Box className={`w-3.5 h-3.5 ${activeTab === 'preview' ? 'text-[#FF4D1A]' : 'text-[#6E788B]'}`} />
+              3D Náhled
+              {preview && <span className="w-1.5 h-1.5 rounded-full bg-[#16C784]" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowPresetsMenu(false);
+                setActiveTab('library');
+                void refreshLibrary();
+              }}
+              className={`px-3 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                activeTab === 'library'
+                  ? 'bg-[#1A1F2C] text-white'
+                  : 'text-[#8A93A5] hover:text-[#E8ECF2]'
+              }`}
+            >
+              <FolderKanban className={`w-3.5 h-3.5 ${activeTab === 'library' ? 'text-[#FF4D1A]' : 'text-[#6E788B]'}`} />
+              Moje tratě
+              <span className="px-1.5 py-0.2 bg-[#11141B] border border-[#262D3F] rounded text-[10px] font-mono text-[#AEB6C4]">
+                {savedTracks.length}
+              </span>
+            </button>
+          </nav>
+        </div>
+
+        {/* Right: Quick Presets + Assetto Corsa status + Native Windows controls */}
+        <div className="flex items-center gap-2 ts-no-drag h-full">
+          {/* Quick Presets Dropdown */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowPresetsMenu((v) => !v)}
+              className="px-2.5 py-1 bg-[#11141B] hover:bg-[#191E2A] border border-[#232836] rounded-md text-xs text-[#C6CDD9] hover:text-white flex items-center gap-1.5 cursor-pointer"
+            >
+              <span>Rychlé lokality</span>
+              <ChevronDown className="w-3.5 h-3.5 text-[#6E788B]" />
+            </button>
+            {showPresetsMenu && (
+              <div className="absolute right-0 mt-1.5 w-64 bg-[#10131A] border border-[#252B3B] rounded-md shadow-2xl overflow-hidden z-[1500] divide-y divide-[#1C212E]">
+                {LOCATION_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => applyPreset(p)}
+                    className="w-full px-3 py-2 text-left hover:bg-[#191E2B] transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#E8ECF2]">{p.label}</span>
+                      <span className="text-[10px] font-mono text-[#8A93A5]">
+                        {p.mode === 'rally' ? 'Rally' : p.mode === 'circuit' ? 'Okruh' : 'Free Roam'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[#7B8498] truncate mt-0.5">{p.subtitle}</div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Assetto Corsa connection indicator */}
+          <button
+            type="button"
+            onClick={() => setShowSettingsModal(true)}
+            title={
+              desktopSettings?.acInstallDir
+                ? `Assetto Corsa: ${desktopSettings.acInstallDir}`
+                : 'Nastavit instalační složku Assetto Corsa'
+            }
+            className={`px-2.5 py-1 rounded-md border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition ${
+              desktopSettings?.acInstallDir
+                ? 'bg-[#11141B] hover:bg-[#191E2A] border-[#232836] text-[#D2D8E4]'
+                : 'bg-[#FF4D1A]/12 hover:bg-[#FF4D1A]/20 border-[#FF4D1A]/40 text-[#FFB49D]'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                desktopSettings?.acInstallDir ? 'bg-[#16C784]' : 'bg-[#FF4D1A]'
+              }`}
+            />
+            <span className="hidden sm:inline">
+              {desktopSettings?.acInstallDir ? 'Assetto Corsa' : 'Nastavit AC'}
+            </span>
+            <Settings2 className="w-3.5 h-3.5 text-[#8A93A5]" />
+          </button>
+
+          {/* Native Frameless Window Controls (Electron desktop mode only) */}
+          {desktop ? (
+            <div className="flex items-center h-full ml-1 border-l border-[#232836]">
+              <button
+                type="button"
+                onClick={() => void desktop.minimize()}
+                title="Minimalizovat"
+                className="w-11 h-full flex items-center justify-center text-[#8A93A5] hover:text-white hover:bg-[#1A1F2C] transition cursor-pointer"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void desktop.maximizeToggle()}
+                title={isMaximized ? 'Obnovit okno' : 'Maximalizovat'}
+                className="w-11 h-full flex items-center justify-center text-[#8A93A5] hover:text-white hover:bg-[#1A1F2C] transition cursor-pointer"
+              >
+                {isMaximized ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => void desktop.close()}
+                title="Zavřít"
+                className="w-11 h-full flex items-center justify-center text-[#8A93A5] hover:text-white hover:bg-[#E11D48] transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          ) : (
+            <div className="w-2" />
+          )}
         </div>
       </header>
 
       {/* BODY */}
       <div className="flex-1 flex min-h-0">
-        {/* LEFT SIDEBAR */}
-        <aside className="w-[360px] shrink-0 border-r border-zinc-800/90 bg-[#0c0f16] flex flex-col min-h-0">
-          <div className="flex-1 overflow-y-auto p-4 pb-8 space-y-5">
-            {/* 1. Mode Selection */}
-            <section>
-              <label className="block text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-2">
-                1. Režim tratě
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                {[
-                  { id: 'freeroam' as TrackMode, label: 'Free Roam', desc: 'Otevřená mapa', icon: Compass },
-                  { id: 'rally' as TrackMode, label: 'Rally / Vrchy', desc: 'Trasa A → B', icon: Mountain },
-                  { id: 'circuit' as TrackMode, label: 'Okruh', desc: 'Uzavřený okruh', icon: Repeat },
-                ].map((m) => {
-                  const Icon = m.icon;
-                  const active = mode === m.id;
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => handleModeSwitch(m.id)}
-                      className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
-                        active
-                          ? 'bg-orange-500/15 border-orange-500/70 text-white shadow-inner'
-                          : 'bg-zinc-900/70 border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
-                      }`}
-                    >
-                      <Icon className={`w-4 h-4 mb-1.5 ${active ? 'text-orange-400' : 'text-zinc-500'}`} />
-                      <div className="text-xs font-semibold leading-tight">{m.label}</div>
-                      <div className="text-[10px] text-zinc-400 mt-0.5">{m.desc}</div>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
+        {/* LEFT RAIL — shown in Editor & 3D Preview; hidden in My Tracks library for full-width catalog */}
+        {activeTab !== 'library' && (
+          <aside className="w-[356px] shrink-0 border-r border-[#232836] bg-[#0D1017] flex flex-col min-h-0">
+            <div className="flex-1 overflow-y-auto p-4 pb-8 space-y-5">
+              {/* 1. Track Mode */}
+              <section>
+                <div className="text-xs font-semibold text-[#AEB6C4] mb-2">Režim tratě</div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { id: 'freeroam' as TrackMode, label: 'Free Roam', desc: 'Otevřená mapa', icon: Compass },
+                    { id: 'rally' as TrackMode, label: 'Rally / Vrchy', desc: 'Trasa A → B', icon: Mountain },
+                    { id: 'circuit' as TrackMode, label: 'Okruh', desc: 'Uzavřený okruh', icon: Repeat },
+                  ].map((m) => {
+                    const Icon = m.icon;
+                    const active = mode === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => handleModeSwitch(m.id)}
+                        className={`p-2.5 rounded-md border text-left transition cursor-pointer ${
+                          active
+                            ? 'bg-[#FF4D1A]/12 border-[#FF4D1A] text-white'
+                            : 'bg-[#10131A] border-[#232836] text-[#8A93A5] hover:border-[#343C50] hover:text-[#E8ECF2]'
+                        }`}
+                      >
+                        <Icon className={`w-4 h-4 mb-1.5 ${active ? 'text-[#FF4D1A]' : 'text-[#6E788B]'}`} />
+                        <div className="text-xs font-bold leading-tight">{m.label}</div>
+                        <div className="text-[10px] text-[#7B8498] mt-0.5">{m.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
 
-            {/* 2. Mode-specific Selection Tools */}
-            <section className="bg-zinc-900/60 border border-zinc-800/80 rounded-xl p-3 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  {mode === 'freeroam' ? '2. Výběr oblasti' : '2. Trasování na mapě'}
-                </span>
-                {snapping && (
-                  <span className="flex items-center gap-1 text-[11px] text-orange-400">
-                    <Loader2 className="w-3 h-3 animate-spin" /> Přichytávám...
+              {/* 2. Selection / Routing Controls */}
+              <section className="bg-[#10131A] border border-[#232836] rounded-md p-3 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#C6CDD9]">
+                    {mode === 'freeroam' ? 'Výběr oblasti' : 'Trasa na mapě'}
                   </span>
-                )}
-              </div>
-
-              {mode === 'freeroam' ? (
-                <>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {[
-                      { id: 'rect' as FreeRoamTool, label: 'Obdélník', icon: Square },
-                      { id: 'polygon' as FreeRoamTool, label: 'Polygon', icon: Pentagon },
-                      { id: 'spawn' as FreeRoamTool, label: 'Spawn', icon: Flag },
-                    ].map((t) => {
-                      const Icon = t.icon;
-                      return (
-                        <button
-                          key={t.id}
-                          type="button"
-                          onClick={() => setFreeRoamTool(t.id)}
-                          className={`py-1.5 px-2 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1.5 border transition cursor-pointer ${
-                            freeRoamTool === t.id
-                              ? 'bg-zinc-800 border-orange-500/60 text-orange-300'
-                              : 'bg-zinc-950/60 border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                          }`}
-                        >
-                          <Icon className="w-3.5 h-3.5" />
-                          {t.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-zinc-400">
-                      {polygon.length >= 3
-                        ? `Polygon (${polygon.length} ${polygon.length <= 4 ? 'body' : 'bodů'})`
-                        : freeBounds
-                        ? 'Obdélníkový výběr aktivní'
-                        : 'Klikni 2 rohy na mapě nebo „Vybrat výřez“'}
+                  {snapping && (
+                    <span className="flex items-center gap-1 text-[11px] text-[#FF4D1A]">
+                      <Loader2 className="w-3 h-3 animate-spin" /> Přichytávám...
                     </span>
-                    <div className="flex items-center gap-1">
-                      {polygon.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setPolygon((p) => p.slice(0, -1))}
-                          className="p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 cursor-pointer"
-                          title="Vrátit poslední bod"
-                        >
-                          <Undo2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFreeBounds(null);
-                          setPolygon([]);
-                          setSpawnPoint(null);
-                        }}
-                        className="p-1.5 rounded-lg bg-zinc-800 hover:bg-red-500/20 hover:text-red-400 text-zinc-400 cursor-pointer"
-                        title="Vymazat výběr"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-zinc-300">
-                      Bodů: <strong className="text-white">{waypoints.length}</strong>
-                      {routeDistanceMeters > 0 && (
-                        <span className="text-zinc-400 ml-2">
-                          • <strong className="text-orange-400">{(routeDistanceMeters / 1000).toFixed(2)} km</strong>
-                        </span>
-                      )}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setWaypoints((w) => w.slice(0, -1))}
-                        disabled={waypoints.length === 0}
-                        className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 text-[11px] flex items-center gap-1 cursor-pointer"
-                      >
-                        <Undo2 className="w-3 h-3" /> Zpět
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setWaypoints([]);
-                          setSnappedRoute([]);
-                          setRouteDistanceMeters(0);
-                        }}
-                        disabled={waypoints.length === 0}
-                        className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-red-500/20 hover:text-red-400 disabled:opacity-40 text-zinc-300 text-[11px] flex items-center gap-1 cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" /> Smazat
-                      </button>
-                    </div>
-                  </div>
-
-                  {mode === 'circuit' && waypoints.length === 2 && (
-                    <div className="text-[11px] text-amber-400 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1.5">
-                      Přidej ještě alespoň 3. bod mimo původní trasu, aby se okruh uzavřel dokola.
-                    </div>
                   )}
+                </div>
 
-                  <label className="flex items-center justify-between text-xs text-zinc-300 cursor-pointer">
-                    <span>Přichytávat trasu k silnicím (OSRM)</span>
-                    <input
-                      type="checkbox"
-                      checked={snapToRoads}
-                      onChange={(e) => setSnapToRoads(e.target.checked)}
-                      className="accent-orange-500 w-4 h-4 rounded"
-                    />
-                  </label>
-
-                  <div>
-                    <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
-                      <span>Okolní terén kolem trasy</span>
-                      <span className="text-zinc-200 tabular-nums">{corridorPadding} m</span>
+                {mode === 'freeroam' ? (
+                  <>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {[
+                        { id: 'rect' as FreeRoamTool, label: 'Obdélník', icon: Square },
+                        { id: 'polygon' as FreeRoamTool, label: 'Polygon', icon: Pentagon },
+                        { id: 'spawn' as FreeRoamTool, label: 'Spawn', icon: Flag },
+                      ].map((t) => {
+                        const Icon = t.icon;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => setFreeRoamTool(t.id)}
+                            className={`py-1.5 px-2 rounded text-[11px] font-semibold flex items-center justify-center gap-1.5 border transition cursor-pointer ${
+                              freeRoamTool === t.id
+                                ? 'bg-[#1A1F2C] border-[#FF4D1A] text-white'
+                                : 'bg-[#08090C] border-[#232836] text-[#8A93A5] hover:text-[#E8ECF2]'
+                            }`}
+                          >
+                            <Icon className={`w-3.5 h-3.5 ${freeRoamTool === t.id ? 'text-[#FF4D1A]' : ''}`} />
+                            {t.label}
+                          </button>
+                        );
+                      })}
                     </div>
-                    <input
-                      type="range"
-                      min={100}
-                      max={500}
-                      step={20}
-                      value={corridorPadding}
-                      onChange={(e) => setCorridorPadding(Number(e.target.value))}
-                      className="w-full accent-orange-500"
-                    />
-                  </div>
-                </>
-              )}
-            </section>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-[#8A93A5]">
+                        {polygon.length >= 3
+                          ? `Polygon (${polygon.length} ${polygon.length <= 4 ? 'body' : 'bodů'})`
+                          : freeBounds
+                          ? 'Obdélníkový výběr aktivní'
+                          : 'Klikni 2 rohy na mapě nebo „Vybrat výřez“'}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {polygon.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setPolygon((p) => p.slice(0, -1))}
+                            className="p-1.5 rounded bg-[#171B24] hover:bg-[#232938] text-[#C6CDD9] cursor-pointer"
+                            title="Vrátit poslední bod"
+                          >
+                            <Undo2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFreeBounds(null);
+                            setPolygon([]);
+                            setSpawnPoint(null);
+                          }}
+                          className="p-1.5 rounded bg-[#171B24] hover:bg-[#E11D48]/20 hover:text-[#FDA4AF] text-[#8A93A5] cursor-pointer"
+                          title="Vymazat výběr"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-[#AEB6C4] font-mono">
+                        Bodů: <strong className="text-white">{waypoints.length}</strong>
+                        {routeDistanceMeters > 0 && (
+                          <span className="text-[#FF4D1A] ml-2 font-semibold">
+                            {(routeDistanceMeters / 1000).toFixed(2)} km
+                          </span>
+                        )}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setWaypoints((w) => w.slice(0, -1))}
+                          disabled={waypoints.length === 0}
+                          className="px-2 py-1 rounded bg-[#171B24] hover:bg-[#232938] disabled:opacity-40 text-[#D2D8E4] text-[11px] flex items-center gap-1 cursor-pointer"
+                        >
+                          <Undo2 className="w-3 h-3" /> Zpět
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setWaypoints([]);
+                            setSnappedRoute([]);
+                            setRouteDistanceMeters(0);
+                          }}
+                          disabled={waypoints.length === 0}
+                          className="px-2 py-1 rounded bg-[#171B24] hover:bg-[#E11D48]/20 hover:text-[#FDA4AF] disabled:opacity-40 text-[#D2D8E4] text-[11px] flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" /> Smazat
+                        </button>
+                      </div>
+                    </div>
 
-            {/* 3. Track Name & Generation Settings */}
-            <section className="space-y-3">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                <Sliders className="w-3.5 h-3.5 text-orange-400" />
-                3. Nastavení tratě
-              </div>
-
-              <div>
-                <label className="block text-[11px] text-zinc-400 mb-1">Název tratě v Assetto Corsa</label>
-                <input
-                  type="text"
-                  value={trackName}
-                  onChange={(e) => setTrackName(e.target.value)}
-                  placeholder="Např. Můj okresní průsmyk"
-                  className="w-full px-3 py-2 bg-zinc-900 border border-zinc-800 rounded-lg text-xs text-white focus:outline-none focus:border-orange-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] text-zinc-400 mb-1">Charakter & biom prostředí</label>
-                <select
-                  value={options.style || 'auto'}
-                  onChange={(e) =>
-                    setOptions((o) => ({
-                      ...o,
-                      style: e.target.value as TrackStyle,
-                    }))
-                  }
-                  className="w-full px-2.5 py-2 bg-zinc-900 border border-zinc-800 rounded-lg text-xs text-zinc-100 focus:outline-none focus:border-orange-500"
-                >
-                  <option value="auto">Automaticky podle GPS a lokality</option>
-                  <option value="central_europe">Česko / Střední Evropa (vesnice & lesy)</option>
-                  <option value="alpine">Alpy / Horský průsmyk (skály & smrky)</option>
-                  <option value="mediterranean">Středomoří / Jih (terakota & slunný asfalt)</option>
-                  <option value="japan_touge">Japonsko / Touge (žluté čáry & cedry)</option>
-                  <option value="urban">Město / Okruh (pruhy, chodníky & lampy)</option>
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1">Detail terénu</label>
-                  <select
-                    value={options.terrainResolution}
-                    onChange={(e) =>
-                      setOptions((o) => ({
-                        ...o,
-                        terrainResolution: e.target.value as TrackOptions['terrainResolution'],
-                      }))
-                    }
-                    className="w-full px-2.5 py-2 bg-zinc-900 border border-zinc-800 rounded-lg text-xs text-zinc-100 focus:outline-none focus:border-orange-500"
-                  >
-                    <option value="low">Rychlý (18 m)</option>
-                    <option value="medium">Vyvážený (11 m)</option>
-                    <option value="high">Vysoký (7 m)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1">Počet pitboxů</label>
-                  <select
-                    value={options.pitBoxes}
-                    onChange={(e) => setOptions((o) => ({ ...o, pitBoxes: Number(e.target.value) }))}
-                    className="w-full px-2.5 py-2 bg-zinc-900 border border-zinc-800 rounded-lg text-xs text-zinc-100 focus:outline-none focus:border-orange-500"
-                  >
-                    {[4, 8, 12, 16, 24].map((n) => (
-                      <option key={n} value={n}>
-                        {n} aut
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
-                  <span>Šířka silnic</span>
-                  <span className="text-zinc-200 tabular-nums">
-                    {Math.round(options.roadWidthScale * 100)} %
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.8}
-                  max={1.4}
-                  step={0.05}
-                  value={options.roadWidthScale}
-                  onChange={(e) =>
-                    setOptions((o) => ({ ...o, roadWidthScale: Number(e.target.value) }))
-                  }
-                  className="w-full accent-orange-500"
-                />
-              </div>
-
-              <div className="space-y-2 pt-1">
-                {[
-                  { key: 'includeSatelliteTexture' as const, label: 'HD Ortofoto / Satelitní textura terénu' },
-                  { key: 'includeBuildings' as const, label: '3D budovy a střechy (OSM)' },
-                  { key: 'includeTrees' as const, label: 'Botanické 3D stromy a lesy' },
-                  { key: 'includeCspConfig' as const, label: 'CSP podpora (GrassFX, RainFX, noční světla)' },
-                ].map((item) => (
-                  <label
-                    key={item.key}
-                    className="flex items-center justify-between text-xs text-zinc-300 cursor-pointer hover:text-white"
-                  >
-                    <span>{item.label}</span>
-                    <input
-                      type="checkbox"
-                      checked={options[item.key]}
-                      onChange={(e) => setOptions((o) => ({ ...o, [item.key]: e.target.checked }))}
-                      className="accent-orange-500 w-4 h-4 rounded"
-                    />
-                  </label>
-                ))}
-              </div>
-            </section>
-
-            {/* Area Estimate Box */}
-            {estimate && (
-              <div className="bg-zinc-900/80 border border-zinc-800 rounded-xl p-3 text-xs space-y-1.5">
-                <div className="flex justify-between text-zinc-400 tabular-nums">
-                  <span>Plocha mapy:</span>
-                  <strong className="text-zinc-100">
-                    {estimate.areaKm2.toFixed(2)} km² ({estimate.widthMeters} × {estimate.heightMeters} m)
-                  </strong>
-                </div>
-                <div className="flex justify-between text-zinc-400 tabular-nums">
-                  <span>Odhad času generování:</span>
-                  <strong className="text-orange-400">~{estimate.estimatedSeconds} s</strong>
-                </div>
-                {estimate.warning && (
-                  <div className="flex items-start gap-1.5 text-[11px] text-amber-400 pt-1">
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                    <span>{estimate.warning}</span>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Error alert */}
-            {errorMsg && (
-              <div className="p-3 bg-red-500/10 border border-red-500/40 rounded-xl text-xs text-red-300 flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
-                <span>{errorMsg}</span>
-              </div>
-            )}
-
-            {/* Live Progress / Completed Card */}
-            {job && (
-              <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-3 space-y-2.5">
-                <div className="flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-2 font-semibold">
-                    {job.status === 'completed' ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                    ) : job.status === 'failed' ? (
-                      <AlertTriangle className="w-4 h-4 text-red-400" />
-                    ) : (
-                      <Loader2 className="w-4 h-4 text-orange-400 animate-spin" />
+                    {mode === 'circuit' && waypoints.length === 2 && (
+                      <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded px-2.5 py-1.5">
+                        Přidej alespoň 3. bod mimo původní trasu, aby se okruh uzavřel dokola.
+                      </div>
                     )}
-                    <span className="truncate max-w-[220px]">{job.stage}</span>
-                  </div>
-                  <span className="text-[11px] font-mono text-zinc-400">{job.progress}%</span>
-                </div>
 
-                <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-300 ${
-                      job.status === 'completed'
-                        ? 'bg-emerald-500'
-                        : job.status === 'failed'
-                        ? 'bg-red-500'
-                        : 'bg-gradient-to-r from-orange-500 to-amber-400'
-                    }`}
-                    style={{ width: `${job.progress}%` }}
+                    <label className="flex items-center justify-between text-xs text-[#C6CDD9] cursor-pointer">
+                      <span>Přichytávat trasu k silnicím (OSRM)</span>
+                      <input
+                        type="checkbox"
+                        checked={snapToRoads}
+                        onChange={(e) => setSnapToRoads(e.target.checked)}
+                        className="accent-[#FF4D1A] w-4 h-4 rounded"
+                      />
+                    </label>
+
+                    <div>
+                      <div className="flex justify-between text-[11px] text-[#8A93A5] mb-1">
+                        <span>Okolní terén kolem trasy</span>
+                        <span className="text-[#E8ECF2] font-mono tabular-nums">{corridorPadding} m</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={100}
+                        max={500}
+                        step={20}
+                        value={corridorPadding}
+                        onChange={(e) => setCorridorPadding(Number(e.target.value))}
+                        className="w-full accent-[#FF4D1A]"
+                      />
+                    </div>
+                  </>
+                )}
+              </section>
+
+              {/* 3. Track Parameters */}
+              <section className="space-y-3">
+                <div className="text-xs font-semibold text-[#AEB6C4]">Parametry tratě</div>
+
+                <div>
+                  <label className="block text-[11px] text-[#8A93A5] mb-1">Název v Assetto Corsa</label>
+                  <input
+                    type="text"
+                    value={trackName}
+                    onChange={(e) => setTrackName(e.target.value)}
+                    placeholder="Např. Bunč RZ nebo Okruh Brno"
+                    className="w-full px-3 py-2 bg-[#08090C] border border-[#232836] rounded-md text-xs text-white focus:outline-none focus:border-[#FF4D1A]"
                   />
                 </div>
 
-                {job.logs.length > 0 && (
-                  <div className="max-h-24 overflow-y-auto bg-zinc-950/90 rounded-lg p-2 font-mono text-[10px] text-zinc-400 space-y-0.5">
-                    {job.logs.slice(-6).map((l, idx) => (
-                      <div key={idx} className="truncate">
-                        {l}
-                      </div>
-                    ))}
-                  </div>
-                )}
+                <div>
+                  <label className="block text-[11px] text-[#8A93A5] mb-1">Charakter &amp; biom prostředí</label>
+                  <select
+                    value={options.style || 'auto'}
+                    onChange={(e) =>
+                      setOptions((o) => ({
+                        ...o,
+                        style: e.target.value as TrackStyle,
+                      }))
+                    }
+                    className="w-full px-2.5 py-2 bg-[#08090C] border border-[#232836] rounded-md text-xs text-[#E8ECF2] focus:outline-none focus:border-[#FF4D1A]"
+                  >
+                    <option value="auto">Automaticky podle GPS a lokality</option>
+                    <option value="central_europe">Česko / Střední Evropa (vesnice &amp; lesy)</option>
+                    <option value="alpine">Alpy / Horský průsmyk (skály &amp; smrky)</option>
+                    <option value="mediterranean">Středomoří / Jih (terakota &amp; slunný asfalt)</option>
+                    <option value="japan_touge">Japonsko / Touge (žluté čáry &amp; cedry)</option>
+                    <option value="urban">Město / Okruh (pruhy, chodníky &amp; lampy)</option>
+                  </select>
+                </div>
 
-                {job.status === 'completed' && (
-                  <div className="flex gap-2 pt-1">
-                    <a
-                      href={getDownloadUrl(job.id)}
-                      className="flex-1 py-2 px-3 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs rounded-lg flex items-center justify-center gap-1.5 transition"
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-[#8A93A5] mb-1">Detail terénu</label>
+                    <select
+                      value={options.terrainResolution}
+                      onChange={(e) =>
+                        setOptions((o) => ({
+                          ...o,
+                          terrainResolution: e.target.value as TrackOptions['terrainResolution'],
+                        }))
+                      }
+                      className="w-full px-2.5 py-2 bg-[#08090C] border border-[#232836] rounded-md text-xs text-[#E8ECF2] focus:outline-none focus:border-[#FF4D1A]"
                     >
-                      <Download className="w-3.5 h-3.5" />
-                      Stáhnout .ZIP
-                    </a>
-                    {preview && activeTab !== 'preview' && (
+                      <option value="low">Rychlý (10 m)</option>
+                      <option value="medium">Vyvážený (6,5 m)</option>
+                      <option value="high">Vysoký (4,5 m)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-[#8A93A5] mb-1">Počet pitboxů</label>
+                    <select
+                      value={options.pitBoxes}
+                      onChange={(e) => setOptions((o) => ({ ...o, pitBoxes: Number(e.target.value) }))}
+                      className="w-full px-2.5 py-2 bg-[#08090C] border border-[#232836] rounded-md text-xs text-[#E8ECF2] focus:outline-none focus:border-[#FF4D1A]"
+                    >
+                      {[4, 8, 12, 16, 24].map((n) => (
+                        <option key={n} value={n}>
+                          {n} aut
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex justify-between text-[11px] text-[#8A93A5] mb-1">
+                    <span>Šířka silnic</span>
+                    <span className="text-[#E8ECF2] font-mono tabular-nums">
+                      {Math.round(options.roadWidthScale * 100)} %
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.8}
+                    max={1.4}
+                    step={0.05}
+                    value={options.roadWidthScale}
+                    onChange={(e) =>
+                      setOptions((o) => ({ ...o, roadWidthScale: Number(e.target.value) }))
+                    }
+                    className="w-full accent-[#FF4D1A]"
+                  />
+                </div>
+
+                <div className="space-y-2 pt-1">
+                  {[
+                    { key: 'includeSatelliteTexture' as const, label: 'HD Ortofoto / Satelitní textura terénu' },
+                    { key: 'includeBuildings' as const, label: '3D budovy a střechy (OSM)' },
+                    { key: 'includeTrees' as const, label: 'Botanické 3D stromy a lesy' },
+                    { key: 'includeCspConfig' as const, label: 'CSP podpora (GrassFX, RainFX, noční světla)' },
+                  ].map((item) => (
+                    <label
+                      key={item.key}
+                      className="flex items-center justify-between text-xs text-[#C6CDD9] cursor-pointer hover:text-white"
+                    >
+                      <span>{item.label}</span>
+                      <input
+                        type="checkbox"
+                        checked={options[item.key]}
+                        onChange={(e) => setOptions((o) => ({ ...o, [item.key]: e.target.checked }))}
+                        className="accent-[#FF4D1A] w-4 h-4 rounded"
+                      />
+                    </label>
+                  ))}
+                </div>
+              </section>
+
+              {/* Telemetry Estimate Strip */}
+              {estimate && (
+                <div className="bg-[#10131A] border border-[#232836] rounded-md p-3 text-xs space-y-1.5 font-mono">
+                  <div className="flex justify-between text-[#8A93A5] tabular-nums">
+                    <span>Plocha mapy</span>
+                    <strong className="text-[#E8ECF2]">
+                      {estimate.areaKm2.toFixed(2)} km² ({estimate.widthMeters}×{estimate.heightMeters} m)
+                    </strong>
+                  </div>
+                  <div className="flex justify-between text-[#8A93A5] tabular-nums">
+                    <span>Odhad času</span>
+                    <strong className="text-[#FF4D1A]">~{estimate.estimatedSeconds} s</strong>
+                  </div>
+                  {estimate.warning && (
+                    <div className="flex items-start gap-1.5 text-[11px] font-sans text-amber-300 pt-1">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{estimate.warning}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Install banner / Error alert */}
+              {installBanner && (
+                <div
+                  className={`p-3 rounded-md border text-xs flex items-start justify-between gap-2 ${
+                    installBanner.kind === 'ok'
+                      ? 'bg-[#16C784]/12 border-[#16C784]/40 text-[#9CF2CF]'
+                      : 'bg-[#E11D48]/12 border-[#E11D48]/40 text-[#FDA4AF]'
+                  }`}
+                >
+                  <span>{installBanner.text}</span>
+                  {installBanner.kind === 'ok' && desktop && (
+                    <button
+                      type="button"
+                      onClick={() => void desktop.launchContentManager()}
+                      className="shrink-0 px-2 py-1 bg-[#16C784] text-[#05140D] font-bold rounded text-[11px] flex items-center gap-1 cursor-pointer"
+                    >
+                      <Play className="w-3 h-3" /> CM
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {errorMsg && (
+                <div className="p-3 bg-[#E11D48]/12 border border-[#E11D48]/40 rounded-md text-xs text-[#FDA4AF] flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#E11D48]" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              {/* Live Build Progress / Completed Card */}
+              {job && (
+                <div className="bg-[#10131A] border border-[#232836] rounded-md p-3 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <div className="flex items-center gap-2 font-semibold">
+                      {job.status === 'completed' ? (
+                        <CheckCircle2 className="w-4 h-4 text-[#16C784]" />
+                      ) : job.status === 'failed' ? (
+                        <AlertTriangle className="w-4 h-4 text-[#E11D48]" />
+                      ) : (
+                        <Loader2 className="w-4 h-4 text-[#FF4D1A] animate-spin" />
+                      )}
+                      <span className="truncate max-w-[215px]">{job.stage}</span>
+                    </div>
+                    <span className="text-[11px] font-mono text-[#8A93A5]">{job.progress}%</span>
+                  </div>
+
+                  <div className="w-full h-1.5 bg-[#1B202C] rounded-sm overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        job.status === 'completed'
+                          ? 'bg-[#16C784]'
+                          : job.status === 'failed'
+                          ? 'bg-[#E11D48]'
+                          : 'bg-[#FF4D1A]'
+                      }`}
+                      style={{ width: `${job.progress}%` }}
+                    />
+                  </div>
+
+                  {job.logs.length > 0 && (
+                    <div className="max-h-24 overflow-y-auto bg-[#08090C] border border-[#1B202C] rounded p-2 font-mono text-[10px] text-[#8A93A5] space-y-0.5">
+                      {job.logs.slice(-6).map((l, idx) => (
+                        <div key={idx} className="truncate">
+                          {l}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {job.status === 'completed' && job.slug && (
+                    <div className="space-y-1.5 pt-1">
                       <button
                         type="button"
-                        onClick={() => setActiveTab('preview')}
-                        className="py-2 px-3 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold rounded-lg flex items-center gap-1 cursor-pointer"
+                        disabled={installingSlug === job.slug}
+                        onClick={() => void handleInstallSlugToAc(job.slug!, job.trackName)}
+                        className={`w-full py-2 px-3 font-bold text-xs rounded-md flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 ${
+                          activeJobInstalled
+                            ? 'bg-[#171B24] border border-[#16C784]/50 text-[#16C784]'
+                            : 'bg-[#16C784] hover:bg-[#19DC92] text-[#05140D]'
+                        }`}
                       >
-                        3D <ChevronRight className="w-3.5 h-3.5" />
+                        {installingSlug === job.slug ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : activeJobInstalled ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <HardDriveDownload className="w-3.5 h-3.5" />
+                        )}
+                        {activeJobInstalled ? 'Nainstalováno v Assetto Corsa' : 'Nainstalovat do Assetto Corsa'}
                       </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
 
-          {/* Sticky Generate CTA Footer */}
-          <div className="p-4 border-t border-zinc-800/90 bg-zinc-950/80">
-            <button
-              type="button"
-              disabled={!canGenerate}
-              onClick={handleGenerate}
-              className={`w-full py-3 px-4 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition shadow-xl ${
-                canGenerate
-                  ? 'bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-400 hover:to-amber-400 text-zinc-950 shadow-orange-500/20 cursor-pointer'
-                  : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
-              }`}
-            >
-              {isGenerating ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  Generuji Assetto Corsa trať...
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-4 h-4" />
-                  Vygenerovat trať (.KN5 + .ZIP)
-                </>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleExportCurrentZip(job.slug!, job.id)}
+                          className="flex-1 py-1.5 px-2.5 bg-[#171B24] hover:bg-[#232938] border border-[#2C3344] text-[#E8ECF2] font-semibold text-xs rounded-md flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5 text-[#FF4D1A]" />
+                          Exportovat .ZIP
+                        </button>
+                        {preview && activeTab !== 'preview' && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('preview')}
+                            className="py-1.5 px-3 bg-[#171B24] hover:bg-[#232938] border border-[#2C3344] text-[#E8ECF2] text-xs font-semibold rounded-md flex items-center gap-1 cursor-pointer"
+                          >
+                            3D <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
-            </button>
-          </div>
-        </aside>
+            </div>
 
-        {/* MAIN VIEWPORT — keep MapEditor mounted so switching tabs/modes never drops tiles or zoom state! */}
-        <main className="flex-1 relative min-w-0 min-h-0">
+            {/* Sticky Primary Action Footer */}
+            <div className="p-3.5 border-t border-[#232836] bg-[#0B0D13]">
+              <button
+                type="button"
+                disabled={!canGenerate}
+                onClick={() => void handleGenerate()}
+                className={`w-full py-2.5 px-4 rounded-md font-bold text-sm flex items-center justify-center gap-2 transition ${
+                  canGenerate
+                    ? 'bg-[#FF4D1A] hover:bg-[#FF6233] text-white cursor-pointer'
+                    : 'bg-[#171B24] text-[#5B6477] cursor-not-allowed'
+                }`}
+              >
+                {isGenerating ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Kompiluji trať...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    Vytvořit trať pro Assetto Corsa
+                  </>
+                )}
+              </button>
+            </div>
+          </aside>
+        )}
+
+        {/* MAIN WORKSPACE — keep MapEditor persistently mounted so Leaflet never drops tiles! */}
+        <main className="flex-1 relative min-w-0 min-h-0 isolate z-0">
           <div className={activeTab === 'map' ? 'w-full h-full' : 'hidden'}>
             <MapEditor
               visible={activeTab === 'map'}
@@ -787,13 +1031,43 @@ export default function App() {
               }}
             />
           </div>
+
           {activeTab === 'preview' && preview && (
             <div className="w-full h-full">
-              <Track3DPreview preview={preview} />
+              <Track3DPreview
+                preview={preview}
+                isInstalledInAc={activePreviewInstalled}
+                installingToAc={installingSlug === preview.slug}
+                onInstallToAc={() => void handleInstallSlugToAc(preview.slug, preview.trackName)}
+                onExportZip={() => void handleExportCurrentZip(preview.slug, preview.jobId)}
+              />
             </div>
+          )}
+
+          {activeTab === 'library' && (
+            <MyTracksView
+              tracks={savedTracks}
+              loading={loadingLibrary}
+              settings={desktopSettings}
+              onRefresh={refreshLibrary}
+              onOpenSettings={() => setShowSettingsModal(true)}
+              onCreateNew={() => setActiveTab('map')}
+            />
           )}
         </main>
       </div>
+
+      {/* Assetto Corsa Settings Modal */}
+      {showSettingsModal && (
+        <AcSettingsModal
+          settings={desktopSettings}
+          onClose={() => setShowSettingsModal(false)}
+          onUpdated={(next) => {
+            setDesktopSettings(next);
+            void refreshLibrary();
+          }}
+        />
+      )}
     </div>
   );
 }

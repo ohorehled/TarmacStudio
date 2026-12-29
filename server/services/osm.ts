@@ -2,8 +2,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { BoundingBox, GeocodingResult, LatLng } from '../../shared/types.js';
+import { getAppPaths } from '../paths.js';
 
-const CACHE_DIR = path.resolve(process.cwd(), '.cache', 'osm');
+function getOsmCacheDir(): string {
+  return path.join(getAppPaths().cacheDir, 'osm');
+}
 const USER_AGENT = 'TrackForge-AC/3.0 (https://github.com/trackforge-ac; local desktop tool)';
 
 const OVERPASS_ENDPOINTS = [
@@ -240,14 +243,15 @@ export async function fetchOsmData(
   includeTrees: boolean,
   onLog?: (msg: string) => void
 ): Promise<OsmMapData> {
-  await fs.mkdir(CACHE_DIR, { recursive: true });
+  const cacheDir = getOsmCacheDir();
+  await fs.mkdir(cacheDir, { recursive: true });
 
   const bStr = `${bounds.south.toFixed(5)},${bounds.west.toFixed(5)},${bounds.north.toFixed(5)},${bounds.east.toFixed(5)}`;
   const keyHash = crypto
     .createHash('sha1')
     .update(`${bStr}|b=${includeBuildings}|t=${includeTrees}|v3`)
     .digest('hex');
-  const cacheFile = path.join(CACHE_DIR, `${keyHash}.json`);
+  const cacheFile = path.join(cacheDir, `${keyHash}.json`);
 
   let rawJson: { elements: OverpassElement[] } | null = null;
 

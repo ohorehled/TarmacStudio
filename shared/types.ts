@@ -170,3 +170,26 @@ export interface AreaEstimate {
   estimatedSeconds: number;
   warning?: string;
 }
+
+export interface SavedTrackItem {
+  slug: string;
+  zipName: string;
+  name: string;
+  mode: TrackMode;
+  country: string;
+  city: string;
+  lengthMeters: number;
+  pitBoxes: number;
+  zipSizeBytes: number;
+  createdAt: number;
+  installedInAc: boolean;
+  previewDataUrl?: string;
+  geotags?: [string, string];
+}
+
+export interface DesktopSettings {
+  acInstallDir: string | null;
+  acDetectedAuto: boolean;
+  contentManagerPath: string | null;
+  tracksOutputDir: string;
+}

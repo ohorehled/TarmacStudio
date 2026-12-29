@@ -1,39 +1,40 @@
-# TrackForge AC
+# TarmacStudio
 
-Lokální webová aplikace pro převod reálných map na hratelné tratě pro **Assetto Corsa** (`.kn5` + `.zip` připravené k přetažení do Content Manageru) — bez potřeby Blenderu, `ksEditoru` ani placených API klíčů.
+Desktopová aplikace pro Windows (Electron + Node.js + Three.js), která převádí reálné mapy z celého světa na hratelné tratě pro **Assetto Corsa** — s **1-klik instalací přímo do hry**, **Knihovnou mých tratí**, vestavěným binárním `.kn5` kompilátorem a bez potřeby Blenderu, `ksEditoru` či placených API klíčů.
 
 ## Hlavní funkce
+- **Desktop aplikace s Motorsport Telemetry rozhraním** — vlastní bezrámečkové okno, uvítací splash screen, vestavěný lokální engine (bez nutnosti spouštět terminál) a vlastní Windows NSIS instalátor (`TarmacStudio-Setup-0.1.0.exe`).
+- **1-Klik instalace do Assetto Corsa & Content Manager** — automaticky detekuje instalační složku Assetto Corsa ze Steam knihoven, rozbalí trať přímo do `content\tracks\<slug>`, zobrazuje stav instalace a umí rovnou spustit Content Manager.
+- **Knihovna mých tratí** — přehled všech vygenerovaných tratí s náhledy, filtry (Rally / Okruh / Free Roam / Nainstalováno v AC), 1-klik instalací/odinstalací a exportem `.zip`.
 - **3 režimy tratí**:
-  - **Free Roam / Drift** — výběr libovolné oblasti na mapě (obdélník 2 kliky / `Shift + tažení`, vlastní polygon nebo aktuální výřez) + volba místa spawnu přichyceného na nejbližší silnici.
+  - **Free Roam / Drift** — výběr oblasti 2 kliky (obdélník), `Shift + tažením`, polygonem nebo jedním klikem na aktuální výřez + vlastní spawn bod přichycený na nejbližší silnici.
   - **Rally / Vrchy (A → B)** — naklikání trasy s automatickým přichycením k reálným silnicím (OSRM), start/cíl brána a point-to-point časomíra (`AC_AB_START_L/R`, `AC_AB_FINISH_L/R`).
-  - **Okruh (Circuit)** — bezešvá uzavřená smyčka s nízkými obrubníky, sektory (`AC_TIME_0..2`), boxy (`AC_PIT_0..N`) a startovním roštem (`AC_START_0..N`) za startovní čárou.
+  - **Okruh (Circuit)** — bezešvá uzavřená smyčka s nízkými závodními obrubníky, sektory (`AC_TIME_0..2`), boxy a startovním roštem za startovní čárou.
 - **Reálný výškopis a ortofoto**:
   - V ČR automaticky používá **ČÚZK DMR 5G** (2m laserový LiDAR) a **ČÚZK Ortofoto ČR**.
   - Mimo ČR automaticky přepíná na globální **AWS Mapzen Terrarium DEM** a **Esri World Imagery**.
-  - Plynulé metrické vyhlazení asfaltového profilu + matematické zaříznutí terénu pod úroveň vozovky (nulové prorůstání terénu a GrassFX do silnice).
-- **Přímá binární kompilace `.kn5` (v5) & `ai/fast_lane.ai` (v7)**:
-  - Vestavěné CC0 PBR textury (Poly Haven) kódované do DXT1/DXT5/RGBA `.dds` s mipmapami, shadery `ksMultilayer_fresnel_nm` (s `txDetailNM`), `ksTree`, `ksPerPixelNM` a `ksPerPixelAT`.
-  - Regionální biomy (`central_europe`, `alpine`, `mediterranean`, `japan_touge`, `urban`, nebo `auto` podle GPS), 3D budovy se sedlovými střechami a balkony, botanické stromy a Custom Shaders Patch (`GrassFX`, `RainFX`, noční světla).
-- **Interaktivní 3D náhled (Three.js)** s volnou kamerou, průletem po trati a grafem výškového profilu.
+  - Metrické vyhlazení silnice + matematická garance nulového prorůstání terénu a GrassFX do vozovky.
+- **Přímá binární kompilace `.kn5` (v5) & `ai/fast_lane.ai` (v7)** s vestavěnými CC0 PBR texturami (Poly Haven), 3D budovami se sedlovými střechami a balkony, botanickými stromy (`ksTree`) a CSP konfigurací (`GrassFX`, `RainFX`, noční světla).
 
-## Požadavky a spuštění
+## Spuštění ze zdrojových kódů
 
 Vyžaduje **Node.js 20+**.
 
 ```bash
 npm install
-npm run build
-npm start
+npm run electron:start
 ```
 
-Poté otevřete v prohlížeči: **http://127.0.0.1:3001**
+## Sestavení Windows instalátoru (`.exe`)
 
-Pro vývojový režim (Vite HMR + API):
 ```bash
-npm run dev
+npm run dist:win
 ```
 
-### Užitečné příkazy
-- `npm run typecheck` — TypeScript kontrola bez buildu
-- `npm run test:kn5` — automatický self-test binárního `.kn5` a `.zip` výstupu pro Rally, Okruh i Free Roam
-- `npx tsx scripts/fetchPbrAssets.ts` — opětovné stažení CC0 PBR textur z Poly Haven do `assets/pbr/`
+Výsledný instalátor najdeš ve složce `release/TarmacStudio-Setup-0.1.0.exe` (a rozbalenou portable verzi v `release/win-unpacked/TarmacStudio.exe`).
+
+### Další příkazy
+- `npm run dev:electron` — vývojový režim (Vite HMR + Electron)
+- `npm run typecheck` — TypeScript kontrola
+- `npm run test:kn5` — automatický self-test `.kn5` a `.zip` výstupu pro Rally, Okruh i Free Roam
+- `npm run build:icons` — přegenerování brandových ikon (`build/icon.ico`, `build/icon.png`, `public/brand-icon.png`)

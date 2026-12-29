@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8" />
+  <title>TarmacStudio</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #08090C;
+      color: #E8ECF2;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      user-select: none;
+    }
+    .shell {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border: 1px solid #222733;
+      background:
+        radial-gradient(circle at 80% 15%, rgba(255, 77, 26, 0.14), transparent 48%),
+        repeating-linear-gradient(
+          -45deg,
+          rgba(255, 255, 255, 0.015) 0px,
+          rgba(255, 255, 255, 0.015) 2px,
+          transparent 2px,
+          transparent 6px
+        ),
+        #08090C;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 28px 30px 24px;
+    }
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: 'Consolas', monospace;
+      font-size: 11px;
+      color: #6E788B;
+      letter-spacing: 0.08em;
+    }
+    .dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #FF4D1A;
+      margin-right: 7px;
+      box-shadow: 0 0 10px #FF4D1A;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+    .emblem {
+      width: 66px;
+      height: 66px;
+      border-radius: 14px;
+      background: #11141B;
+      border: 1px solid #2A3040;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+    }
+    .wordmark {
+      font-size: 30px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      line-height: 1;
+    }
+    .wordmark span {
+      color: #FF4D1A;
+    }
+    .tagline {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #8A93A5;
+    }
+    .footer {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .status {
+      display: flex;
+      justify-content: space-between;
+      font-family: 'Consolas', monospace;
+      font-size: 11px;
+      color: #8A93A5;
+    }
+    .bar-bg {
+      height: 3px;
+      width: 100%;
+      background: #1B202C;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 45%;
+      background: linear-gradient(90deg, #FF4D1A, #FF8A1E);
+      animation: sweep 1.15s ease-in-out infinite;
+    }
+    @keyframes sweep {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(260%); }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="top-bar">
+      <div><span class="dot"></span>ENGINE BOOT</div>
+      <div>AC KN5 v5 // LIDAR 2M</div>
+    </div>
+
+    <div class="brand">
+      <div class="emblem">
+        <svg width="48" height="48" viewBox="0 0 64 64" fill="none">
+          <path d="M12 56C16 42 26 36 30 28C34 20 38 12 52 8" stroke="#2D3342" stroke-width="14" stroke-linecap="butt"/>
+          <path d="M12 56C16 42 26 36 30 28C34 20 38 12 52 8" stroke="#FF4D1A" stroke-width="5" stroke-linecap="butt"/>
+          <path d="M37 33C40 27 42 22 46 18" stroke="#E11D48" stroke-width="3.5" stroke-dasharray="4 4"/>
+          <path d="M6 16V6H16" stroke="#E8ECF2" stroke-width="2.5"/>
+          <path d="M58 48V58H48" stroke="#E8ECF2" stroke-width="2.5"/>
+        </svg>
+      </div>
+      <div>
+        <div class="wordmark">Tarmac<span>Studio</span></div>
+        <div class="tagline">Real-World Motorsport Track Workstation pro Assetto Corsa</div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <div class="status">
+        <span>Spouštím lokální KN5 &amp; LiDAR engine...</span>
+        <span>v0.1.0</span>
+      </div>
+      <div class="bar-bg"><div class="bar-fill"></div></div>
+    </div>
+  </div>
+</body>
+</html>

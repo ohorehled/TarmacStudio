@@ -5,8 +5,11 @@ import { PNG } from 'pngjs';
 import { encodeDdsDXT1, encodeDdsDXT5, encodeDdsRGBA8888 } from './ddsEncoder.js';
 import { SatelliteTexture } from '../services/satellite.js';
 import { BiomeProfile } from './biomes.js';
+import { getAppPaths } from '../paths.js';
 
-const PBR_DIR = path.resolve(process.cwd(), 'assets', 'pbr');
+function getPbrDir(): string {
+  return getAppPaths().pbrDir;
+}
 
 interface RawImage {
   width: number;
@@ -97,7 +100,7 @@ function loadPbrFile(baseName: string, targetSize: number): RawImage | null {
   if (pbrImageCache.has(cacheKey)) return pbrImageCache.get(cacheKey)!;
 
   for (const ext of ['jpg', 'png']) {
-    const filePath = path.join(PBR_DIR, `${baseName}.${ext}`);
+    const filePath = path.join(getPbrDir(), `${baseName}.${ext}`);
     if (!fs.existsSync(filePath)) continue;
     try {
       const buf = fs.readFileSync(filePath);

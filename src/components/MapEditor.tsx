@@ -459,36 +459,36 @@ export const MapEditor: React.FC<MapEditorProps> = ({
 
       {/* Top floating toolbar (flex-wrapped so search & buttons NEVER overlap on narrower windows) */}
       <div className="absolute top-3 left-3 right-3 z-[900] flex flex-wrap items-start justify-between gap-2 pointer-events-none">
-        <div className="pointer-events-auto w-full sm:w-[320px] max-w-full">
+        <div className="pointer-events-auto w-full sm:w-[330px] max-w-full">
           <form onSubmit={handleSearch} className="relative flex items-center">
-            <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 pointer-events-none" />
+            <Search className="w-4 h-4 text-[#8A93A5] absolute left-3 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Vyhledej město, průsmyk, obec nebo silnici..."
-              className="w-full pl-10 pr-10 py-2 bg-zinc-950/90 border border-zinc-700/80 rounded-xl text-xs sm:text-sm text-zinc-100 placeholder-zinc-500 shadow-2xl backdrop-blur-md focus:outline-none focus:border-orange-500"
+              className="w-full pl-9 pr-9 py-2 bg-[#08090C]/92 border border-[#252B3B] rounded-md text-xs sm:text-sm text-[#E8ECF2] placeholder-[#5F687B] shadow-2xl backdrop-blur-md focus:outline-none focus:border-[#FF4D1A]"
             />
             {searching && (
-              <Loader2 className="w-4 h-4 text-orange-400 animate-spin absolute right-3.5" />
+              <Loader2 className="w-4 h-4 text-[#FF4D1A] animate-spin absolute right-3" />
             )}
           </form>
 
           {searchResults.length > 0 && (
-            <div className="mt-1.5 bg-zinc-950/95 border border-zinc-800 rounded-xl shadow-2xl overflow-hidden backdrop-blur-md divide-y divide-zinc-800/80">
+            <div className="mt-1.5 bg-[#0D1017]/96 border border-[#252B3B] rounded-md shadow-2xl overflow-hidden backdrop-blur-md divide-y divide-[#1D2230]">
               {searchResults.map((r, i) => (
                 <button
                   key={i}
                   type="button"
                   onClick={() => pickSearchResult(r)}
-                  className="w-full px-3.5 py-2.5 text-left hover:bg-zinc-800/80 transition flex items-start gap-2.5 cursor-pointer"
+                  className="w-full px-3 py-2 text-left hover:bg-[#191E2B] transition flex items-start gap-2.5 cursor-pointer"
                 >
-                  <MapPin className="w-4 h-4 text-orange-400 shrink-0 mt-0.5" />
+                  <MapPin className="w-4 h-4 text-[#FF4D1A] shrink-0 mt-0.5" />
                   <div className="min-w-0">
-                    <div className="text-xs font-medium text-zinc-100 truncate">
+                    <div className="text-xs font-semibold text-[#E8ECF2] truncate">
                       {r.displayName.split(',')[0]}
                     </div>
-                    <div className="text-[11px] text-zinc-400 truncate">{r.displayName}</div>
+                    <div className="text-[11px] text-[#8A93A5] truncate">{r.displayName}</div>
                   </div>
                 </button>
               ))}
@@ -501,7 +501,7 @@ export const MapEditor: React.FC<MapEditorProps> = ({
             <button
               type="button"
               onClick={handleSelectCurrentView}
-              className="flex items-center gap-1.5 px-3 py-2 bg-orange-500 hover:bg-orange-400 text-zinc-950 font-semibold text-xs rounded-xl shadow-xl transition cursor-pointer whitespace-nowrap"
+              className="flex items-center gap-1.5 px-3 py-2 bg-[#FF4D1A] hover:bg-[#FF6233] text-white font-bold text-xs rounded-md shadow-xl transition cursor-pointer whitespace-nowrap"
             >
               <Maximize2 className="w-3.5 h-3.5" />
               Vybrat aktuální výřez
@@ -512,14 +512,14 @@ export const MapEditor: React.FC<MapEditorProps> = ({
             <button
               type="button"
               onClick={() => setShowLayerMenu((v) => !v)}
-              className="flex items-center gap-1.5 px-3 py-2 bg-zinc-950/90 hover:bg-zinc-900 border border-zinc-700/80 text-zinc-200 text-xs font-medium rounded-xl shadow-xl backdrop-blur-md transition cursor-pointer whitespace-nowrap"
+              className="flex items-center gap-1.5 px-3 py-2 bg-[#08090C]/92 hover:bg-[#10131A] border border-[#252B3B] text-[#E8ECF2] text-xs font-medium rounded-md shadow-xl backdrop-blur-md transition cursor-pointer whitespace-nowrap"
             >
-              <Layers className="w-3.5 h-3.5 text-orange-400" />
+              <Layers className="w-3.5 h-3.5 text-[#FF4D1A]" />
               {TILE_LAYERS[layerId].label}
             </button>
 
             {showLayerMenu && (
-              <div className="absolute right-0 mt-1.5 w-44 bg-zinc-950/95 border border-zinc-800 rounded-xl shadow-2xl overflow-hidden backdrop-blur-md">
+              <div className="absolute right-0 mt-1.5 w-44 bg-[#0D1017]/96 border border-[#252B3B] rounded-md shadow-2xl overflow-hidden backdrop-blur-md">
                 {(Object.keys(TILE_LAYERS) as MapLayerId[]).map((id) => (
                   <button
                     key={id}
@@ -530,12 +530,12 @@ export const MapEditor: React.FC<MapEditorProps> = ({
                     }}
                     className={`w-full px-3.5 py-2 text-left text-xs transition flex items-center justify-between cursor-pointer ${
                       layerId === id
-                        ? 'bg-orange-500/20 text-orange-300 font-semibold'
-                        : 'text-zinc-300 hover:bg-zinc-800/80'
+                        ? 'bg-[#FF4D1A]/15 text-[#FF784E] font-semibold'
+                        : 'text-[#C6CDD9] hover:bg-[#191E2B]'
                     }`}
                   >
                     {TILE_LAYERS[id].label}
-                    {layerId === id && <span className="w-1.5 h-1.5 rounded-full bg-orange-400" />}
+                    {layerId === id && <span className="w-1.5 h-1.5 rounded-full bg-[#FF4D1A]" />}
                   </button>
                 ))}
               </div>
@@ -546,11 +546,11 @@ export const MapEditor: React.FC<MapEditorProps> = ({
 
       {/* Bottom instruction banner */}
       <div className="absolute bottom-4 left-3 right-14 z-[900] flex justify-center pointer-events-none">
-        <div className="pointer-events-auto inline-flex items-center gap-2 px-3.5 py-2 bg-zinc-950/90 border border-zinc-800 rounded-2xl shadow-2xl backdrop-blur-md text-[11px] sm:text-xs text-zinc-300 max-w-full">
+        <div className="pointer-events-auto inline-flex items-center gap-2 px-3.5 py-2 bg-[#08090C]/92 border border-[#252B3B] rounded-md shadow-2xl backdrop-blur-md text-[11px] sm:text-xs text-[#C6CDD9] max-w-full">
           {mode === 'freeroam' ? (
-            <Crosshair className="w-3.5 h-3.5 text-orange-400 shrink-0" />
+            <Crosshair className="w-3.5 h-3.5 text-[#FF4D1A] shrink-0" />
           ) : (
-            <Compass className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <Compass className="w-3.5 h-3.5 text-sky-400 shrink-0" />
           )}
           <span className="leading-snug">{hintText}</span>
         </div>

@@ -1,6 +1,19 @@
 @import "tailwindcss";
 @import "leaflet/dist/leaflet.css";
 
+:root {
+  --ts-obsidian: #08090c;
+  --ts-carbon: #10131a;
+  --ts-elevated: #171b24;
+  --ts-border: #232836;
+  --ts-apex: #ff4d1a;
+  --ts-apex-hover: #ff6233;
+  --ts-crimson: #e11d48;
+  --ts-ok: #16c784;
+  --ts-steel: #e8ecf2;
+  --ts-muted: #8a93a5;
+}
+
 @layer base {
   html,
   body,
@@ -9,63 +22,98 @@
     width: 100%;
     margin: 0;
     padding: 0;
-    background-color: #090b10;
-    color: #f4f4f5;
-    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background-color: var(--ts-obsidian);
+    color: var(--ts-steel);
+    font-family: 'Barlow', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: 'JetBrains Mono', 'Consolas', ui-monospace, monospace;
   }
 }
 
-/* Custom sleek dark scrollbars */
+/* Electron custom frameless window drag regions */
+.ts-drag-region {
+  -webkit-app-region: drag;
+}
+.ts-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Subtle machined carbon weave for desktop titlebar */
+.ts-carbon-bar {
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      rgba(255, 255, 255, 0.014) 0px,
+      rgba(255, 255, 255, 0.014) 2px,
+      transparent 2px,
+      transparent 6px
+    ),
+    #0b0d13;
+}
+
+/* Telemetry grid accent for empty / library header */
+.ts-telemetry-grid {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+/* Sleek dark scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #0d1017;
+  background: #0b0d13;
 }
 ::-webkit-scrollbar-thumb {
-  background: #272c38;
+  background: #252b3b;
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #3b4254;
+  background: #3a435a;
 }
 
 /* Leaflet dark overrides */
 .leaflet-container {
-  background: #0b0e14 !important;
+  background: #08090c !important;
   font-family: inherit !important;
 }
 .leaflet-control-attribution {
-  background: rgba(9, 11, 16, 0.78) !important;
-  color: #9ca3af !important;
+  background: rgba(8, 9, 12, 0.84) !important;
+  color: #8a93a5 !important;
   font-size: 10px !important;
 }
 .leaflet-control-attribution a {
-  color: #d1d5db !important;
+  color: #cbd5e1 !important;
 }
 .leaflet-control-zoom a {
-  background: #121620 !important;
-  color: #e5e7eb !important;
-  border-color: #272d3d !important;
+  background: #10131a !important;
+  color: #e8ecf2 !important;
+  border-color: #232836 !important;
 }
 .leaflet-control-zoom a:hover {
-  background: #1d2332 !important;
-  color: #f97316 !important;
+  background: #1a1f2b !important;
+  color: #ff4d1a !important;
 }
 .map-crosshair .leaflet-container,
 .map-crosshair .leaflet-grab {
   cursor: crosshair !important;
 }
 .leaflet-tooltip {
-  background: rgba(9, 11, 16, 0.94) !important;
-  color: #f4f4f5 !important;
-  border: 1px solid #27272a !important;
-  border-radius: 8px !important;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55) !important;
+  background: rgba(8, 9, 12, 0.95) !important;
+  color: #e8ecf2 !important;
+  border: 1px solid #262c3b !important;
+  border-radius: 6px !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6) !important;
   font-size: 11px !important;
   padding: 4px 8px !important;
 }
 .leaflet-tooltip-top::before {
-  border-top-color: rgba(9, 11, 16, 0.94) !important;
+  border-top-color: rgba(8, 9, 12, 0.95) !important;
 }

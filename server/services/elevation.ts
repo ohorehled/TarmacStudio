@@ -4,8 +4,11 @@ import crypto from 'node:crypto';
 import { PNG } from 'pngjs';
 import { BoundingBox } from '../../shared/types.js';
 import { latLonToTileFloat } from '../generator/projection.js';
+import { getAppPaths } from '../paths.js';
 
-const CACHE_DIR = path.resolve(process.cwd(), '.cache', 'dem');
+function getDemCacheDir(): string {
+  return path.join(getAppPaths().cacheDir, 'dem');
+}
 
 interface DecodedDemTile {
   width: number;
@@ -188,7 +191,7 @@ export class ElevationProvider {
     bounds: BoundingBox,
     onLog?: (msg: string) => void
   ): Promise<ElevationProvider> {
-    await fs.mkdir(CACHE_DIR, { recursive: true });
+    await fs.mkdir(getDemCacheDir(), { recursive: true });
 
     if (isInsideCzechia(bounds)) {
       const lidar = await ElevationProvider.tryLoadCuzkDmr5g(bounds, onLog);
@@ -274,7 +277,7 @@ export class ElevationProvider {
       .createHash('sha1')
       .update(`dmr5g_v2|${padded.south.toFixed(5)},${padded.west.toFixed(5)},${padded.north.toFixed(5)},${padded.east.toFixed(5)}|${gridW}x${gridH}`)
       .digest('hex');
-    const cacheFile = path.join(CACHE_DIR, `cuzk_v2_${key}.tif`);
+    const cacheFile = path.join(getDemCacheDir(), `cuzk_v2_${key}.tif`);
 
     let buf: Buffer | null = null;
     try {
@@ -341,7 +344,7 @@ export class ElevationProvider {
 
   private async loadTile(tx: number, ty: number): Promise<void> {
     const key = `${this.zoom}_${tx}_${ty}`;
-    const cachePath = path.join(CACHE_DIR, `${key}.png`);
+    const cachePath = path.join(getDemCacheDir(), `${key}.png`);
     let buf: Buffer | null = null;
 
     try {

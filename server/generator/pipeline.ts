@@ -16,8 +16,11 @@ import { validateKn5Buffer, writeKn5Buffer } from './kn5Writer.js';
 import { packageAssettoCorsaZip } from './acPackager.js';
 import { resolveBiomeProfile } from './biomes.js';
 import { LocalProjection } from './projection.js';
+import { getAppPaths } from '../paths.js';
 
-const OUTPUT_DIR = path.resolve(process.cwd(), 'output');
+function getOutputDir(): string {
+  return getAppPaths().outputDir;
+}
 
 export interface CompletedJobArtifacts {
   zipPath: string;
@@ -143,7 +146,7 @@ export function startTrackGenerationJob(req: TrackGenerationRequest): Generation
       );
 
       setStage(90, 'Generuji ai/fast_lane.ai a balím Assetto Corsa .ZIP mod...');
-      const zipPath = path.join(OUTPUT_DIR, `${slug}.zip`);
+      const zipPath = path.join(getOutputDir(), `${slug}.zip`);
       const zipSizeBytes = await packageAssettoCorsaZip(
         slug,
         req,
