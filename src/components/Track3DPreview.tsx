@@ -264,7 +264,9 @@ export const Track3DPreview: React.FC<Track3DPreviewProps> = ({
       const isBridge = chunk.category === 'bridge_concrete';
       const isTree =
         chunk.category === 'trunk' ||
+        chunk.category === 'trunk_birch' ||
         chunk.category === 'foliage_deciduous' ||
+        chunk.category === 'foliage_deciduous_dark' ||
         chunk.category === 'foliage_pine' ||
         chunk.category === 'bush' ||
         chunk.category === 'verge_tuft';
@@ -293,7 +295,7 @@ export const Track3DPreview: React.FC<Track3DPreviewProps> = ({
         : new THREE.MeshStandardMaterial({
             color: mappedTex ? '#ffffff' : chunk.color,
             map: mappedTex,
-            alphaTest: chunk.alphaTest ? 0.42 : 0,
+            alphaTest: chunk.alphaTest ? 0.40 : 0,
             side: chunk.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
             roughness: isWater ? 0.16 : isTerrain ? 0.96 : isRoad ? 0.80 : isMetallic ? 0.45 : isTree ? 0.90 : 0.84,
             metalness: isWater ? 0.28 : isMetallic ? 0.5 : 0.03,

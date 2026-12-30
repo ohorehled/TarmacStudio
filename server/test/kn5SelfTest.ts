@@ -8,6 +8,7 @@ import { buildTerrainMultilayerMask, buildTrackGeometry } from '../generator/geo
 import { validateKn5Buffer, writeKn5Buffer } from '../generator/kn5Writer.js';
 import { packageAssettoCorsaZip } from '../generator/acPackager.js';
 import { resolveBiomeProfile } from '../generator/biomes.js';
+import { LocalProjection, pointInPolygon } from '../generator/projection.js';
 
 async function runSelfTest() {
   console.log('Running TrackForge AC v3.0 (WorldLaps Engine) KN5 + AI + ZIP Self-Test...');
@@ -145,6 +146,9 @@ async function runSelfTest() {
     trees: [
       { lat: 49.402, lon: 17.891, heightMeters: 12 },
       { lat: 49.406, lon: 17.896, heightMeters: 14 },
+      // Deliberate collision probes: right inside building #100 and right on main road #1 -> MUST be rejected!
+      { lat: 49.4043, lon: 17.89465, heightMeters: 13 },
+      { lat: 49.4030, lon: 17.8930, heightMeters: 12 },
     ],
     forests: [
       {
@@ -157,7 +161,18 @@ async function runSelfTest() {
         ],
       },
     ],
-    landuses: [],
+    landuses: [
+      {
+        id: 250,
+        kind: 'orchard',
+        polygon: [
+          { lat: 49.4012, lon: 17.8925 },
+          { lat: 49.4012, lon: 17.8942 },
+          { lat: 49.4021, lon: 17.8942 },
+          { lat: 49.4021, lon: 17.8925 },
+        ],
+      },
+    ],
     barriers: [
       {
         id: 300,
@@ -327,9 +342,58 @@ async function runSelfTest() {
     `Verified v0.4.1 architecture: ${built.stats.buildingCount} houses (from 4 OSM footprints incl. 45m row split), 3D plinths, recessed windows, frames/sills, street doors, gutters & chimneys!`
   );
 
+  // Verify v0.4.3 foliage: 5-species crossed planes, silver birch bark, forest undergrowth & ZERO building/road overlap!
+  for (const reqTreeNode of ['1WALL_TRUNKS', 'TREES_DECID', 'TREES_PINE', 'TREES_BUSH']) {
+    if (!nodeNames.some((n) => n.startsWith(reqTreeNode))) {
+      throw new Error(`Expected v0.4.3 foliage mesh node '${reqTreeNode}' to be generated!`);
+    }
+  }
+  const proj = LocalProjection.fromBounds(req.bounds);
+  const bldgPolysLocal = osm.buildings.map((b) => b.footprint.map((p) => proj.toLocal(p.lat, p.lon)));
+  const foliagePrefixes = ['1WALL_TRUNKS', '1WALL_TRUNKS_BIRCH', 'TREES_DECID', 'TREES_DECID_DARK', 'TREES_PINE', 'TREES_BUSH'];
+  let bldgOverlapVerts = 0;
+  let roadOverlapVerts = 0;
+  for (const node of built.kn5Scene.rootNode.children) {
+    if (!node.mesh) continue;
+    if (!foliagePrefixes.some((p) => node.name.startsWith(p))) continue;
+    const pos = node.mesh.positions;
+    for (let i = 0; i < pos.length; i += 3) {
+      const vx = pos[i], vz = pos[i + 2];
+      for (const poly of bldgPolysLocal) {
+        if (pointInPolygon(vx, vz, poly)) {
+          bldgOverlapVerts++;
+          break;
+        }
+      }
+      for (const rd of built.roads2D) {
+        const hw = rd.width * 0.5;
+        for (let s = 0; s < rd.points.length - 1; s++) {
+          const a = rd.points[s], b = rd.points[s + 1];
+          const dx = b.x - a.x, dz = b.z - a.z;
+          const l2 = dx * dx + dz * dz;
+          const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((vx - a.x) * dx + (vz - a.z) * dz) / l2)) : 0;
+          const dist = Math.hypot(vx - (a.x + dx * t), vz - (a.z + dz * t));
+          if (dist < hw + 0.5) {
+            roadOverlapVerts++;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (bldgOverlapVerts > 0) {
+    throw new Error(`Tree/crown vertices overlapped a building footprint (${bldgOverlapVerts} verts)!`);
+  }
+  if (roadOverlapVerts > 0) {
+    throw new Error(`Tree/crown vertices intruded into road driving clearance (${roadOverlapVerts} verts)!`);
+  }
+  console.log(
+    `Verified v0.4.3 foliage: ${built.stats.treeCount} 5-species crossed-plane trees + forest undergrowth, 0 building-clipping verts, 0 road-intruding verts!`
+  );
+
   // Verify 100% outward right-handed AC KN5 winding on EVERY single-sided solid mesh
   // (guarantees zero backface-culled walls/roofs/trunks AND 100% solid 1WALL_* crash physics!)
-  const doubleSidedPrefixes = ['TREES_DECID', 'TREES_PINE', 'TREES_BUSH', 'VERGE_TUFTS', 'GARDEN_FENCES'];
+  const doubleSidedPrefixes = ['TREES_DECID', 'TREES_DECID_DARK', 'TREES_PINE', 'TREES_BUSH', 'VERGE_TUFTS', 'GARDEN_FENCES'];
   for (const node of built.kn5Scene.rootNode.children) {
     if (!node.mesh) continue;
     if (doubleSidedPrefixes.some((p) => node.name.startsWith(p))) continue;

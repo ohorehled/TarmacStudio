@@ -320,6 +320,35 @@ class RoadSpatialGrid {
     return { dist: Math.sqrt(bestDist2), roadY: bestY, halfWidth: bestHalfW, seg: bestSeg };
   }
 
+  /**
+   * Returns the minimum edge clearance `dist(p, centerline) - seg.halfWidth` across ALL road segments
+   * in the local 3x3 grid (at least 35 m radius). Negative means inside carriageway!
+   */
+  queryMinEdgeClearance(x: number, z: number): number {
+    const cx = Math.floor(x / this.cellSize);
+    const cz = Math.floor(z / this.cellSize);
+    let minClear = Infinity;
+
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oz = -1; oz <= 1; oz++) {
+        const bucket = this.cells.get(this.cellKey(cx + ox, cz + oz));
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const s = bucket[i];
+          const vx = s.bx - s.ax;
+          const vz = s.bz - s.az;
+          const len2 = vx * vx + vz * vz;
+          const t = len2 > 1e-6 ? Math.max(0, Math.min(1, ((x - s.ax) * vx + (z - s.az) * vz) / len2)) : 0;
+          const dx = x - (s.ax + vx * t);
+          const dz = z - (s.az + vz * t);
+          const clear = Math.hypot(dx, dz) - s.halfWidth;
+          if (clear < minClear) minClear = clear;
+        }
+      }
+    }
+    return minClear;
+  }
+
   queryNearestGlobal(
     x: number,
     z: number,
@@ -1149,51 +1178,96 @@ function addTaperedCylinder(
   }
 }
 
+type TreeSpecies = 'linden' | 'oak' | 'birch' | 'spruce' | 'fruit';
+
+interface TreeCrownMetrics {
+  species: TreeSpecies;
+  height: number;
+  crownWidth: number;
+  crownRadius: number;
+  crownStartRatio: number;
+  planes: number;
+  quadrant: number;
+  trunkRadius: number;
+}
+
 /**
- * Adds a 3D angled tapering wooden tree branch between two world points with 100% outward-wound bark.
+ * Computes realistic randomized dimensions for each of the 5 local Central European species:
+ *   - linden (lípa): tall dense rounded dome crown starting low (21-26% H), 4 crossed planes
+ *   - oak (dub): wide spreading multi-lobed crown starting low (22-27% H), 4 crossed planes
+ *   - birch (bříza): tall slender airy weeping crown with white silver-birch bark, 3 crossed planes
+ *   - spruce (smrk): tall conical evergreen spire starting very low (10-14% H), 4 crossed planes
+ *   - fruit (ovocný strom): compact wide rounded village/orchard crown (4.8-8.2 m), 3 crossed planes
  */
-function addWoodLimb(
-  acc: MeshAccumulator,
-  x0: number, y0: number, z0: number,
-  x1: number, y1: number, z1: number,
-  r0: number, r1: number,
-  sides = 5
-): void {
-  const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
-  const len = Math.hypot(dx, dy, dz);
-  if (len < 0.25) return;
-  const ax = dx / len, ay = dy / len, az = dz / len;
+function computeSpeciesCrownMetrics(
+  species: TreeSpecies,
+  hintHeight: number | undefined,
+  r: () => number
+): TreeCrownMetrics {
+  let height: number;
+  let widthRatio: number;
+  let crownStartRatio: number;
+  let planes: number;
+  let quadrant: number;
+  let trunkScale: number;
 
-  // Build right-handed orthonormal frame (U, V, D) with cross(U, V) = +D => cross(+V, +D) = +U (outward!)
-  const refX = Math.abs(ay) < 0.9 ? 0 : 1;
-  const refY = Math.abs(ay) < 0.9 ? 1 : 0;
-  const refZ = 0;
-  // U = normalize(cross(ref, D))
-  let ux = refY * az - refZ * ay;
-  let uy = refZ * ax - refX * az;
-  let uz = refX * ay - refY * ax;
-  const uLen = Math.hypot(ux, uy, uz) || 1;
-  ux /= uLen; uy /= uLen; uz /= uLen;
-  // V = cross(D, U) => U x V = +D!
-  const vx = ay * uz - az * uy;
-  const vy = az * ux - ax * uz;
-  const vz = ax * uy - ay * ux;
+  switch (species) {
+    case 'linden':
+      height = hintHeight ? Math.max(9.5, Math.min(18.5, hintHeight * (0.88 + r() * 0.24))) : 10.5 + r() * 6.8;
+      widthRatio = 0.64 + r() * 0.20;
+      crownStartRatio = 0.21 + r() * 0.05;
+      planes = 4;
+      quadrant = 0; // tree_crowns_broadleaf Q0 (Lípa)
+      trunkScale = 0.032;
+      break;
+    case 'oak':
+      height = hintHeight ? Math.max(9.5, Math.min(17.5, hintHeight * (0.86 + r() * 0.26))) : 10.2 + r() * 6.4;
+      widthRatio = 0.74 + r() * 0.22;
+      crownStartRatio = 0.22 + r() * 0.05;
+      planes = 4;
+      quadrant = 1; // tree_crowns_broadleaf Q1 (Dub)
+      trunkScale = 0.037;
+      break;
+    case 'birch':
+      height = hintHeight ? Math.max(8.5, Math.min(16.0, hintHeight * (0.85 + r() * 0.24))) : 9.2 + r() * 5.8;
+      widthRatio = 0.42 + r() * 0.14;
+      crownStartRatio = 0.19 + r() * 0.05;
+      planes = 3;
+      quadrant = 2; // tree_crowns_broadleaf Q2 (Bříza)
+      trunkScale = 0.022;
+      break;
+    case 'spruce':
+      height = hintHeight ? Math.max(11.0, Math.min(22.0, hintHeight * (0.90 + r() * 0.25))) : 11.5 + r() * 9.0;
+      widthRatio = 0.40 + r() * 0.12;
+      crownStartRatio = 0.09 + r() * 0.04;
+      planes = 4;
+      quadrant = Math.floor(r() * 4); // tree_crowns_conifer Q0..Q3 (4 muted spruce variants)
+      trunkScale = 0.024;
+      break;
+    case 'fruit':
+      height = 4.8 + r() * 3.4;
+      widthRatio = 0.78 + r() * 0.26;
+      crownStartRatio = 0.21 + r() * 0.06;
+      planes = 3;
+      quadrant = 3; // tree_crowns_broadleaf Q3 (Ovocný strom)
+      trunkScale = 0.034;
+      break;
+  }
 
-  const ring0: number[] = [];
-  const ring1: number[] = [];
-  for (let i = 0; i <= sides; i++) {
-    const frac = i / sides;
-    const a = frac * Math.PI * 2;
-    const ca = Math.cos(a), sa = Math.sin(a);
-    const nx = ux * ca + vx * sa;
-    const ny = uy * ca + vy * sa;
-    const nz = uz * ca + vz * sa;
-    ring0.push(acc.addVertex(x0 + nx * r0, y0 + ny * r0, z0 + nz * r0, nx, ny, nz, frac * 1.5, len * 0.45));
-    ring1.push(acc.addVertex(x1 + nx * r1, y1 + ny * r1, z1 + nz * r1, nx, ny, nz, frac * 1.5, 0));
-  }
-  for (let i = 0; i < sides; i++) {
-    acc.addQuad(ring0[i], ring0[i + 1], ring1[i + 1], ring1[i]);
-  }
+  const crownWidth = height * widthRatio;
+  const crownRadius = crownWidth * 0.5;
+  const trunkRadius = Math.max(0.18, Math.min(0.55, height * trunkScale));
+
+  return {
+    species,
+    height,
+    crownWidth,
+    crownRadius,
+    crownStartRatio,
+    planes,
+    quadrant,
+    trunkRadius,
+  };
 }
 
 /**
@@ -1234,22 +1308,21 @@ function addBranchCard(
 }
 
 /**
- * AAA Volumetric Foliage Bough Card (WorldLaps nt_leaves / ksTree recipe!):
- * - Selects one of 4 distinct photorealistic clusters from our 2x2 CC0 foliage atlas (with UV inset for zero mip bleed!)
- * - Gently cupped/V-bent across the spine (eliminates flat knife-edge cardboard look from side views!)
- * - Uses SPHERICAL RADIAL CANOPY NORMALS radiating from the tree crown center so ksTree shades
- *   the entire canopy as a lush soft 3D volume with ZERO flat-card crossing seams!
+ * Adds one gently cupped crossed-plane crown slice from a 2x2 CC0 whole-crown atlas,
+ * with smooth SPHERICAL RADIAL CANOPY NORMALS so ksTree shades the 3-4 crossed planes
+ * as a single seamless 3D volume (zero X-seam lighting jumps and zero starfish artifacts!).
+ * Every vertex is strictly bounded within horizontal radius <= width * 0.5 of (cx, cz).
  */
-function addAtlasFoliageCard(
+function addCrossedCrownPlane(
   acc: MeshAccumulator,
-  anchorX: number, anchorY: number, anchorZ: number,
+  cx: number, yBot: number, cz: number,
   width: number, height: number,
-  yaw: number, pitch: number, roll: number,
+  yaw: number,
   quadrant: number,
   flipU: boolean,
-  anchorAtBottom: boolean,
-  crownCx: number, crownCy: number, crownCz: number,
-  normalUpBias = 0.35
+  crownCenterY: number,
+  cupFactor = 0.06,
+  normalUpBias = 0.40
 ): void {
   const qx = quadrant & 1;
   const qy = (quadrant >> 1) & 1;
@@ -1262,83 +1335,93 @@ function addAtlasFoliageCard(
   const uM = (uMin + uMax) * 0.5;
   const uR = flipU ? uMin : uMax;
 
-  // Orthonormal local basis (R, U, N) from yaw, pitch (tilt from vertical), roll
-  const cy = Math.cos(yaw), sy = Math.sin(yaw);
-  const cp = Math.cos(pitch), sp = Math.sin(pitch);
-  const cr = Math.cos(roll), sr = Math.sin(roll);
+  const hw = width * 0.49;
+  const cup = width * cupFactor;
+  const rx = Math.cos(yaw), rz = Math.sin(yaw);
+  const fx = -Math.sin(yaw), fz = Math.cos(yaw);
+  const yTop = yBot + height;
 
-  // Base right = (cy, 0, sy), base forward = (-sy, 0, cy), base up = (0, 1, 0)
-  // Pitch tilts up toward forward: U0 = (-sy*sp, cp, cy*sp), N0 = (-sy*cp, -sp, cy*cp)
-  const r0x = cy, r0y = 0, r0z = sy;
-  const u0x = -sy * sp, u0y = cp, u0z = cy * sp;
-  const n0x = -sy * cp, n0y = -sp, n0z = cy * cp;
-
-  // Apply roll around N0
-  const rx = r0x * cr + u0x * sr;
-  const ry = r0y * cr + u0y * sr;
-  const rz = r0z * cr + u0z * sr;
-  const ux = -r0x * sr + u0x * cr;
-  const uy = -r0y * sr + u0y * cr;
-  const uz = -r0z * sr + u0z * cr;
-
-  const hw = width * 0.5;
-  const cup = width * 0.14; // Gentle 3D bough cup so cards never look paper-flat!
-  const yBot = anchorAtBottom ? 0 : -height * 0.5;
-  const yTop = anchorAtBottom ? height : height * 0.5;
-
-  const pt = (lx: number, ly: number, lz: number): [number, number, number] => [
-    anchorX + rx * lx + ux * ly + n0x * lz,
-    anchorY + ry * lx + uy * ly + n0y * lz,
-    anchorZ + rz * lx + uz * ly + n0z * lz,
-  ];
-
-  // 6 vertices (left edge, cupped center spine, right edge — bottom & top)
-  const pBL = pt(-hw, yBot, 0);
-  const pBM = pt(0, yBot, cup);
-  const pBR = pt(hw, yBot, 0);
-  const pTL = pt(-hw, yTop, 0);
-  const pTM = pt(0, yTop, cup);
-  const pTR = pt(hw, yTop, 0);
+  const pBL: [number, number, number] = [cx - rx * hw, yBot, cz - rz * hw];
+  const pBM: [number, number, number] = [cx + fx * cup, yBot, cz + fz * cup];
+  const pBR: [number, number, number] = [cx + rx * hw, yBot, cz + rz * hw];
+  const pTL: [number, number, number] = [cx - rx * hw, yTop, cz - rz * hw];
+  const pTM: [number, number, number] = [cx + fx * cup, yTop, cz + fz * cup];
+  const pTR: [number, number, number] = [cx + rx * hw, yTop, cz + rz * hw];
 
   const sphN = (p: [number, number, number]): [number, number, number] => {
-    const dx = p[0] - crownCx;
-    const dy = (p[1] - crownCy) * 0.85 + normalUpBias;
-    const dz = p[2] - crownCz;
+    const dx = p[0] - cx;
+    const dy = (p[1] - crownCenterY) * 0.85 + normalUpBias * Math.max(1.5, height * 0.25);
+    const dz = p[2] - cz;
     const dl = Math.hypot(dx, dy, dz) || 1;
-    return [dx / dl, Math.max(-0.15, dy / dl), dz / dl];
+    return [dx / dl, Math.max(-0.1, dy / dl), dz / dl];
   };
 
   const nBL = sphN(pBL), nBM = sphN(pBM), nBR = sphN(pBR);
   const nTL = sphN(pTL), nTM = sphN(pTM), nTR = sphN(pTR);
 
-  // Front side (2 cupped quads)
   const fBL = acc.addVertex(pBL[0], pBL[1], pBL[2], nBL[0], nBL[1], nBL[2], uL, vMax);
   const fBM = acc.addVertex(pBM[0], pBM[1], pBM[2], nBM[0], nBM[1], nBM[2], uM, vMax);
   const fBR = acc.addVertex(pBR[0], pBR[1], pBR[2], nBR[0], nBR[1], nBR[2], uR, vMax);
   const fTL = acc.addVertex(pTL[0], pTL[1], pTL[2], nTL[0], nTL[1], nTL[2], uL, vMin);
   const fTM = acc.addVertex(pTM[0], pTM[1], pTM[2], nTM[0], nTM[1], nTM[2], uM, vMin);
   const fTR = acc.addVertex(pTR[0], pTR[1], pTR[2], nTR[0], nTR[1], nTR[2], uR, vMin);
+
+  // Double-sided with identical smooth spherical canopy normals
   acc.addQuad(fBL, fBM, fTM, fTL);
   acc.addQuad(fBM, fBR, fTR, fTM);
-
-  // Back side (exact same smooth spherical canopy normals so back-lit leaves match front volume!)
   acc.addQuad(fBM, fBL, fTL, fTM);
   acc.addQuad(fBR, fBM, fTM, fTR);
 }
 
 /**
- * Photorealistic Volumetric 3D Botanical Tree:
- * - Solid outward-wound bark trunk (1WALL_TRUNKS) deeply rooted -1.5m into carved terrain
- * - Real 3D branching wooden limbs reaching into the crown (TREE_BRANCHES)
- * - 16-22 cupped multi-scale photographed CC0 foliage clusters with WorldLaps-style spherical canopy normals!
+ * Adds a gentle horizontal-domed upper canopy cap inside the broadleaf crown so elevated/downhill
+ * views never see an empty cross-slot from above! Strictly bounded inside crownWidth * 0.42.
  */
-function addBotanicalTree(
+function addBroadleafCrownCap(
+  acc: MeshAccumulator,
+  cx: number, capY: number, cz: number,
+  width: number,
+  yaw: number,
+  quadrant: number,
+  flipU: boolean
+): void {
+  const qx = quadrant & 1;
+  const qy = (quadrant >> 1) & 1;
+  const pad = 0.04;
+  const uMin = qx * 0.5 + pad;
+  const uMax = (qx + 1) * 0.5 - pad;
+  const vMin = qy * 0.5 + pad;
+  const vMax = (qy + 1) * 0.5 - pad;
+  const u0 = flipU ? uMax : uMin;
+  const u1 = flipU ? uMin : uMax;
+
+  const r = width * 0.38;
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  const rx = c * r, rz = s * r;
+  const fx = -s * r, fz = c * r;
+  const domeLift = width * 0.06;
+
+  const v0 = acc.addVertex(cx - rx - fx, capY - domeLift, cz - rz - fz, -0.25, 0.94, -0.25, u0, vMax);
+  const v1 = acc.addVertex(cx + rx - fx, capY - domeLift, cz + rz - fz, 0.25, 0.94, -0.25, u1, vMax);
+  const v2 = acc.addVertex(cx + rx + fx, capY - domeLift, cz + rz + fz, 0.25, 0.94, 0.25, u1, vMin);
+  const v3 = acc.addVertex(cx - rx + fx, capY - domeLift, cz - rz + fz, -0.25, 0.94, 0.25, u0, vMin);
+
+  acc.addQuad(v0, v1, v2, v3);
+  acc.addQuad(v1, v0, v3, v2);
+}
+
+/**
+ * Photorealistic 5-Species Crossed-Plane Tree:
+ * - Solid outward-wound bark trunk (1WALL_TRUNKS or 1WALL_TRUNKS_BIRCH) rooted -1.5 m into carved terrain
+ * - 3-4 intersecting CC0 alpha-tested whole-crown planes starting LOW on the trunk (10-26% H)
+ * - Spherical radial canopy normals + per-tree height/width/rotation/shade randomization!
+ */
+function addSpeciesTree(
   trunkAcc: MeshAccumulator,
-  branchAcc: MeshAccumulator,
+  birchTrunkAcc: MeshAccumulator,
   leavesAcc: MeshAccumulator,
   x: number, y: number, z: number,
-  height: number,
-  isPine: boolean,
+  metrics: TreeCrownMetrics,
   seed: number
 ): void {
   let s = Math.floor(seed * 100003) >>> 0;
@@ -1347,140 +1430,74 @@ function addBotanicalTree(
     return s / 4294967296;
   };
 
-  // Sink trunk -1.5m deep into terrain so steep hillsides NEVER expose floating roots!
+  const { species, height, crownWidth, crownStartRatio, planes, quadrant, trunkRadius } = metrics;
   const rootSink = 1.5;
-  const trunkH = isPine ? height * 0.86 : height * 0.56;
-  const trunkR = Math.max(0.24, height * (isPine ? 0.024 : 0.033));
-  addTaperedCylinder(trunkAcc, x, y - rootSink, z, trunkH + rootSink, trunkR * 1.32, trunkR * 0.24, 6, seed);
+  const crownStartY = y + height * crownStartRatio;
+  const crownHeight = height - height * crownStartRatio;
+  const crownCenterY = crownStartY + crownHeight * 0.48;
 
-  if (isPine) {
-    // Realistic European Norway Spruce (Smrk ztepilý): 6 conical drooping bough whorls + crisp leader spire!
-    const crownCx = x;
-    const crownCy = y + height * 0.42;
-    const crownCz = z;
-    const whorls = 6;
-    for (let w = 0; w < whorls; w++) {
-      const frac = w / (whorls - 1); // 0 = lowest wide boughs, 1 = upper narrow crown
-      const whorlY = y + height * (0.17 + frac * 0.67);
-      const boughCount = w < 2 ? 4 : w < 4 ? 4 : 3;
-      const boughLen = height * (0.34 * (1 - frac * 0.72)) * (0.9 + r() * 0.22);
-      const boughW = boughLen * (1.28 + r() * 0.22);
-      const baseYaw = seed * 3.1 + w * 1.27;
+  // Solid bark trunk penetrates cleanly into lower crown core so there is ZERO floating gap!
+  const trunkTopY = species === 'spruce'
+    ? y + height * 0.72
+    : crownStartY + crownHeight * 0.34;
+  const targetTrunkAcc = species === 'birch' ? birchTrunkAcc : trunkAcc;
+  addTaperedCylinder(
+    targetTrunkAcc,
+    x,
+    y - rootSink,
+    z,
+    (trunkTopY - y) + rootSink,
+    trunkRadius * 1.28,
+    trunkRadius * 0.28,
+    6,
+    seed * 1.7
+  );
 
-      for (let k = 0; k < boughCount; k++) {
-        const yaw = baseYaw + (k / boughCount) * Math.PI * 2 + (r() - 0.5) * 0.42;
-        // Spruce boughs sweep outward and gently droop at lower tiers, angle steeper near apex!
-        const pitch = 1.25 - frac * 0.62 + (r() - 0.5) * 0.16;
-        const roll = (r() - 0.5) * 0.22;
-        const quad = Math.floor(r() * 4);
-        // Offset anchor slightly into trunk so boughs emerge seamlessly from the bark!
-        const ax = x - Math.sin(yaw) * (trunkR * 0.35);
-        const az = z + Math.cos(yaw) * (trunkR * 0.35);
-        addAtlasFoliageCard(
-          leavesAcc,
-          ax, whorlY + (r() - 0.5) * 0.35, az,
-          boughW, boughLen * 1.15,
-          yaw, pitch, roll,
-          quad, r() > 0.5, true,
-          crownCx, crownCy, crownCz,
-          0.45
-        );
-      }
-    }
-    // Crisp vertical conifer apex spire
-    const apexH = height * 0.24;
-    const apexW = height * 0.15;
-    for (let k = 0; k < 2; k++) {
-      addAtlasFoliageCard(
-        leavesAcc,
-        x, y + height * 0.78, z,
-        apexW, apexH,
-        seed + k * (Math.PI * 0.5), 0.08, 0,
-        k & 3, k === 1, true,
-        crownCx, crownCy, crownCz,
-        0.75
-      );
-    }
-  } else {
-    // Realistic Central European Broadleaf (Oak / Beech / Birch):
-    // 4-5 angled 3D wooden limbs + 16 multi-scale volumetric cupped leaf clusters with spherical canopy normals!
-    const crownCx = x + (r() - 0.5) * height * 0.06;
-    const crownCy = y + height * 0.68;
-    const crownCz = z + (r() - 0.5) * height * 0.06;
-    const crownRad = height * (0.34 + r() * 0.08);
-    const crownH = height * (0.30 + r() * 0.06);
+  // 3 or 4 intersecting crossed planes evenly distributed across 180° with subtle organic jitter
+  const baseYaw = r() * Math.PI * 2;
+  for (let p = 0; p < planes; p++) {
+    const yaw = baseYaw + (p / planes) * Math.PI + (r() - 0.5) * 0.14;
+    const planeWidth = crownWidth * (0.94 + r() * 0.06); // strictly <= crownWidth!
+    const planeHeight = crownHeight * (0.95 + r() * 0.08);
+    const yOff = (r() - 0.5) * crownHeight * 0.04;
+    const planeQ = species === 'spruce' ? ((quadrant + p) & 3) : quadrant;
+    const cup = species === 'spruce' ? 0.04 : 0.065;
+    addCrossedCrownPlane(
+      leavesAcc,
+      x,
+      crownStartY + yOff,
+      z,
+      planeWidth,
+      planeHeight,
+      yaw,
+      planeQ,
+      (p & 1) === 1,
+      crownCenterY,
+      cup,
+      species === 'spruce' ? 0.45 : 0.38
+    );
+  }
 
-    // Primary color mood for this tree (oak/beech/birch/warm-summer) with subtle cross-quadrant mixing!
-    const mainQuad = Math.floor(r() * 4);
-
-    // 4-5 visible 3D wooden limbs branching upward & outward into the canopy
-    const limbCount = 4 + (r() > 0.55 ? 1 : 0);
-    const limbTips: Array<[number, number, number]> = [];
-    for (let b = 0; b < limbCount; b++) {
-      const ang = seed * 2.3 + (b / limbCount) * Math.PI * 2 + (r() - 0.5) * 0.5;
-      const startY = y + height * (0.38 + (b % 3) * 0.075);
-      const reach = crownRad * (0.58 + r() * 0.34);
-      const rise = height * (0.18 + r() * 0.16);
-      const ex = x + Math.cos(ang) * reach;
-      const ey = startY + rise;
-      const ez = z + Math.sin(ang) * reach;
-      addWoodLimb(branchAcc, x, startY, z, ex, ey, ez, trunkR * 0.48, trunkR * 0.13, 5);
-      limbTips.push([ex, ey, ez]);
-    }
-
-    // 1. Place 2 lush clusters around each wooden limb tip (forming natural sub-crowns!)
-    for (let b = 0; b < limbTips.length; b++) {
-      const [tx, ty, tz] = limbTips[b];
-      for (let c = 0; c < 2; c++) {
-        const ox = (r() - 0.5) * crownRad * 0.55;
-        const oy = (r() - 0.4) * crownH * 0.45;
-        const oz = (r() - 0.5) * crownRad * 0.55;
-        const cw = crownRad * (0.85 + r() * 0.45);
-        const ch = cw * (0.82 + r() * 0.28);
-        const yaw = r() * Math.PI * 2;
-        const pitch = (r() - 0.5) * 0.95;
-        const roll = (r() - 0.5) * 0.65;
-        const q = r() < 0.72 ? mainQuad : Math.floor(r() * 4);
-        addAtlasFoliageCard(
-          leavesAcc,
-          tx + ox, ty + oy, tz + oz,
-          cw, ch,
-          yaw, pitch, roll,
-          q, r() > 0.5, false,
-          crownCx, crownCy, crownCz,
-          0.38
-        );
-      }
-    }
-
-    // 2. Place 6 dense upper-dome & inner-core clusters so the silhouette is full and organic from every angle!
-    for (let k = 0; k < 6; k++) {
-      const a = seed * 4.1 + (k / 6) * Math.PI * 2 + (r() - 0.5) * 0.5;
-      const dist = k < 2 ? crownRad * 0.18 : crownRad * (0.35 + r() * 0.35);
-      const cx2 = crownCx + Math.cos(a) * dist;
-      const cy2 = crownCy + (k < 2 ? crownH * 0.48 : (r() - 0.25) * crownH * 0.65);
-      const cz2 = crownCz + Math.sin(a) * dist;
-      const cw = crownRad * (0.95 + r() * 0.40);
-      const ch = cw * (0.85 + r() * 0.22);
-      const q = r() < 0.78 ? mainQuad : Math.floor(r() * 4);
-      addAtlasFoliageCard(
-        leavesAcc,
-        cx2, cy2, cz2,
-        cw, ch,
-        a + (r() - 0.5) * 0.9, (r() - 0.5) * 0.85, (r() - 0.5) * 0.55,
-        q, r() > 0.5, false,
-        crownCx, crownCy, crownCz,
-        0.48
-      );
-    }
+  // Broad dome cap on wide broadleaves (linden, oak, fruit) for rich downhill/elevated views
+  if (species === 'linden' || species === 'oak' || species === 'fruit') {
+    addBroadleafCrownCap(
+      leavesAcc,
+      x,
+      crownStartY + crownHeight * 0.72,
+      z,
+      crownWidth,
+      baseYaw + 0.5,
+      quadrant,
+      r() > 0.5
+    );
   }
 }
 
 /**
- * Photorealistic Volumetric Woodland Bush / Shrub (dedicated CC0 foliage_bush.png atlas!):
- * 6 organically offset, tilted & cupped shrub sprays sunk -0.35m into carved terrain with dome normals!
+ * Natural Woodland Undergrowth Bush / Forest Podrost (3 crossed CC0 planes sunk -0.30 m into terrain).
+ * Every vertex is strictly within horizontal radius <= width * 0.5 of (x, z).
  */
-function addBotanicalBush(
+function addUndergrowthBush(
   leavesAcc: MeshAccumulator,
   x: number, y: number, z: number,
   width: number, height: number,
@@ -1491,28 +1508,28 @@ function addBotanicalBush(
     s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
     return s / 4294967296;
   };
-  const baseY = y - 0.35; // Sunk cleanly into carved terrain!
-  const crownCy = y + height * 0.35;
+  const baseY = y - 0.30;
+  const crownCenterY = y + height * 0.36;
+  const baseYaw = r() * Math.PI * 2;
   const mainQuad = Math.floor(r() * 4);
 
-  // 2 inner core sprays + 4 surrounding angled outer sprays forming a thick wild irregular dome
-  for (let k = 0; k < 6; k++) {
-    const isCore = k < 2;
-    const ang = seed * 2.1 + (isCore ? k * Math.PI * 0.52 : ((k - 2) / 4) * Math.PI * 2 + (r() - 0.5) * 0.55);
-    const radOff = isCore ? width * 0.06 : width * (0.20 + r() * 0.14);
-    const ox = Math.cos(ang) * radOff;
-    const oz = Math.sin(ang) * radOff;
-    const cw = width * (isCore ? 0.72 + r() * 0.18 : 0.62 + r() * 0.24);
-    const ch = height * (isCore ? 0.92 + r() * 0.18 : 0.72 + r() * 0.24);
-    const pitch = isCore ? (r() - 0.5) * 0.22 : 0.32 + r() * 0.32;
-    const q = r() < 0.75 ? mainQuad : Math.floor(r() * 4);
-    addAtlasFoliageCard(
+  for (let p = 0; p < 3; p++) {
+    const yaw = baseYaw + (p / 3) * Math.PI + (r() - 0.5) * 0.18;
+    const pw = width * (0.90 + r() * 0.10);
+    const ph = height * (0.90 + r() * 0.18);
+    const q = p === 0 ? mainQuad : ((mainQuad + p) & 3);
+    addCrossedCrownPlane(
       leavesAcc,
-      x + ox, baseY, z + oz,
-      cw, ch,
-      ang + (isCore ? 0 : Math.PI * 0.5 + (r() - 0.5) * 0.4), pitch, (r() - 0.5) * 0.18,
-      q, r() > 0.5, true,
-      x, crownCy, z,
+      x,
+      baseY,
+      z,
+      pw,
+      ph,
+      yaw,
+      q,
+      (p & 1) === 1,
+      crownCenterY,
+      0.08,
       0.55
     );
   }
@@ -2739,7 +2756,7 @@ function makeKsMaterial(
     { name: 'ksSpecular', valueA: opts.specular ?? 0.06 },
     { name: 'ksSpecularEXP', valueA: opts.specularExp ?? 14 },
     { name: 'ksEmissive', valueA: 0, valueC: [0, 0, 0] },
-    ...(opts.alphaTested ? [{ name: 'ksAlphaRef', valueA: 0.42 }] : []),
+    ...(opts.alphaTested ? [{ name: 'ksAlphaRef', valueA: 0.40 }] : []),
     ...extraProps,
   ];
   return {
@@ -2818,8 +2835,9 @@ export function buildTrackGeometry(
   const retainingAcc = new MeshAccumulator();
 
   const trunkAcc = new MeshAccumulator();
-  const branchAcc = new MeshAccumulator();
+  const birchTrunkAcc = new MeshAccumulator();
   const decidAcc = new MeshAccumulator();
+  const decidDarkAcc = new MeshAccumulator();
   const pineAcc = new MeshAccumulator();
   const bushAcc = new MeshAccumulator();
   const vergeStoneAcc = new MeshAccumulator();
@@ -3593,7 +3611,7 @@ export function buildTrackGeometry(
 
   // 7. ARCHITECTURAL 3D BUILDINGS (split long row-houses 8-15m, clean pastel plasters, recessed windows, street doors, plinths, gutters & chimneys!)
   let buildingCount = 0;
-  const buildingCenters: Array<{ x: number; z: number; r: number }> = [];
+  const buildingFootprints: Array<{ pts: Vec2[]; minX: number; maxX: number; minZ: number; maxZ: number }> = [];
   if (req.options.includeBuildings && osm.buildings.length > 0) {
     onLog?.('Stavím 3D domy (dělení dlouhých bloků 8–15 m, zapuštěná okna, sokly, okapy, komíny a čisté pastelové omítky)...');
     const pastelPool = [facadeWarmAcc, facadeModAcc, facadeOchreAcc, facadeSageAcc, facadePeachAcc];
@@ -3773,29 +3791,66 @@ export function buildTrackGeometry(
           addChurchSteeple(fTarget, roofTarget, cx, cz, foundationBottomY, baseY, baseY + heightMeters, dx / dl, dz / dl);
         }
 
-        buildingCenters.push({ x: cx, z: cz, r: 8.5 });
+        let bMinX = Infinity, bMaxX = -Infinity, bMinZ = Infinity, bMaxZ = -Infinity;
+        for (const p of pts) {
+          if (p.x < bMinX) bMinX = p.x;
+          if (p.x > bMaxX) bMaxX = p.x;
+          if (p.z < bMinZ) bMinZ = p.z;
+          if (p.z > bMaxZ) bMaxZ = p.z;
+        }
+        buildingFootprints.push({ pts, minX: bMinX, maxX: bMaxX, minZ: bMinZ, maxZ: bMaxZ });
         buildingCount++;
       }
     }
   }
 
-  // 8. PHOTOREALISTIC VOLUMETRIC 3D TREES & SHRUBS (grounded onto FINAL carved terrain, zero levitation!)
+  // 8. 5-SPECIES CROSSED-PLANE CC0 TREES & FOREST UNDERGROWTH (PODROST) — ZERO BUILDING / ROAD OVERLAP!
   let treeCount = 0;
   if (req.options.includeTrees) {
-    onLog?.('Sázím realistické 3D stromy a keře s rozvětvením a CC0 listovím (usazeno přesně na terén)...');
-    const maxTrees = Math.round(1100 * biome.treeDensityMult);
+    onLog?.('Sázím 5 druhů stromů (lípa, dub, bříza, smrk, ovocný) + lesní podrost s kontrolou kolizí vůči domům i silnicím...');
+    const maxTrees = Math.round(1150 * biome.treeDensityMult);
+    const placedTrees: Array<{ x: number; z: number; r: number }> = [];
 
-    const hitsBuilding = (x: number, z: number): boolean => {
-      for (let i = 0; i < buildingCenters.length; i++) {
-        const b = buildingCenters[i];
-        const dx = x - b.x, dz = z - b.z;
-        if (dx * dx + dz * dz < b.r * b.r) return true;
+    const orchardPolysLocal = osm.landuses
+      .filter((l) => l.kind === 'orchard')
+      .map((l) => l.polygon.map((p) => proj.toLocal(p.lat, p.lon)))
+      .filter((poly) => poly.length >= 3);
+
+    /**
+     * Exact minimum 2D distance from (x, z) to ANY placed building polygon footprint (0 if inside).
+     */
+    const distToBuildingFootprints = (x: number, z: number, maxSearchDist: number): number => {
+      let minDist = Infinity;
+      for (let i = 0; i < buildingFootprints.length; i++) {
+        const b = buildingFootprints[i];
+        if (
+          x < b.minX - maxSearchDist ||
+          x > b.maxX + maxSearchDist ||
+          z < b.minZ - maxSearchDist ||
+          z > b.maxZ + maxSearchDist
+        ) {
+          continue;
+        }
+        if (pointInPolygon(x, z, b.pts)) return 0;
+        const n = b.pts.length;
+        for (let e = 0; e < n; e++) {
+          const p0 = b.pts[e];
+          const p1 = b.pts[(e + 1) % n];
+          const d = pointToSegDist2D(x, z, p0.x, p0.z, p1.x, p1.z).dist;
+          if (d < minDist) minDist = d;
+        }
+      }
+      return minDist;
+    };
+
+    const hitsWater = (x: number, z: number): boolean => {
+      for (let w = 0; w < waterPolysLocal.length; w++) {
+        if (pointInPolygon(x, z, waterPolysLocal[w].poly)) return true;
       }
       return false;
     };
 
     const sampleRootTerrainY = (x: number, z: number, radius: number): number => {
-      // Take minimum carved height across root disk so trunks & bushes NEVER hover on steep slopes!
       return Math.min(
         sampleCarvedTerrainY(x, z),
         sampleCarvedTerrainY(x - radius, z),
@@ -3805,27 +3860,160 @@ export function buildTrackGeometry(
       );
     };
 
-    const tryPlaceTree = (x: number, z: number, height: number, preferPine: boolean, seed: number) => {
-      if (treeCount >= maxTrees) return;
-      if (!isInsideArea(x, z)) return;
-      const near = spatialGrid.queryNearest(x, z, false);
-      if (near && near.dist < near.halfWidth + 5.2) return;
-      if (hitsBuilding(x, z)) return;
-      for (let w = 0; w < waterPolysLocal.length; w++) {
-        if (pointInPolygon(x, z, waterPolysLocal[w].poly)) return;
+    const pickSpecies = (context: 'forest' | 'roadside' | 'village' | 'orchard'): TreeSpecies => {
+      const u = nextRand();
+      if (context === 'orchard') {
+        if (u < 0.84) return 'fruit';
+        return u < 0.92 ? 'linden' : 'birch';
       }
-      const y = sampleRootTerrainY(x, z, 0.9);
-      const isPine = preferPine ? nextRand() < Math.min(0.9, biome.pineRatio + 0.25) : nextRand() < biome.pineRatio;
-      addBotanicalTree(trunkAcc, branchAcc, isPine ? pineAcc : decidAcc, x, y, z, height, isPine, seed);
-      treeCount++;
+      if (context === 'village') {
+        if (u < 0.34) return 'fruit';
+        if (u < 0.60) return 'linden';
+        if (u < 0.78) return 'birch';
+        if (u < 0.90) return 'oak';
+        return 'spruce';
+      }
+      if (context === 'forest') {
+        const spruceW = Math.min(0.75, Math.max(0.28, biome.pineRatio + 0.08));
+        if (u < spruceW) return 'spruce';
+        const rem = (u - spruceW) / (1 - spruceW);
+        if (rem < 0.42) return 'oak';
+        if (rem < 0.72) return 'linden';
+        return 'birch';
+      }
+      // Open countryside / roadside treelines: classic Central European mix of linden, oak, birch, fruit & spruce
+      if (u < 0.28) return 'linden';
+      if (u < 0.52) return 'oak';
+      if (u < 0.72) return 'birch';
+      if (u < 0.88) return 'fruit';
+      return 'spruce';
     };
 
+    const tryPlaceSpeciesTree = (
+      x: number,
+      z: number,
+      context: 'forest' | 'roadside' | 'village' | 'orchard',
+      hintHeight: number | undefined,
+      seed: number
+    ): boolean => {
+      if (treeCount >= maxTrees) return false;
+      if (!isInsideArea(x, z)) return false;
+      if (hitsWater(x, z)) return false;
+
+      // Exact edge clearance to ALL nearby roads (handles wide highways & narrow alleys equally!)
+      const roadEdgeClear = spatialGrid.queryMinEdgeClearance(x, z);
+      if (roadEdgeClear < 3.4) return false;
+
+      // Exact distance to ALL nearby building polygons (0 if inside)
+      const bldgDist = distToBuildingFootprints(x, z, 18.0);
+      if (bldgDist < 3.2) return false;
+
+      const effectiveCtx: 'forest' | 'roadside' | 'village' | 'orchard' =
+        context === 'roadside' && bldgDist < 26 ? 'village' : context;
+
+      let species = pickSpecies(effectiveCtx);
+      let metrics = computeSpeciesCrownMetrics(species, hintHeight, nextRand);
+
+      // Strict crown & trunk clearance: NEVER intrude into driving corridor (průjezd) or touch any building!
+      const roadMargin = 1.6;
+      const bldgMargin = 1.4;
+      const maxAllowedRadius = Math.min(roadEdgeClear - roadMargin, bldgDist - bldgMargin);
+      if (maxAllowedRadius < 1.8) return false;
+
+      if (metrics.crownRadius > maxAllowedRadius) {
+        // In tighter village/roadside spots, try a naturally compact fruit or slender birch if it fits cleanly!
+        if (effectiveCtx !== 'forest' && maxAllowedRadius >= 2.2) {
+          species = nextRand() < 0.55 ? 'fruit' : 'birch';
+          metrics = computeSpeciesCrownMetrics(species, undefined, nextRand);
+          if (metrics.crownRadius > maxAllowedRadius) {
+            const shrink = maxAllowedRadius / metrics.crownRadius;
+            if (shrink < 0.72) return false;
+            metrics.height *= shrink;
+            metrics.crownWidth *= shrink;
+            metrics.crownRadius *= shrink;
+            metrics.trunkRadius = Math.max(0.16, metrics.trunkRadius * shrink);
+          }
+        } else {
+          return false;
+        }
+      }
+
+      // Prevent overlapping trunks / stacked twin trees
+      const minSpacing = Math.max(3.6, metrics.crownRadius * 0.72);
+      for (let i = placedTrees.length - 1; i >= Math.max(0, placedTrees.length - 180); i--) {
+        const pt = placedTrees[i];
+        const dx = x - pt.x, dz = z - pt.z;
+        const minD = Math.max(minSpacing, (metrics.crownRadius + pt.r) * 0.58);
+        if (dx * dx + dz * dz < minD * minD) return false;
+      }
+
+      const y = sampleRootTerrainY(x, z, Math.max(0.8, metrics.trunkRadius * 2.2));
+      const leavesTarget =
+        metrics.species === 'spruce'
+          ? pineAcc
+          : nextRand() < 0.48
+          ? decidDarkAcc
+          : decidAcc;
+
+      addSpeciesTree(trunkAcc, birchTrunkAcc, leavesTarget, x, y, z, metrics, seed);
+      placedTrees.push({ x, z, r: metrics.crownRadius });
+      treeCount++;
+      return true;
+    };
+
+    let bushCount = 0;
+    const maxBushes = Math.round(920 * biome.treeDensityMult);
+    const tryPlaceBush = (x: number, z: number, scaleMin = 1.4, scaleMax = 2.6): boolean => {
+      if (bushCount >= maxBushes) return false;
+      if (!isInsideArea(x, z)) return false;
+      if (hitsWater(x, z)) return false;
+
+      const width = scaleMin + nextRand() * (scaleMax - scaleMin);
+      const height = width * (0.66 + nextRand() * 0.24);
+      const bushRad = width * 0.5;
+
+      // Strict zero-collision against roads AND buildings for bushes too!
+      const roadEdgeClear = spatialGrid.queryMinEdgeClearance(x, z);
+      if (roadEdgeClear < bushRad + 1.2) return false;
+      const bldgDist = distToBuildingFootprints(x, z, bushRad + 3.0);
+      if (bldgDist < bushRad + 0.9) return false;
+
+      const y = sampleRootTerrainY(x, z, Math.min(1.0, bushRad));
+      addUndergrowthBush(bushAcc, x, y, z, width, height, nextRand() * 80);
+      bushCount++;
+      return true;
+    };
+
+    // 8a. Explicitly mapped OSM trees (checked for full crown clearance against buildings & roads!)
     for (let i = 0; i < osm.trees.length && treeCount < maxTrees; i++) {
       const t = osm.trees[i];
       const p = proj.toLocal(t.lat, t.lon);
-      tryPlaceTree(p.x, p.z, t.heightMeters, false, i * 1.37);
+      tryPlaceSpeciesTree(p.x, p.z, 'roadside', t.heightMeters, i * 1.37 + 0.13);
     }
 
+    // 8b. OSM Orchards -> authentic Czech fruit-tree orchards (ovocné sady)
+    for (const poly of orchardPolysLocal) {
+      if (treeCount >= maxTrees) break;
+      let oMinX = Infinity, oMaxX = -Infinity, oMinZ = Infinity, oMaxZ = -Infinity;
+      for (const p of poly) {
+        if (p.x < oMinX) oMinX = p.x;
+        if (p.x > oMaxX) oMaxX = p.x;
+        if (p.z < oMinZ) oMinZ = p.z;
+        if (p.z > oMaxZ) oMaxZ = p.z;
+      }
+      const step = 11.5;
+      for (let x = oMinX; x <= oMaxX && treeCount < maxTrees; x += step) {
+        for (let z = oMinZ; z <= oMaxZ && treeCount < maxTrees; z += step) {
+          const jx = x + (nextRand() - 0.5) * 3.5;
+          const jz = z + (nextRand() - 0.5) * 3.5;
+          if (pointInPolygon(jx, jz, poly)) {
+            tryPlaceSpeciesTree(jx, jz, 'orchard', undefined, nextRand() * 90);
+          }
+        }
+      }
+    }
+
+    // 8c. OSM Forests -> mixed Central European woodland (Smrk, Dub, Lípa, Bříza) + dense forest undergrowth (podrost)!
     for (const forest of osm.forests) {
       if (treeCount >= maxTrees) break;
       const poly = forest.polygon.map((p) => proj.toLocal(p.lat, p.lon));
@@ -3837,35 +4025,30 @@ export function buildTrackGeometry(
         if (p.z < fMinZ) fMinZ = p.z;
         if (p.z > fMaxZ) fMaxZ = p.z;
       }
-      const step = 14.5;
+      const step = 13.5;
       for (let x = fMinX; x <= fMaxX && treeCount < maxTrees; x += step) {
         for (let z = fMinZ; z <= fMaxZ && treeCount < maxTrees; z += step) {
           const jx = x + (nextRand() - 0.5) * step * 0.85;
           const jz = z + (nextRand() - 0.5) * step * 0.85;
           if (pointInPolygon(jx, jz, poly)) {
-            tryPlaceTree(jx, jz, 9.5 + nextRand() * 9.5, true, nextRand() * 50);
+            const placed = tryPlaceSpeciesTree(jx, jz, 'forest', undefined, nextRand() * 120);
+            // Rich forest undergrowth (podrost): 1-2 low shrubs/saplings around & beneath forest trees!
+            if (placed || nextRand() < 0.45) {
+              const underCount = nextRand() < 0.55 ? 2 : 1;
+              for (let u = 0; u < underCount; u++) {
+                const bx = jx + (nextRand() - 0.5) * 9.0;
+                const bz = jz + (nextRand() - 0.5) * 9.0;
+                if (pointInPolygon(bx, bz, poly)) {
+                  tryPlaceBush(bx, bz, 1.5, 2.9);
+                }
+              }
+            }
           }
         }
       }
     }
 
-    // Natural treelines + volumetric wild shrubs flanking forest borders & creek banks (strictly grounded on carved terrain!)
-    let bushCount = 0;
-    const maxBushes = Math.round(480 * biome.treeDensityMult);
-    const tryPlaceBush = (x: number, z: number) => {
-      if (bushCount >= maxBushes) return;
-      if (!isInsideArea(x, z)) return;
-      const near = spatialGrid.queryNearest(x, z, false);
-      if (near && near.dist < near.halfWidth + 4.8) return;
-      if (hitsBuilding(x, z)) return;
-      for (let w = 0; w < waterPolysLocal.length; w++) {
-        if (pointInPolygon(x, z, waterPolysLocal[w].poly)) return;
-      }
-      const y = sampleRootTerrainY(x, z, 1.0);
-      addBotanicalBush(bushAcc, x, y, z, 2.0 + nextRand() * 1.9, 1.35 + nextRand() * 1.35, nextRand() * 40);
-      bushCount++;
-    };
-
+    // 8d. Natural countryside & village treelines + undergrowth flanking the route (strict clearance!)
     if (spine.length >= 2) {
       for (let i = 1; i < spine.length; i += 2) {
         if (treeCount >= maxTrees) break;
@@ -3873,20 +4056,20 @@ export function buildTrackGeometry(
         const d = Math.hypot(b.x - a.x, b.z - a.z) || 1;
         const rx = -(b.z - a.z) / d, rz = (b.x - a.x) / d;
         for (const side of [-1, 1] as const) {
-          if (nextRand() <= 0.42 * biome.treeDensityMult) {
-            const off = roadHalfW + 5.4 + nextRand() * 24.0;
+          if (nextRand() <= 0.46 * biome.treeDensityMult) {
+            const off = roadHalfW + 6.5 + nextRand() * 26.0;
             const tx = b.x + rx * off * side;
             const tz = b.z + rz * off * side;
-            tryPlaceTree(tx, tz, 8.5 + nextRand() * 8.5, false, nextRand() * 100);
-            if (nextRand() < 0.55) {
-              tryPlaceBush(tx + (nextRand() - 0.5) * 4.5, tz + (nextRand() - 0.5) * 4.5);
+            const placed = tryPlaceSpeciesTree(tx, tz, 'roadside', undefined, nextRand() * 150);
+            if (placed && nextRand() < 0.62) {
+              tryPlaceBush(tx + (nextRand() - 0.5) * 5.0, tz + (nextRand() - 0.5) * 5.0, 1.4, 2.5);
             }
           }
         }
       }
     }
 
-    // Natural riverbank shrubs & trees lining streams
+    // 8e. Natural riverbank shrubs & trees lining streams
     for (const ww of waterwayPolys3D) {
       for (let i = 1; i < ww.pts.length; i += 3) {
         if (bushCount >= maxBushes) break;
@@ -3894,8 +4077,8 @@ export function buildTrackGeometry(
         const d = Math.hypot(b.x - a.x, b.z - a.z) || 1;
         const rx = -(b.z - a.z) / d, rz = (b.x - a.x) / d;
         const side = nextRand() > 0.5 ? 1 : -1;
-        const off = ww.width * 0.5 + 1.8 + nextRand() * 3.5;
-        tryPlaceBush(b.x + rx * off * side, b.z + rz * off * side);
+        const off = ww.width * 0.5 + 1.8 + nextRand() * 3.8;
+        tryPlaceBush(b.x + rx * off * side, b.z + rz * off * side, 1.5, 2.7);
       }
     }
   }
@@ -4239,13 +4422,13 @@ export function buildTrackGeometry(
     /* 15..16: Retaining Stone Wall & Alpha-Tested Garden Fence */
     makeKsMaterial('retaining', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'retaining_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'retaining_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('fence', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'fence.dds' }], [], { ambient: 0.45, diffuse: 0.45, specular: 0.12, specularExp: 16, alphaTested: true }),
-    /* 17..19: WorldLaps Botanical Trees (nt_bark + ksTree leaves!) */
-    makeKsMaterial('nt_bark', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.30, specular: 0.03, specularExp: 8 }),
-    makeKsMaterial('nt_leaves_decid', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid.dds' }], [], { ambient: 0.36, diffuse: 0.15, specular: 0.0, specularExp: 20, alphaTested: true }),
-    makeKsMaterial('nt_leaves_pine', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_pine.dds' }], [], { ambient: 0.36, diffuse: 0.15, specular: 0.0, specularExp: 20, alphaTested: true }),
+    /* 17..19: 5-Species Crossed-Plane Trees (muted ksTree lighting, zero neon glow!) */
+    makeKsMaterial('nt_bark', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.28, diffuse: 0.30, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('nt_leaves_decid', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('nt_leaves_pine', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_pine.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
     /* 20..21: Verge Stones & Alpha-Tested Roadside Grass Tufts */
     makeKsMaterial('verge_stone', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'verge_stone_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'verge_stone_nm.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.04, specularExp: 8 }),
-    makeKsMaterial('verge_tuft', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'verge_tuft.dds' }], [], { ambient: 0.36, diffuse: 0.15, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('verge_tuft', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'verge_tuft.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
     /* 22..27: Guardrail, Guide Posts, Chevrons, Barriers, Gantry, Horizon */
     makeKsMaterial('guardrail', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'guardrail_diff.dds' }], [], { ambient: 0.48, diffuse: 0.48, specular: 0.48, specularExp: 40 }),
     makeKsMaterial('road_post', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'post_diff.dds' }], [], { ambient: 0.50, diffuse: 0.55, specular: 0.20, specularExp: 28 }),
@@ -4260,9 +4443,12 @@ export function buildTrackGeometry(
     makeKsMaterial('facade_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('bridge_concrete', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bridge_concrete_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bridge_concrete_nm.dds' }], [], { ambient: 0.34, diffuse: 0.36, specular: 0.05, specularExp: 10 }),
     makeKsMaterial('water', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'water_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'water_nm.dds' }], [], { ambient: 0.32, diffuse: 0.28, specular: 0.65, specularExp: 80 }),
-    makeKsMaterial('nt_leaves_bush', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_bush.dds' }], [], { ambient: 0.36, diffuse: 0.15, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('nt_leaves_bush', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_bush.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
     makeKsMaterial('facade_5', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_peach_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('bldg_chimney', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.28, diffuse: 0.32, specular: 0.04, specularExp: 10 }),
+    /* 37..38: Silver Birch Bark & Darker/Warmer Broadleaf Shade Variant */
+    makeKsMaterial('nt_bark_birch', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark_birch.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.32, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('nt_leaves_decid_dark', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid_dark.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
   ];
 
   // 11. Assemble KN5 Scene Nodes
@@ -4296,10 +4482,11 @@ export function buildTrackGeometry(
     ...retainingAcc.toKn5Nodes('1WALL_RETAINING', 15, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...fenceAcc.toKn5Nodes('GARDEN_FENCES', 16, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
     ...trunkAcc.toKn5Nodes('1WALL_TRUNKS', 17, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900 }),
-    ...branchAcc.toKn5Nodes('TREE_BRANCHES', 17, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650 }),
+    ...birchTrunkAcc.toKn5Nodes('1WALL_TRUNKS_BIRCH', 37, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900 }),
     ...decidAcc.toKn5Nodes('TREES_DECID', 18, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
+    ...decidDarkAcc.toKn5Nodes('TREES_DECID_DARK', 38, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
     ...pineAcc.toKn5Nodes('TREES_PINE', 19, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
-    ...bushAcc.toKn5Nodes('TREES_BUSH', 34, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 480 }),
+    ...bushAcc.toKn5Nodes('TREES_BUSH', 34, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 520 }),
     ...vergeStoneAcc.toKn5Nodes('VERGE_STONES', 20, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 320 }),
     ...vergeTuftAcc.toKn5Nodes('VERGE_TUFTS', 21, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 260 }),
     ...guardrailAcc.toKn5Nodes('1WALL_GUARDRAIL', 22, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
@@ -4356,8 +4543,9 @@ export function buildTrackGeometry(
   pushChunk(retainingAcc.toPreviewChunk('Retaining', 'retaining', '#ffffff', 'retaining'));
   pushChunk(fenceAcc.toPreviewChunk('Fences', 'fence', '#ffffff', 'fence', true, true));
   pushChunk(trunkAcc.toPreviewChunk('Trunks', 'trunk', '#ffffff', 'trunk'));
-  pushChunk(branchAcc.toPreviewChunk('Branches', 'trunk', '#ffffff', 'trunk'));
+  pushChunk(birchTrunkAcc.toPreviewChunk('BirchTrunks', 'trunk_birch', '#ffffff', 'trunk_birch'));
   pushChunk(decidAcc.toPreviewChunk('Deciduous', 'foliage_deciduous', '#ffffff', 'foliage_deciduous', true, true));
+  pushChunk(decidDarkAcc.toPreviewChunk('DeciduousDark', 'foliage_deciduous_dark', '#ffffff', 'foliage_deciduous_dark', true, true));
   pushChunk(pineAcc.toPreviewChunk('Pine', 'foliage_pine', '#ffffff', 'foliage_pine', true, true));
   pushChunk(bushAcc.toPreviewChunk('Bushes', 'bush', '#ffffff', 'foliage_bush', true, true));
   pushChunk(vergeStoneAcc.toPreviewChunk('VergeStones', 'verge_stone', '#ffffff', 'verge_stone'));

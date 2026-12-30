@@ -123,12 +123,21 @@ function loadPbrFile(baseName: string, targetSize: number): RawImage | null {
   return null;
 }
 
-function tintCopy(src: RawImage, rMult: number, gMult: number, bMult: number): RawImage {
+function tintCopy(src: RawImage, rMult: number, gMult: number, bMult: number, desat = 0): RawImage {
   const out = new Uint8Array(src.rgba.length);
   for (let i = 0; i < src.rgba.length; i += 4) {
-    out[i] = clampByte(src.rgba[i] * rMult);
-    out[i + 1] = clampByte(src.rgba[i + 1] * gMult);
-    out[i + 2] = clampByte(src.rgba[i + 2] * bMult);
+    let r = src.rgba[i] * rMult;
+    let g = src.rgba[i + 1] * gMult;
+    let b = src.rgba[i + 2] * bMult;
+    if (desat > 0) {
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      r = r + (lum - r) * desat;
+      g = g + (lum - g) * desat;
+      b = b + (lum - b) * desat;
+    }
+    out[i] = clampByte(r);
+    out[i + 1] = clampByte(g);
+    out[i + 2] = clampByte(b);
     out[i + 3] = src.rgba[i + 3];
   }
   return { width: src.width, height: src.height, rgba: out };
@@ -958,40 +967,52 @@ export function generateTrackTextures(
   previewTextures['roof_tile'] = rgbaToJpegDataUrl(roofClay, 512, 80);
   previewTextures['roof_slate'] = rgbaToJpegDataUrl(roofSlate, 512, 80);
 
-  // 5. PHOTOREALISTIC CC0 BOTANICAL TREES & SHRUBS (2x2 Photo-Composited Poly Haven Leaf/Spruce Atlases!)
+  // 5. PHOTOREALISTIC 5-SPECIES CC0 WHOLE-CROWN TREES, SILVER BIRCH BARK & FOREST UNDERGROWTH (PODROST)
+  //    Encoded with alpha-coverage-preserving DXT5 mipmaps (alphaRef = 102 ~ ksAlphaRef 0.40) and muted natural greens!
   const barkDiff = loadOrFallback('tree_bark_diff', 512, [92, 72, 52]);
   const barkNm = loadOrFallback('tree_bark_nm', 512, [128, 128, 255]);
+  const birchBarkDiff = loadOrFallback('birch_bark', 512, [196, 192, 184]);
   textures.set('nt_bark.dds', encodeDdsDXT1(barkDiff.rgba, 512, 512));
   textures.set('nt_bark_nm.dds', encodeDdsRGBA8888(barkNm.rgba, 512, 512));
+  textures.set('nt_bark_birch.dds', encodeDdsDXT1(birchBarkDiff.rgba, 512, 512));
   previewTextures['trunk'] = rgbaToJpegDataUrl(barkDiff, 256, 78);
+  previewTextures['trunk_birch'] = rgbaToJpegDataUrl(birchBarkDiff, 256, 80);
 
-  const loadedDecid = loadPbrFile('foliage_decid', 1024);
-  const loadedPine = loadPbrFile('foliage_pine', 1024);
+  const loadedBroadleaf = loadPbrFile('tree_crowns_broadleaf', 1024) ?? loadPbrFile('foliage_decid', 1024);
+  const loadedConifer = loadPbrFile('tree_crowns_conifer', 1024) ?? loadPbrFile('foliage_pine', 1024);
   const loadedBush = loadPbrFile('foliage_bush', 1024);
 
-  const leavesDecid = loadedDecid
-    ? tintCopy(loadedDecid, ...biome.foliageTint)
-    : generateBotanicalLeavesTexture(512, false, biome.foliageTint, 101);
-  const leavesPine = loadedPine
-    ? tintCopy(loadedPine, ...biome.foliageTint)
-    : generateBotanicalLeavesTexture(512, true, biome.foliageTint, 202);
+  const [btR, btG, btB] = biome.foliageTint;
+  // Muted natural daylight tint (zero neon glow under AC / CSP!) + second deeper/warmer tonal variant for tree-to-tree variety
+  const leavesDecid = loadedBroadleaf
+    ? tintCopy(loadedBroadleaf, btR * 0.94, btG * 0.92, btB * 0.92, 0.08)
+    : generateBotanicalLeavesTexture(512, false, [btR * 0.85, btG * 0.82, btB * 0.82], 101);
+  const leavesDecidDark = loadedBroadleaf
+    ? tintCopy(loadedBroadleaf, btR * 0.86, btG * 0.80, btB * 0.72, 0.14)
+    : generateBotanicalLeavesTexture(512, false, [btR * 0.76, btG * 0.72, btB * 0.66], 151);
+  const leavesPine = loadedConifer
+    ? tintCopy(loadedConifer, btR * 0.90, btG * 0.90, btB * 0.90, 0.08)
+    : generateBotanicalLeavesTexture(512, true, [btR * 0.80, btG * 0.82, btB * 0.80], 202);
   const leavesBush = loadedBush
-    ? tintCopy(loadedBush, ...biome.foliageTint)
-    : generateBotanicalLeavesTexture(512, false, biome.foliageTint, 303);
+    ? tintCopy(loadedBush, btR * 0.90, btG * 0.88, btB * 0.86, 0.10)
+    : generateBotanicalLeavesTexture(512, false, [btR * 0.80, btG * 0.80, btB * 0.76], 303);
 
-  textures.set('nt_leaves_decid.dds', encodeDdsDXT5(leavesDecid.rgba, leavesDecid.width, leavesDecid.height));
-  textures.set('nt_leaves_pine.dds', encodeDdsDXT5(leavesPine.rgba, leavesPine.width, leavesPine.height));
-  textures.set('nt_leaves_bush.dds', encodeDdsDXT5(leavesBush.rgba, leavesBush.width, leavesBush.height));
+  const FOLIAGE_ALPHA_REF = 102; // Matches ksAlphaRef = 0.40 for crisp coverage-preserved mipmaps!
+  textures.set('nt_leaves_decid.dds', encodeDdsDXT5(leavesDecid.rgba, leavesDecid.width, leavesDecid.height, FOLIAGE_ALPHA_REF));
+  textures.set('nt_leaves_decid_dark.dds', encodeDdsDXT5(leavesDecidDark.rgba, leavesDecidDark.width, leavesDecidDark.height, FOLIAGE_ALPHA_REF));
+  textures.set('nt_leaves_pine.dds', encodeDdsDXT5(leavesPine.rgba, leavesPine.width, leavesPine.height, FOLIAGE_ALPHA_REF));
+  textures.set('nt_leaves_bush.dds', encodeDdsDXT5(leavesBush.rgba, leavesBush.width, leavesBush.height, FOLIAGE_ALPHA_REF));
   previewTextures['foliage_deciduous'] = rgbaToPngDataUrl(leavesDecid, 512);
+  previewTextures['foliage_deciduous_dark'] = rgbaToPngDataUrl(leavesDecidDark, 512);
   previewTextures['foliage_pine'] = rgbaToPngDataUrl(leavesPine, 512);
   previewTextures['foliage_bush'] = rgbaToPngDataUrl(leavesBush, 512);
 
   const vergeTuft = generateVergeTuftTexture(256, biome.foliageTint);
-  textures.set('verge_tuft.dds', encodeDdsDXT5(vergeTuft.rgba, 256, 256));
+  textures.set('verge_tuft.dds', encodeDdsDXT5(vergeTuft.rgba, 256, 256, FOLIAGE_ALPHA_REF));
   previewTextures['verge_tuft'] = rgbaToPngDataUrl(vergeTuft, 256);
 
   const fenceImg = generateFenceTexture(256);
-  textures.set('fence.dds', encodeDdsDXT5(fenceImg.rgba, 256, 256));
+  textures.set('fence.dds', encodeDdsDXT5(fenceImg.rgba, 256, 256, 110));
   previewTextures['fence'] = rgbaToPngDataUrl(fenceImg, 256);
 
   // 6. GUARDRAIL, BALCONY METAL, POSTS, CHEVRONS, BARRIERS, GANTRY, HORIZON

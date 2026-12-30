@@ -57,17 +57,106 @@ function downsample2x(src: Uint8Array, w: number, h: number): { width: number; h
   return { width: nw, height: nh, data: dst };
 }
 
-function generateMipmaps(rgba: Uint8Array, width: number, height: number): Array<{ width: number; height: number; data: Uint8Array }> {
+function downsample2xAlphaAware(src: Uint8Array, w: number, h: number): { width: number; height: number; data: Uint8Array } {
+  const nw = Math.max(1, w >> 1);
+  const nh = Math.max(1, h >> 1);
+  const dst = new Uint8Array(nw * nh * 4);
+
+  for (let y = 0; y < nh; y++) {
+    const sy0 = Math.min(h - 1, y * 2);
+    const sy1 = Math.min(h - 1, y * 2 + 1);
+    for (let x = 0; x < nw; x++) {
+      const sx0 = Math.min(w - 1, x * 2);
+      const sx1 = Math.min(w - 1, x * 2 + 1);
+      const i00 = (sy0 * w + sx0) * 4;
+      const i10 = (sy0 * w + sx1) * 4;
+      const i01 = (sy1 * w + sx0) * 4;
+      const i11 = (sy1 * w + sx1) * 4;
+      const o = (y * nw + x) * 4;
+
+      const a00 = src[i00 + 3];
+      const a10 = src[i10 + 3];
+      const a01 = src[i01 + 3];
+      const a11 = src[i11 + 3];
+      const sumA = a00 + a10 + a01 + a11;
+
+      if (sumA > 0) {
+        dst[o] = Math.round((src[i00] * a00 + src[i10] * a10 + src[i01] * a01 + src[i11] * a11) / sumA);
+        dst[o + 1] = Math.round((src[i00 + 1] * a00 + src[i10 + 1] * a10 + src[i01 + 1] * a01 + src[i11 + 1] * a11) / sumA);
+        dst[o + 2] = Math.round((src[i00 + 2] * a00 + src[i10 + 2] * a10 + src[i01 + 2] * a01 + src[i11 + 2] * a11) / sumA);
+      } else {
+        dst[o] = (src[i00] + src[i10] + src[i01] + src[i11] + 2) >> 2;
+        dst[o + 1] = (src[i00 + 1] + src[i10 + 1] + src[i01 + 1] + src[i11 + 1] + 2) >> 2;
+        dst[o + 2] = (src[i00 + 2] + src[i10 + 2] + src[i01 + 2] + src[i11 + 2] + 2) >> 2;
+      }
+      dst[o + 3] = (sumA + 2) >> 2;
+    }
+  }
+  return { width: nw, height: nh, data: dst };
+}
+
+function measureAlphaCoverage(rgba: Uint8Array, alphaRef: number, scale = 1): number {
+  const pxCount = rgba.length >> 2;
+  if (pxCount === 0) return 0;
+  let passed = 0;
+  for (let i = 0; i < pxCount; i++) {
+    const a = rgba[i * 4 + 3] * scale;
+    if (a >= alphaRef) passed++;
+  }
+  return passed / pxCount;
+}
+
+/**
+ * Scales a mip level's alpha channel (via binary search) so the fraction of pixels passing
+ * `alpha >= alphaRef` matches mip 0's exact coverage. Prevents distant trees/foliage from
+ * thinning out or vanishing under ksTree / ksPerPixelAT alpha testing!
+ */
+function scaleAlphaToCoverage(rgba: Uint8Array, targetCoverage: number, alphaRef: number): Uint8Array {
+  const out = new Uint8Array(rgba);
+  if (targetCoverage <= 0.002 || targetCoverage >= 0.998) return out;
+
+  let lo = 0.4;
+  let hi = 4.0;
+  for (let iter = 0; iter < 12; iter++) {
+    const mid = (lo + hi) * 0.5;
+    const cov = measureAlphaCoverage(rgba, alphaRef, mid);
+    if (cov < targetCoverage) lo = mid;
+    else hi = mid;
+  }
+  const bestScale = (lo + hi) * 0.5;
+  const pxCount = out.length >> 2;
+  for (let i = 0; i < pxCount; i++) {
+    const a = Math.round(rgba[i * 4 + 3] * bestScale);
+    out[i * 4 + 3] = a > 255 ? 255 : a < 0 ? 0 : a;
+  }
+  return out;
+}
+
+function generateMipmaps(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  alphaTestRef?: number
+): Array<{ width: number; height: number; data: Uint8Array }> {
   const mips = [{ width, height, data: rgba }];
+  const preserveCoverage = alphaTestRef !== undefined && alphaTestRef > 0 && alphaTestRef < 255;
+  const targetCoverage = preserveCoverage ? measureAlphaCoverage(rgba, alphaTestRef, 1) : 0;
+
   let curW = width;
   let curH = height;
-  let curData = rgba;
+  let curRaw = rgba;
   while (curW > 1 || curH > 1) {
-    const next = downsample2x(curData, curW, curH);
-    mips.push(next);
+    const next = preserveCoverage
+      ? downsample2xAlphaAware(curRaw, curW, curH)
+      : downsample2x(curRaw, curW, curH);
     curW = next.width;
     curH = next.height;
-    curData = next.data;
+    curRaw = next.data;
+    const encodedData =
+      preserveCoverage && curW >= 4 && curH >= 4
+        ? scaleAlphaToCoverage(curRaw, targetCoverage, alphaTestRef!)
+        : curRaw;
+    mips.push({ width: curW, height: curH, data: encodedData });
   }
   return mips;
 }
@@ -285,8 +374,13 @@ export function encodeDdsDXT1(rgba: Uint8Array, width: number, height: number): 
   return buf;
 }
 
-export function encodeDdsDXT5(rgba: Uint8Array, width: number, height: number): Buffer {
-  const mips = generateMipmaps(rgba, width, height);
+export function encodeDdsDXT5(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  alphaTestRef?: number
+): Buffer {
+  const mips = generateMipmaps(rgba, width, height, alphaTestRef);
   let totalDataSize = 0;
   for (const m of mips) {
     const bw = Math.max(1, (m.width + 3) >> 2);
