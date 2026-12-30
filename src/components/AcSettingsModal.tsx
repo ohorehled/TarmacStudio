@@ -228,7 +228,7 @@ export const AcSettingsModal: React.FC<AcSettingsModalProps> = ({
             <div className="flex items-center justify-between gap-2">
               <div>
                 <div className="text-xs font-semibold text-[#E8ECF2]">
-                  TarmacStudio <span className="font-mono text-[#FF4D1A]">v{updateStatus?.currentVersion || '0.2.0'}</span>
+                  TarmacStudio <span className="font-mono text-[#FF4D1A]">v{updateStatus?.currentVersion || '0.3.0'}</span>
                 </div>
                 <div className="text-[11px] text-[#8A93A5] mt-0.5">
                   {updateStatus?.message || 'Automatické aktualizace jsou napojené na GitHub Releases.'}

@@ -602,19 +602,22 @@ export function generateTrackTextures(
   const asphaltAged = tintCopy(asphaltAgedRaw, biome.asphaltBrightness * 0.96, biome.asphaltBrightness * 0.96, biome.asphaltBrightness * 0.95);
   const asphaltAgedNm = loadOrFallback('asphalt_aged_nm', 512, [128, 128, 255]);
 
-  // Subtle darker wheel-rut shading over clean/aged asphalt (preserves real photo aggregate!)
+  // Realistic wheel-rut darkening + subtle longitudinal tar/weathering variation!
   const addSubtleWheelRuts = (img: RawImage): RawImage => {
     const out = new Uint8Array(img.rgba);
     for (let y = 0; y < img.height; y++) {
+      const v = y / img.height;
+      const patch = fbmTileable(0.35, v * 2, 6, 3, 912);
       for (let x = 0; x < img.width; x++) {
         const u = x / img.width;
         const rut =
           Math.exp(-Math.pow((u - 0.25) / 0.10, 2)) + Math.exp(-Math.pow((u - 0.75) / 0.10, 2));
-        const mult = 1 - rut * 0.12;
+        const edgeDust = Math.pow(Math.max(0, Math.abs(u - 0.5) * 2 - 0.74) / 0.26, 2) * 0.12;
+        const mult = (1 - rut * 0.14) * (0.94 + patch * 0.12);
         const i = (y * img.width + x) * 4;
-        out[i] = clampByte(out[i] * mult);
-        out[i + 1] = clampByte(out[i + 1] * mult);
-        out[i + 2] = clampByte(out[i + 2] * mult);
+        out[i] = clampByte(out[i] * mult + 118 * edgeDust);
+        out[i + 1] = clampByte(out[i + 1] * mult + 112 * edgeDust);
+        out[i + 2] = clampByte(out[i + 2] * mult + 98 * edgeDust);
       }
     }
     return { width: img.width, height: img.height, rgba: out };
@@ -724,6 +727,11 @@ export function generateTrackTextures(
   const facadeMod = compositeBuildingTexture(plasterModPhoto, [1.10, 1.10, 1.10], false, 5, 3, 712);
   const groundBrick = compositeBuildingTexture(brickPhoto, [1.04, 0.98, 0.94], true, 4, 1, 721);
   const facadeBrick = compositeBuildingTexture(brickPhoto, [1.04, 0.98, 0.94], false, 4, 3, 722);
+  // Two additional authentic Central European plaster variants: warm village ochre & muted sage/grey-green
+  const groundOchre = compositeBuildingTexture(plasterWarmPhoto, [1.14, 1.00, 0.72], true, 4, 1, 731);
+  const facadeOchre = compositeBuildingTexture(plasterWarmPhoto, [1.16, 1.02, 0.74], false, 4, 3, 732);
+  const groundSage = compositeBuildingTexture(plasterModPhoto, [0.88, 0.96, 0.89], true, 4, 1, 741);
+  const facadeSage = compositeBuildingTexture(plasterModPhoto, [0.90, 0.98, 0.91], false, 4, 3, 742);
 
   textures.set('ground_warm_diff.dds', encodeDdsDXT1(groundWarm.rgba, 512, 512));
   textures.set('facade_warm_diff.dds', encodeDdsDXT1(facadeWarm.rgba, 512, 512));
@@ -737,12 +745,90 @@ export function generateTrackTextures(
   textures.set('facade_brick_diff.dds', encodeDdsDXT1(facadeBrick.rgba, 512, 512));
   textures.set('facade_brick_nm.dds', encodeDdsRGBA8888(brickNm.rgba, 512, 512));
 
+  textures.set('ground_ochre_diff.dds', encodeDdsDXT1(groundOchre.rgba, 512, 512));
+  textures.set('facade_ochre_diff.dds', encodeDdsDXT1(facadeOchre.rgba, 512, 512));
+  textures.set('ground_sage_diff.dds', encodeDdsDXT1(groundSage.rgba, 512, 512));
+  textures.set('facade_sage_diff.dds', encodeDdsDXT1(facadeSage.rgba, 512, 512));
+
   previewTextures['ground_warm'] = rgbaToJpegDataUrl(groundWarm, 512, 78);
   previewTextures['building_warm'] = rgbaToJpegDataUrl(facadeWarm, 512, 78);
   previewTextures['ground_modern'] = rgbaToJpegDataUrl(groundMod, 512, 78);
   previewTextures['building_modern'] = rgbaToJpegDataUrl(facadeMod, 512, 78);
   previewTextures['ground_brick'] = rgbaToJpegDataUrl(groundBrick, 512, 78);
   previewTextures['building_brick'] = rgbaToJpegDataUrl(facadeBrick, 512, 78);
+  previewTextures['ground_ochre'] = rgbaToJpegDataUrl(groundOchre, 512, 78);
+  previewTextures['building_ochre'] = rgbaToJpegDataUrl(facadeOchre, 512, 78);
+  previewTextures['ground_sage'] = rgbaToJpegDataUrl(groundSage, 512, 78);
+  previewTextures['building_sage'] = rgbaToJpegDataUrl(facadeSage, 512, 78);
+
+  // Realistic weathered bridge concrete (deck beams, parapets & piers)
+  {
+    const baseConcrete = loadOrFallback('plaster_modern_diff', 512, [148, 148, 144]);
+    const concreteNm = loadOrFallback('plaster_modern_nm', 512, [128, 128, 255]);
+    const out = new Uint8Array(baseConcrete.rgba.length);
+    for (let y = 0; y < 512; y++) {
+      const v = y / 512;
+      const stain = Math.pow(v, 2.2) * 34 + (v < 0.08 ? 22 : 0);
+      for (let x = 0; x < 512; x++) {
+        const u = x / 512;
+        const seam = x % 128 < 2 ? -24 : 0;
+        const mottle = (fbmTileable(u, v, 8, 3, 641) - 0.5) * 26;
+        const i = (y * 512 + x) * 4;
+        out[i] = clampByte(baseConcrete.rgba[i] * 0.78 + mottle + seam - stain);
+        out[i + 1] = clampByte(baseConcrete.rgba[i + 1] * 0.78 + mottle + seam - stain);
+        out[i + 2] = clampByte(baseConcrete.rgba[i + 2] * 0.76 + mottle + seam - stain);
+        out[i + 3] = 255;
+      }
+    }
+    const bridgeConcrete: RawImage = { width: 512, height: 512, rgba: out };
+    textures.set('bridge_concrete_diff.dds', encodeDdsDXT1(bridgeConcrete.rgba, 512, 512));
+    textures.set('bridge_concrete_nm.dds', encodeDdsRGBA8888(concreteNm.rgba, 512, 512));
+    previewTextures['bridge_concrete'] = rgbaToJpegDataUrl(bridgeConcrete, 256, 80);
+  }
+
+  // Natural reflective river/pond water diffuse + subtle wave ripple normal map
+  {
+    const size = 256;
+    const diff = new Uint8Array(size * size * 4);
+    const nm = new Uint8Array(size * size * 4);
+    const hField = new Float32Array(size * size);
+    for (let y = 0; y < size; y++) {
+      const v = y / size;
+      for (let x = 0; x < size; x++) {
+        const u = x / size;
+        const wave =
+          fbmTileable(u * 2, v * 4, 8, 4, 811) * 0.65 +
+          Math.sin((u * 12 + v * 6) * Math.PI * 2) * 0.12 +
+          Math.cos((v * 18 - u * 4) * Math.PI * 2) * 0.08;
+        hField[y * size + x] = wave;
+        const i = (y * size + x) * 4;
+        diff[i] = clampByte(24 + wave * 24);
+        diff[i + 1] = clampByte(56 + wave * 34);
+        diff[i + 2] = clampByte(66 + wave * 38);
+        diff[i + 3] = 255;
+      }
+    }
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const xl = (x - 1 + size) % size;
+        const xr = (x + 1) % size;
+        const yd = (y - 1 + size) % size;
+        const yu = (y + 1) % size;
+        const dx = (hField[y * size + xr] - hField[y * size + xl]) * 2.8;
+        const dy = (hField[yu * size + x] - hField[yd * size + x]) * 2.8;
+        const nz = 1.0;
+        const len = Math.hypot(dx, dy, nz) || 1;
+        const i = (y * size + x) * 4;
+        nm[i] = clampByte((-dx / len * 0.5 + 0.5) * 255);
+        nm[i + 1] = clampByte((-dy / len * 0.5 + 0.5) * 255);
+        nm[i + 2] = clampByte((nz / len * 0.5 + 0.5) * 255);
+        nm[i + 3] = 255;
+      }
+    }
+    textures.set('water_diff.dds', encodeDdsDXT1(diff, size, size));
+    textures.set('water_nm.dds', encodeDdsRGBA8888(nm, size, size));
+    previewTextures['water'] = rgbaToJpegDataUrl({ width: size, height: size, rgba: diff }, 256, 82);
+  }
 
   const roofClay = loadOrFallback('roof_clay_diff', 512, [152, 76, 54]);
   const roofClayNm = loadOrFallback('roof_clay_nm', 512, [128, 128, 255]);

@@ -242,13 +242,19 @@ export const Track3DPreview: React.FC<Track3DPreviewProps> = ({
         chunk.category === 'ground_warm' ||
         chunk.category === 'ground_modern' ||
         chunk.category === 'ground_brick' ||
+        chunk.category === 'ground_ochre' ||
+        chunk.category === 'ground_sage' ||
         chunk.category === 'building_warm' ||
         chunk.category === 'building_modern' ||
         chunk.category === 'building_brick' ||
+        chunk.category === 'building_ochre' ||
+        chunk.category === 'building_sage' ||
         chunk.category === 'roof_tile' ||
         chunk.category === 'roof_slate' ||
         chunk.category === 'balcony' ||
         chunk.category === 'fence';
+      const isWater = chunk.category === 'water';
+      const isBridge = chunk.category === 'bridge_concrete';
       const isTree =
         chunk.category === 'trunk' ||
         chunk.category === 'foliage_deciduous' ||
@@ -276,8 +282,8 @@ export const Track3DPreview: React.FC<Track3DPreviewProps> = ({
             map: mappedTex,
             alphaTest: chunk.alphaTest ? 0.42 : 0,
             side: chunk.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
-            roughness: isTerrain ? 0.96 : isRoad ? 0.80 : isMetallic ? 0.45 : isTree ? 0.90 : 0.84,
-            metalness: isMetallic ? 0.5 : 0.03,
+            roughness: isWater ? 0.16 : isTerrain ? 0.96 : isRoad ? 0.80 : isMetallic ? 0.45 : isTree ? 0.90 : 0.84,
+            metalness: isWater ? 0.28 : isMetallic ? 0.5 : 0.03,
             polygonOffset: isRoad || chunk.category === 'gravel' || chunk.category === 'asphalt_edge' || chunk.category === 'markings',
             polygonOffsetFactor:
               chunk.category === 'markings'
@@ -298,6 +304,7 @@ export const Track3DPreview: React.FC<Track3DPreviewProps> = ({
         (isBuilding ||
           isTree ||
           isMetallic ||
+          isBridge ||
           chunk.category === 'barrier' ||
           chunk.category === 'post' ||
           chunk.category === 'chevron' ||

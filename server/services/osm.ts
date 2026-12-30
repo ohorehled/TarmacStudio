@@ -25,6 +25,7 @@ export interface OsmRoad {
   surface: 'asphalt' | 'gravel' | 'cobblestone' | 'dirt';
   oneway: boolean;
   isBridge: boolean;
+  layer?: number;
   hasSidewalk: boolean;
 }
 
@@ -36,6 +37,14 @@ export interface OsmBuilding {
   roofShape: 'flat' | 'gabled';
   buildingType: string;
   color?: string;
+  roofColor?: string;
+}
+
+export interface OsmWaterway {
+  id: number;
+  points: LatLng[];
+  kind: 'river' | 'stream' | 'canal';
+  widthMeters: number;
 }
 
 export interface OsmTree {
@@ -74,6 +83,7 @@ export interface OsmMapData {
   landuses: OsmLanduse[];
   barriers: OsmBarrier[];
   waters: OsmWater[];
+  waterways?: OsmWaterway[];
 }
 
 interface OverpassElement {
@@ -249,7 +259,7 @@ export async function fetchOsmData(
   const bStr = `${bounds.south.toFixed(5)},${bounds.west.toFixed(5)},${bounds.north.toFixed(5)},${bounds.east.toFixed(5)}`;
   const keyHash = crypto
     .createHash('sha1')
-    .update(`${bStr}|b=${includeBuildings}|t=${includeTrees}|v3`)
+    .update(`${bStr}|b=${includeBuildings}|t=${includeTrees}|v4`)
     .digest('hex');
   const cacheFile = path.join(cacheDir, `${keyHash}.json`);
 
@@ -268,6 +278,7 @@ export async function fetchOsmData(
       `way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|track|raceway|road|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"](${bStr});`,
       `way["landuse"~"^(meadow|farmland|grass|residential|industrial|orchard|vineyard|forest)$"](${bStr});`,
       `way["barrier"~"^(fence|wall|hedge|retaining_wall)$"](${bStr});`,
+      `way["waterway"~"^(river|stream|canal)$"](${bStr});`,
     ];
     if (includeBuildings) {
       parts.push(`way["building"](${bStr});`);
@@ -322,6 +333,7 @@ export async function fetchOsmData(
   const landuses: OsmLanduse[] = [];
   const barriers: OsmBarrier[] = [];
   const waters: OsmWater[] = [];
+  const waterways: OsmWaterway[] = [];
 
   for (const el of rawJson.elements) {
     const tags = el.tags ?? {};
@@ -340,6 +352,9 @@ export async function fetchOsmData(
       const sidewalkTag = (tags.sidewalk || '').toLowerCase();
       const hasSidewalk =
         sidewalkTag === 'both' || sidewalkTag === 'left' || sidewalkTag === 'right' || sidewalkTag === 'yes';
+      const bridgeTag = (tags.bridge || '').toLowerCase();
+      const isBridge = (bridgeTag.length > 0 && bridgeTag !== 'no') || tags.man_made === 'bridge';
+      const parsedLayer = tags.layer ? parseInt(tags.layer, 10) : 0;
 
       roads.push({
         id: el.id,
@@ -350,7 +365,8 @@ export async function fetchOsmData(
         widthMeters: parseWidth(tags, hw),
         surface: parseSurface(tags, hw),
         oneway: tags.oneway === 'yes' || tags.oneway === '1',
-        isBridge: tags.bridge === 'yes' || tags.bridge === 'viaduct',
+        isBridge,
+        layer: Number.isNaN(parsedLayer) ? 0 : parsedLayer,
         hasSidewalk,
       });
     } else if (tags.building && geom.length >= 4) {
@@ -364,7 +380,18 @@ export async function fetchOsmData(
         roofShape: roofTag === 'flat' || dims.levels >= 5 || tags.building === 'industrial' || tags.building === 'warehouse' ? 'flat' : 'gabled',
         buildingType: (tags.building || 'yes').toLowerCase(),
         color: tags['building:colour'],
+        roofColor: tags['roof:colour'],
       });
+    } else if (tags.waterway && geom.length >= 2) {
+      const ww = tags.waterway.toLowerCase();
+      if (ww === 'river' || ww === 'stream' || ww === 'canal') {
+        let wM = ww === 'river' ? 14 : ww === 'canal' ? 9 : 4.2;
+        if (tags.width) {
+          const parsedW = parseFloat(tags.width.replace(',', '.'));
+          if (!Number.isNaN(parsedW) && parsedW >= 1.5 && parsedW <= 120) wM = parsedW;
+        }
+        waterways.push({ id: el.id, points: geom, kind: ww, widthMeters: wM });
+      }
     } else if (tags.barrier && geom.length >= 2) {
       const bk = tags.barrier.toLowerCase();
       barriers.push({
@@ -386,8 +413,9 @@ export async function fetchOsmData(
     }
   }
 
+  const bridgeCount = roads.filter((r) => r.isBridge).length;
   onLog?.(
-    `OSM načteno: ${roads.length} silnic, ${buildings.length} budov, ${forests.length} lesů, ${landuses.length} ploch krajiny, ${barriers.length} plotů.`
+    `OSM načteno: ${roads.length} silnic (${bridgeCount} mostů), ${buildings.length} budov, ${forests.length} lesů, ${waterways.length} vodních toků, ${waters.length} vodních ploch.`
   );
-  return { roads, buildings, trees, forests, landuses, barriers, waters };
+  return { roads, buildings, trees, forests, landuses, barriers, waters, waterways };
 }

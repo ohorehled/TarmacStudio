@@ -52,15 +52,28 @@ async function runSelfTest() {
       },
       {
         id: 2,
-        highway: 'track',
-        widthMeters: 4.0,
-        surface: 'gravel',
+        highway: 'residential',
+        widthMeters: 4.8,
+        surface: 'asphalt',
         oneway: false,
         isBridge: false,
         hasSidewalk: false,
         points: [
           { lat: 49.403, lon: 17.893 },
           { lat: 49.4025, lon: 17.897 },
+        ],
+      },
+      {
+        id: 3,
+        highway: 'unclassified',
+        widthMeters: 5.8,
+        surface: 'asphalt',
+        oneway: false,
+        isBridge: true,
+        hasSidewalk: false,
+        points: [
+          { lat: 49.4046, lon: 17.8922 },
+          { lat: 49.4054, lon: 17.8934 },
         ],
       },
     ],
@@ -71,12 +84,28 @@ async function runSelfTest() {
         levels: 3,
         roofShape: 'gabled',
         buildingType: 'house',
+        color: 'yellow',
         footprint: [
           { lat: 49.4042, lon: 17.8945 },
           { lat: 49.4042, lon: 17.8948 },
           { lat: 49.4044, lon: 17.8948 },
           { lat: 49.4044, lon: 17.8945 },
           { lat: 49.4042, lon: 17.8945 },
+        ],
+      },
+      {
+        id: 101,
+        heightMeters: 14.0,
+        levels: 4,
+        roofShape: 'gabled',
+        buildingType: 'church',
+        color: 'white',
+        footprint: [
+          { lat: 49.4020, lon: 17.8950 },
+          { lat: 49.4020, lon: 17.8954 },
+          { lat: 49.4023, lon: 17.8954 },
+          { lat: 49.4023, lon: 17.8950 },
+          { lat: 49.4020, lon: 17.8950 },
         ],
       },
     ],
@@ -106,15 +135,45 @@ async function runSelfTest() {
         ],
       },
     ],
-    waters: [],
+    waters: [
+      {
+        id: 400,
+        polygon: [
+          { lat: 49.4012, lon: 17.8965 },
+          { lat: 49.4012, lon: 17.8978 },
+          { lat: 49.4019, lon: 17.8978 },
+          { lat: 49.4019, lon: 17.8965 },
+        ],
+      },
+    ],
+    waterways: [
+      {
+        id: 401,
+        kind: 'river',
+        widthMeters: 12,
+        points: [
+          { lat: 49.4060, lon: 17.8905 },
+          { lat: 49.4050, lon: 17.8926 },
+          { lat: 49.4040, lon: 17.8950 },
+        ],
+      },
+    ],
   };
 
+  // Mock elevation with realistic ~5-8% rolling hills PLUS a steep -9.5m bare-earth LiDAR river chasm right under the bridge at (49.4050, 17.8926)!
+  const baselineHill = (lat: number, lon: number) =>
+    Math.sin((lat - 49.40) * 600) * 10 + Math.cos((lon - 17.888) * 450) * 8;
+  const riverChasmDrop = (lat: number, lon: number) => {
+    const dLat = (lat - 49.4050) * 111320;
+    const dLon = (lon - 17.8926) * 72500;
+    const distRiver = Math.hypot(dLat, dLon);
+    return distRiver < 28 ? -9.5 * Math.exp(-(distRiver * distRiver) / (13 * 13)) : 0;
+  };
   const mockElevation = {
     sourceLabel: 'ČÚZK DMR 5G (Mock)',
-    sampleRaw: (lat: number, lon: number) =>
-      420 + Math.sin((lat - 49.40) * 600) * 35 + Math.cos((lon - 17.888) * 450) * 28,
+    sampleRaw: (lat: number, lon: number) => 420 + baselineHill(lat, lon) + riverChasmDrop(lat, lon),
     sampleRelative: (lat: number, lon: number, exag = 1) =>
-      (Math.sin((lat - 49.40) * 600) * 35 + Math.cos((lon - 17.888) * 450) * 28) * exag,
+      (baselineHill(lat, lon) + riverChasmDrop(lat, lon)) * exag,
     getBaseElevation: () => 420,
   } as unknown as ElevationProvider;
 
@@ -183,6 +242,44 @@ async function runSelfTest() {
     throw new Error(`Terrain clipped above road in ${clippedCount} triangles!`);
   }
   console.log('Verified: 0 roadside obstacles & 0 terrain-over-road clipping triangles!');
+
+  // Verify 3D Bridge structures, Water surfaces & Bridge Chasm Elimination!
+  const nodeNames = built.kn5Scene.rootNode.children.map((n) => n.name);
+  if (!nodeNames.some((n) => n.startsWith('BRIDGE_DECK')) || !nodeNames.some((n) => n.startsWith('1WALL_BRIDGE'))) {
+    throw new Error('Expected 3D bridge deck & parapet meshes to be generated over bridge/river crossing!');
+  }
+  if (!nodeNames.some((n) => n.startsWith('WATER_SURFACE'))) {
+    throw new Error('Expected 3D WATER_SURFACE mesh to be generated for river/pond!');
+  }
+  // Check bridge span stays smooth across the -9.5m river chasm (max grade < 14% even over a -9.5m drop!)
+  let maxGradeStep = 0;
+  for (let i = 1; i < built.spine3D.length; i++) {
+    const a = built.spine3D[i - 1], b = built.spine3D[i];
+    const run = Math.hypot(b.x - a.x, b.z - a.z) || 1;
+    const grade = Math.abs((b.y - a.y) / run);
+    if (grade > maxGradeStep) maxGradeStep = grade;
+  }
+  if (maxGradeStep > 0.14) {
+    throw new Error(`Bridge chasm was not flattened! Max road grade=${(maxGradeStep * 100).toFixed(1)}%`);
+  }
+
+  // Verify seamless village junction snapping: side street #2 must join right up to 1ROAD_MAIN (< 0.6m from edge!)
+  const sideRoads = built.roads2D.filter((r) => !r.isMainRoute);
+  let minJoinDist = Infinity;
+  for (const sr of sideRoads) {
+    for (const ep of [sr.points[0], sr.points[sr.points.length - 1]]) {
+      for (const sp of built.spine3D) {
+        const d = Math.hypot(ep.x - sp.x, ep.z - sp.z);
+        if (d < minJoinDist) minJoinDist = d;
+      }
+    }
+  }
+  if (minJoinDist > built.mainRouteHalfWidth + 0.5) {
+    throw new Error(`Village side road stopped too far from 1ROAD_MAIN (minDist=${minJoinDist.toFixed(2)}m)!`);
+  }
+  console.log(
+    `Verified v0.3.0: 3D bridges (max grade ${(maxGradeStep * 100).toFixed(1)}%), seamless village junction (join dist ${minJoinDist.toFixed(2)}m vs halfW ${built.mainRouteHalfWidth.toFixed(2)}m), 3D rivers & ponds!`
+  );
 
   const outZip = path.resolve(process.cwd(), 'output', '_selftest_v3.zip');
   const zipBytes = await packageAssettoCorsaZip('selftest_v3', req, built, kn5Buf, null, outZip);
