@@ -3,7 +3,7 @@
 Desktopová aplikace pro Windows (Electron + Node.js + Three.js), která převádí reálné mapy z celého světa na hratelné tratě pro **Assetto Corsa** — s **1-klik instalací přímo do hry**, **Knihovnou mých tratí**, vestavěným binárním `.kn5` kompilátorem a bez potřeby Blenderu, `ksEditoru` či placených API klíčů.
 
 ## Hlavní funkce
-- **Desktop aplikace s Motorsport Telemetry rozhraním** — vlastní bezrámečkové okno, uvítací splash screen, vestavěný lokální engine (bez nutnosti spouštět terminál) a vlastní Windows NSIS instalátor (`TarmacStudio-Setup-0.1.0.exe`).
+- **Desktop aplikace s Motorsport Telemetry rozhraním** — vlastní bezrámečkové okno, uvítací splash screen, vestavěný lokální engine (bez nutnosti spouštět terminál), automatické aktualizace (`electron-updater`) a Windows NSIS instalátor (`TarmacStudio-Setup-0.2.0.exe`).
 - **1-Klik instalace do Assetto Corsa & Content Manager** — automaticky detekuje instalační složku Assetto Corsa ze Steam knihoven, rozbalí trať přímo do `content\tracks\<slug>`, zobrazuje stav instalace a umí rovnou spustit Content Manager.
 - **Knihovna mých tratí** — přehled všech vygenerovaných tratí s náhledy, filtry (Rally / Okruh / Free Roam / Nainstalováno v AC), 1-klik instalací/odinstalací a exportem `.zip`.
 - **3 režimy tratí**:
@@ -15,6 +15,12 @@ Desktopová aplikace pro Windows (Electron + Node.js + Three.js), která převá
   - Mimo ČR automaticky přepíná na globální **AWS Mapzen Terrarium DEM** a **Esri World Imagery**.
   - Metrické vyhlazení silnice + matematická garance nulového prorůstání terénu a GrassFX do vozovky.
 - **Přímá binární kompilace `.kn5` (v5) & `ai/fast_lane.ai` (v7)** s vestavěnými CC0 PBR texturami (Poly Haven), 3D budovami se sedlovými střechami a balkony, botanickými stromy (`ksTree`) a CSP konfigurací (`GrassFX`, `RainFX`, noční světla).
+
+## Stažení a instalace (Windows)
+
+1. Otevři stránku s vydáními: **https://github.com/ohorehled/TarmacStudio/releases/latest**
+2. Stáhni **`TarmacStudio-Setup-X.Y.Z.exe`** a spusť instalátor (při prvním spuštění ve Windows SmartScreen klikni *Další informace → Přesto spustit*).
+3. Aplikace sama detekuje tvoji složku Assetto Corsa a při každém dalším vydání ti přímo uvnitř nabídne **automatickou aktualizaci 1 klikem**.
 
 ## Spuštění ze zdrojových kódů
 
@@ -31,7 +37,7 @@ npm run electron:start
 npm run dist:win
 ```
 
-Výsledný instalátor najdeš ve složce `release/TarmacStudio-Setup-0.1.0.exe` (a rozbalenou portable verzi v `release/win-unpacked/TarmacStudio.exe`).
+Výsledný instalátor najdeš ve složce `release/TarmacStudio-Setup-0.2.0.exe` (a rozbalenou portable verzi v `release/win-unpacked/TarmacStudio.exe`).
 
 ### Další příkazy
 - `npm run dev:electron` — vývojový režim (Vite HMR + Electron)

@@ -1,4 +1,4 @@
-import type { DesktopSettings } from '../shared/types';
+import type { DesktopSettings, UpdateStatus } from '../shared/types';
 
 export interface TarmacDesktopApi {
   isDesktop: true;
@@ -14,6 +14,12 @@ export interface TarmacDesktopApi {
   openTracksFolder: () => Promise<boolean>;
   openAcTracksFolder: () => Promise<boolean>;
   launchContentManager: () => Promise<{ launched: boolean; target?: string; error?: string }>;
+  openReleasesPage: () => Promise<boolean>;
+  getUpdateStatus: () => Promise<UpdateStatus>;
+  checkForUpdates: () => Promise<UpdateStatus>;
+  downloadUpdate: () => Promise<UpdateStatus>;
+  installUpdateNow: () => Promise<boolean>;
+  onUpdateStatus: (cb: (status: UpdateStatus) => void) => () => void;
 }
 
 declare global {

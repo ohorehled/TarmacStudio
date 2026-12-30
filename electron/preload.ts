@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { DesktopSettings } from '../shared/types.js';
+import type { DesktopSettings, UpdateStatus } from '../shared/types.js';
 
 export interface TarmacDesktopBridge {
   isDesktop: true;
@@ -15,6 +15,12 @@ export interface TarmacDesktopBridge {
   openTracksFolder: () => Promise<boolean>;
   openAcTracksFolder: () => Promise<boolean>;
   launchContentManager: () => Promise<{ launched: boolean; target?: string; error?: string }>;
+  openReleasesPage: () => Promise<boolean>;
+  getUpdateStatus: () => Promise<UpdateStatus>;
+  checkForUpdates: () => Promise<UpdateStatus>;
+  downloadUpdate: () => Promise<UpdateStatus>;
+  installUpdateNow: () => Promise<boolean>;
+  onUpdateStatus: (cb: (status: UpdateStatus) => void) => () => void;
 }
 
 const bridge: TarmacDesktopBridge = {
@@ -35,6 +41,16 @@ const bridge: TarmacDesktopBridge = {
   openTracksFolder: () => ipcRenderer.invoke('shell:open-tracks-folder'),
   openAcTracksFolder: () => ipcRenderer.invoke('shell:open-ac-tracks-folder'),
   launchContentManager: () => ipcRenderer.invoke('shell:launch-content-manager'),
+  openReleasesPage: () => ipcRenderer.invoke('shell:open-releases'),
+  getUpdateStatus: () => ipcRenderer.invoke('updater:get-status'),
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  downloadUpdate: () => ipcRenderer.invoke('updater:download'),
+  installUpdateNow: () => ipcRenderer.invoke('updater:install-now'),
+  onUpdateStatus: (cb) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: UpdateStatus) => cb(status);
+    ipcRenderer.on('updater:status', handler);
+    return () => ipcRenderer.removeListener('updater:status', handler);
+  },
 };
 
 contextBridge.exposeInMainWorld('tarmacDesktop', bridge);

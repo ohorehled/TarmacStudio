@@ -37,6 +37,7 @@ import {
   TrackOptions,
   TrackPreviewData,
   TrackStyle,
+  UpdateStatus,
 } from '../shared/types';
 import {
   estimateArea,
@@ -56,6 +57,7 @@ import { Track3DPreview } from './components/Track3DPreview';
 import { BrandLogo } from './components/BrandLogo';
 import { MyTracksView } from './components/MyTracksView';
 import { AcSettingsModal } from './components/AcSettingsModal';
+import { UpdateBanner } from './components/UpdateBanner';
 
 function computeBoundsFromPoints(pts: LatLng[], padMeters = 180): BoundingBox | null {
   if (pts.length === 0) return null;
@@ -97,6 +99,8 @@ export default function App() {
   const [showPresetsMenu, setShowPresetsMenu] = useState(false);
   const [installingSlug, setInstallingSlug] = useState<string | null>(null);
   const [installBanner, setInstallBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
   // Map selection state
   const [freeBounds, setFreeBounds] = useState<BoundingBox | null>(null);
@@ -160,12 +164,23 @@ export default function App() {
     }
   }, []);
 
-  // Load saved tracks & AC settings on mount + listen to maximize state in Electron
+  // Load saved tracks & AC settings on mount + listen to maximize state & auto-updater in Electron
   useEffect(() => {
     void refreshLibrary();
     if (!desktop) return;
     desktop.isMaximized().then(setIsMaximized).catch(() => {});
-    return desktop.onMaximizedChanged(setIsMaximized);
+    desktop.getUpdateStatus().then(setUpdateStatus).catch(() => {});
+    const unsubMax = desktop.onMaximizedChanged(setIsMaximized);
+    const unsubUpd = desktop.onUpdateStatus((status) => {
+      setUpdateStatus(status);
+      if (status.state === 'available' || status.state === 'downloaded') {
+        setUpdateBannerDismissed(false);
+      }
+    });
+    return () => {
+      unsubMax();
+      unsubUpd();
+    };
   }, [desktop, refreshLibrary]);
 
   // Auto-snap waypoints whenever they change in Rally or Circuit mode
@@ -542,6 +557,17 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {/* Auto-Update Notification Strip (appears only when an update is available/downloading/ready) */}
+      {desktop && (
+        <UpdateBanner
+          status={updateStatus}
+          dismissed={updateBannerDismissed}
+          onDismiss={() => setUpdateBannerDismissed(true)}
+          onDownload={() => void desktop.downloadUpdate()}
+          onInstallNow={() => void desktop.installUpdateNow()}
+        />
+      )}
 
       {/* BODY */}
       <div className="flex-1 flex min-h-0">
@@ -1061,6 +1087,7 @@ export default function App() {
       {showSettingsModal && (
         <AcSettingsModal
           settings={desktopSettings}
+          updateStatus={updateStatus}
           onClose={() => setShowSettingsModal(false)}
           onUpdated={(next) => {
             setDesktopSettings(next);

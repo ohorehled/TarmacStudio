@@ -7,19 +7,25 @@ import {
   Settings2,
   AlertTriangle,
   X,
+  RefreshCw,
+  ArrowDownToLine,
+  RotateCw,
+  ExternalLink,
 } from 'lucide-react';
-import { DesktopSettings } from '../../shared/types';
+import { DesktopSettings, UpdateStatus } from '../../shared/types';
 import { saveDesktopSettings } from '../api';
 import { getDesktopApi } from '../desktop';
 
 interface AcSettingsModalProps {
   settings: DesktopSettings | null;
+  updateStatus: UpdateStatus | null;
   onClose: () => void;
   onUpdated: (next: DesktopSettings) => void;
 }
 
 export const AcSettingsModal: React.FC<AcSettingsModalProps> = ({
   settings,
+  updateStatus,
   onClose,
   onUpdated,
 }) => {
@@ -216,6 +222,64 @@ export const AcSettingsModal: React.FC<AcSettingsModalProps> = ({
               )}
             </div>
           )}
+
+          {/* Auto-Updater & Version Block */}
+          <div className="px-3 py-2.5 bg-[#0B0D13] border border-[#1E2330] rounded-md space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-[#E8ECF2]">
+                  TarmacStudio <span className="font-mono text-[#FF4D1A]">v{updateStatus?.currentVersion || '0.2.0'}</span>
+                </div>
+                <div className="text-[11px] text-[#8A93A5] mt-0.5">
+                  {updateStatus?.message || 'Automatické aktualizace jsou napojené na GitHub Releases.'}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {desktop && updateStatus?.state === 'available' && (
+                  <button
+                    type="button"
+                    onClick={() => void desktop.downloadUpdate()}
+                    className="px-2.5 py-1.5 bg-[#FF4D1A] hover:bg-[#FF6233] text-white rounded text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <ArrowDownToLine className="w-3 h-3" />
+                    Stáhnout v{updateStatus.availableVersion}
+                  </button>
+                )}
+                {desktop && updateStatus?.state === 'downloaded' && (
+                  <button
+                    type="button"
+                    onClick={() => void desktop.installUpdateNow()}
+                    className="px-2.5 py-1.5 bg-[#16C784] hover:bg-[#19DC92] text-[#05140D] rounded text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCw className="w-3 h-3" />
+                    Instalovat teď
+                  </button>
+                )}
+                {desktop && updateStatus?.state !== 'downloading' && (
+                  <button
+                    type="button"
+                    disabled={updateStatus?.state === 'checking'}
+                    onClick={() => void desktop.checkForUpdates()}
+                    className="px-2.5 py-1.5 bg-[#171B24] hover:bg-[#222836] border border-[#2C3344] text-[#E8ECF2] rounded text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${updateStatus?.state === 'checking' ? 'animate-spin text-[#FF4D1A]' : ''}`} />
+                    Zkontrolovat
+                  </button>
+                )}
+                {desktop && (
+                  <button
+                    type="button"
+                    onClick={() => void desktop.openReleasesPage()}
+                    title="Otevřít GitHub Releases"
+                    className="p-1.5 bg-[#171B24] hover:bg-[#222836] border border-[#2C3344] text-[#8A93A5] hover:text-white rounded cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
 
           {error && (
             <div className="px-3 py-2 bg-[#E11D48]/12 border border-[#E11D48]/40 rounded-md text-xs text-[#FDA4AF]">

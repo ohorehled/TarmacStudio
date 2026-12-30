@@ -19,7 +19,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({ compact = false }) => {
         </span>
         {!compact && (
           <span className="text-[10px] font-mono text-[#6E788B] border-l border-[#232836] pl-1.5 hidden md:inline">
-            AC KN5
+            v0.2.0
           </span>
         )}
       </div>

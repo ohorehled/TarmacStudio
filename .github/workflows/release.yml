@@ -1,0 +1,60 @@
+name: Build & Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if installer already uploaded for this tag
+        id: check_release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $assets = gh release view $env:GITHUB_REF_NAME --json assets --jq '.assets[].name' 2>$null
+            if ($assets -match '\.exe$') {
+              echo "skip=true" >> $env:GITHUB_OUTPUT
+              Write-Host "Installer already published for $env:GITHUB_REF_NAME — skipping duplicate build."
+              exit 0
+            }
+          }
+          echo "skip=false" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Node.js
+        if: steps.check_release.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.check_release.outputs.skip != 'true'
+        run: npm ci
+
+      - name: Typecheck & KN5 self-test
+        if: steps.check_release.outputs.skip != 'true'
+        run: |
+          npm run typecheck
+          npm run test:kn5
+
+      - name: Build web & Electron bundle
+        if: steps.check_release.outputs.skip != 'true'
+        run: npm run build
+
+      - name: Package Windows NSIS installer & publish to GitHub Releases
+        if: steps.check_release.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win --publish always

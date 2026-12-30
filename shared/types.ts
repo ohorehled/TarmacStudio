@@ -193,3 +193,23 @@ export interface DesktopSettings {
   contentManagerPath: string | null;
   tracksOutputDir: string;
 }
+
+export type UpdateStateKind =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error';
+
+export interface UpdateStatus {
+  state: UpdateStateKind;
+  currentVersion: string;
+  availableVersion?: string;
+  percent?: number;
+  bytesPerSecond?: number;
+  transferred?: number;
+  total?: number;
+  message?: string;
+}

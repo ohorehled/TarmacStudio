@@ -38,7 +38,7 @@ export function createApiApp(): express.Express {
     res.json({
       ok: true,
       app: 'TarmacStudio',
-      version: '0.1.0',
+      version: '0.2.0',
       desktop: Boolean(process.env.TARMAC_EMBEDDED_SERVER),
     });
   });
