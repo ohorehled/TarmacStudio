@@ -2,9 +2,11 @@ import React from 'react';
 
 interface BrandLogoProps {
   compact?: boolean;
+  version?: string;
 }
 
-export const BrandLogo: React.FC<BrandLogoProps> = ({ compact = false }) => {
+export const BrandLogo: React.FC<BrandLogoProps> = ({ compact = false, version }) => {
+  const displayVersion = version || __APP_VERSION__;
   return (
     <div className="flex items-center gap-2.5 select-none">
       <img
@@ -19,7 +21,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({ compact = false }) => {
         </span>
         {!compact && (
           <span className="text-[10px] font-mono text-[#6E788B] border-l border-[#232836] pl-1.5 hidden md:inline">
-            v0.3.0
+            v{displayVersion}
           </span>
         )}
       </div>

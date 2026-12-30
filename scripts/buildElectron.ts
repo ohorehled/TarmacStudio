@@ -35,9 +35,17 @@ async function buildElectron() {
     }),
   ]);
 
-  await fs.copyFile(
+  const pkg = JSON.parse(
+    await fs.readFile(path.resolve(process.cwd(), 'package.json'), 'utf8')
+  ) as { version: string };
+  const splashSrc = await fs.readFile(
     path.resolve(process.cwd(), 'electron', 'splash.html'),
-    path.join(outDir, 'splash.html')
+    'utf8'
+  );
+  await fs.writeFile(
+    path.join(outDir, 'splash.html'),
+    splashSrc.replaceAll('__APP_VERSION__', pkg.version),
+    'utf8'
   );
 
   console.log('Electron bundle built cleanly into dist-electron/ (main.cjs, preload.cjs, splash.html)');

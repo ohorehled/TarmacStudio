@@ -400,7 +400,7 @@ export default function App() {
       {/* CUSTOM DESKTOP TITLEBAR (Frameless Electron drag bar + main workspace tabs) */}
       <header className="h-11 shrink-0 border-b border-[#232836] ts-carbon-bar flex items-center justify-between gap-3 pl-3.5 pr-0 relative z-[1600] ts-drag-region">
         <div className="flex items-center gap-4 ts-no-drag">
-          <BrandLogo />
+          <BrandLogo version={updateStatus?.currentVersion} />
 
           {/* Primary Workstation Views */}
           <nav className="flex items-center bg-[#08090C] border border-[#232836] rounded-md p-0.5">
