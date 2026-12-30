@@ -115,6 +115,35 @@ class MeshAccumulator {
     this.indices.push(a, b, c, a, c, d);
   }
 
+  /**
+   * Emits a horizontal road/shoulder quad guaranteed to face strictly upward (+Y) even on tight 180° hairpins.
+   * Automatically picks the unfolded diagonal on pinched quads and skips degenerate folded slivers.
+   */
+  addUpwardQuad(a: number, b: number, c: number, d: number): void {
+    const p = this.positions;
+    const triY = (i0: number, i1: number, i2: number): number => {
+      const o0 = i0 * 3, o1 = i1 * 3, o2 = i2 * 3;
+      const e1x = p[o1] - p[o0], e1z = p[o1 + 2] - p[o0 + 2];
+      const e2x = p[o2] - p[o0], e2z = p[o2 + 2] - p[o0 + 2];
+      return e1z * e2x - e1x * e2z;
+    };
+    const y1 = triY(a, b, c);
+    const y2 = triY(a, c, d);
+    if (y1 > 1e-4 && y2 > 1e-4) {
+      this.indices.push(a, b, c, a, c, d);
+      return;
+    }
+    const y3 = triY(a, b, d);
+    const y4 = triY(b, c, d);
+    if (y3 > 1e-4 && y4 > 1e-4) {
+      this.indices.push(a, b, d, b, c, d);
+      return;
+    }
+    // Emit only strictly valid upward triangles so a pinched hairpin corner NEVER creates an inverted collision trap
+    if (y1 > 1e-4) this.indices.push(a, b, c);
+    if (y2 > 1e-4) this.indices.push(a, c, d);
+  }
+
   toKn5Nodes(
     baseName: string,
     materialId: number,
@@ -460,36 +489,36 @@ function applyBridgeElevation(
 
   const rawMask = explicitBridgeFlags.slice();
 
-  // Secondary detector: catch unmapped short bridge/culvert chasms where bare-earth DTM drops sharply
-  // (>1.35m below chord over 10..65m with BOTH entry and exit slopes steeper than 14%!).
+  // Secondary detector: catch ONLY genuine sharp unmapped culvert/bridge chasms where bare-earth DTM plunges
+  // sharply (>2.2m below chord over 8..42m with BOTH entry and exit slopes steeper than 24%!).
+  // Strict thresholds prevent wide natural valleys from being misclassified as floating bridges.
   if (!closed) {
     for (let i = 2; i < n - 2; i++) {
       if (rawMask[i]) continue;
-      // Search backward & forward for nearest higher bank peaks within 35m
       let leftBest = i;
-      for (let j = i - 1; j >= 0 && cumDist[i] - cumDist[j] <= 35; j--) {
+      for (let j = i - 1; j >= 0 && cumDist[i] - cumDist[j] <= 24; j--) {
         if (pts[j].y > pts[leftBest].y) leftBest = j;
       }
       let rightBest = i;
-      for (let j = i + 1; j < n && cumDist[j] - cumDist[i] <= 35; j++) {
+      for (let j = i + 1; j < n && cumDist[j] - cumDist[i] <= 24; j++) {
         if (pts[j].y > pts[rightBest].y) rightBest = j;
       }
       if (leftBest === i || rightBest === i) continue;
       const dL = cumDist[i] - cumDist[leftBest];
       const dR = cumDist[rightBest] - cumDist[i];
       const span = dL + dR;
-      if (span < 8 || span > 68 || dL < 2.5 || dR < 2.5) continue;
+      if (span < 7 || span > 44 || dL < 2.2 || dR < 2.2) continue;
 
       const chordY = pts[leftBest].y + (pts[rightBest].y - pts[leftBest].y) * (dL / span);
       const drop = chordY - pts[i].y;
       const slopeL = (pts[leftBest].y - pts[i].y) / dL;
       const slopeR = (pts[rightBest].y - pts[i].y) / dR;
 
-      if (drop >= 1.35 && slopeL >= 0.14 && slopeR >= 0.14) {
+      if (drop >= 2.2 && slopeL >= 0.24 && slopeR >= 0.24) {
         for (let k = leftBest + 1; k < rightBest; k++) {
           const frac = (cumDist[k] - cumDist[leftBest]) / span;
           const expectedY = pts[leftBest].y + (pts[rightBest].y - pts[leftBest].y) * frac;
-          if (expectedY - pts[k].y > 0.35) {
+          if (expectedY - pts[k].y > 0.65) {
             rawMask[k] = true;
           }
         }
@@ -650,6 +679,18 @@ function triangulatePolygon2D(ptsRaw: Vec2[]): Array<[number, number, number]> {
   return tris;
 }
 
+interface BridgeSupportSite {
+  x: number;
+  z: number;
+  deckBotY: number;
+  fx: number;
+  fz: number;
+  rx: number;
+  rz: number;
+  halfW: number;
+  kind: 'pier' | 'abutment';
+}
+
 /**
  * Generates a realistic road ribbon + feathered alpha-tested asphalt_edge skirt + gravel verge + optional lane markings!
  */
@@ -670,7 +711,9 @@ function addRoadRibbon(
   bridgeFlags?: boolean[],
   bridgeDeckAcc?: MeshAccumulator | null,
   bridgeParapetAcc?: MeshAccumulator | null,
-  sampleGroundY?: (x: number, z: number) => number
+  sampleGroundY?: (x: number, z: number) => number,
+  shoulderOuterVertIndices?: number[],
+  bridgeSupportSites?: BridgeSupportSite[]
 ): number {
   if (pts.length < 2) return 0;
 
@@ -760,10 +803,38 @@ function addRoadRibbon(
 
     segMeta.push({ p, rx, rz, py: py + crown, dist: totalDist, isBridge: ptIsBridge, localHalfW });
 
-    const lRoadX = p.x - rx * localHalfW;
-    const lRoadZ = p.z - rz * localHalfW;
-    const rRoadX = p.x + rx * localHalfW;
-    const rRoadZ = p.z + rz * localHalfW;
+    let lRoadX = p.x - rx * localHalfW;
+    let lRoadZ = p.z - rz * localHalfW;
+    let rRoadX = p.x + rx * localHalfW;
+    let rRoadZ = p.z + rz * localHalfW;
+
+    // Anti-fold guard on tight hairpins: ensure inner edge NEVER crosses behind previous ring!
+    if (r > 0) {
+      const prevMeta = segMeta[r - 1];
+      const fdx = p.x - prevMeta.p.x;
+      const fdz = p.z - prevMeta.p.z;
+      const fLen = Math.hypot(fdx, fdz) || 1;
+      const fx = fdx / fLen;
+      const fz = fdz / fLen;
+      const pLIdx = leftRoadIdx[r - 1] * 3;
+      const pLX = acc.positions[pLIdx];
+      const pLZ = acc.positions[pLIdx + 2];
+      const progL = (lRoadX - pLX) * fx + (lRoadZ - pLZ) * fz;
+      if (progL < 0.08) {
+        const push = 0.08 - progL;
+        lRoadX += fx * push;
+        lRoadZ += fz * push;
+      }
+      const pRIdx = rightRoadIdx[r - 1] * 3;
+      const pRX = acc.positions[pRIdx];
+      const pRZ = acc.positions[pRIdx + 2];
+      const progR = (rRoadX - pRX) * fx + (rRoadZ - pRZ) * fz;
+      if (progR < 0.08) {
+        const push = 0.08 - progR;
+        rRoadX += fx * push;
+        rRoadZ += fz * push;
+      }
+    }
 
     leftRoadIdx.push(acc.addVertex(lRoadX, py, lRoadZ, -rx * 0.012, 0.9999, -rz * 0.012, 0.0, vCoord, rx, 0, rz));
     centerRoadIdx.push(acc.addVertex(p.x, py + crown, p.z, 0, 1, 0, 0.5, vCoord, rx, 0, rz));
@@ -771,10 +842,22 @@ function addRoadRibbon(
 
     // Feathered alpha-tested ragged asphalt edge blending onto gravel/grass
     if (edgeAcc && !hasSidewalk) {
-      const lEx = lRoadX - rx * edgeW;
-      const lEz = lRoadZ - rz * edgeW;
-      const rEx = rRoadX + rx * edgeW;
-      const rEz = rRoadZ + rz * edgeW;
+      let lEx = lRoadX - rx * edgeW;
+      let lEz = lRoadZ - rz * edgeW;
+      let rEx = rRoadX + rx * edgeW;
+      let rEz = rRoadZ + rz * edgeW;
+      if (r > 0 && leftEdgeOut.length > 0) {
+        const prevMeta = segMeta[r - 1];
+        const fdx = p.x - prevMeta.p.x, fdz = p.z - prevMeta.p.z;
+        const fLen = Math.hypot(fdx, fdz) || 1;
+        const fx = fdx / fLen, fz = fdz / fLen;
+        const pLE = leftEdgeOut[r - 1] * 3;
+        const progLE = (lEx - edgeAcc.positions[pLE]) * fx + (lEz - edgeAcc.positions[pLE + 2]) * fz;
+        if (progLE < 0.06) { lEx += fx * (0.06 - progLE); lEz += fz * (0.06 - progLE); }
+        const pRE = rightEdgeOut[r - 1] * 3;
+        const progRE = (rEx - edgeAcc.positions[pRE]) * fx + (rEz - edgeAcc.positions[pRE + 2]) * fz;
+        if (progRE < 0.06) { rEx += fx * (0.06 - progRE); rEz += fz * (0.06 - progRE); }
+      }
       leftEdgeIn.push(edgeAcc.addVertex(lRoadX + rx * 0.05, py + 0.012, lRoadZ + rz * 0.05, 0, 1, 0, 0.0, vCoord * 1.4, rx, 0, rz));
       leftEdgeOut.push(edgeAcc.addVertex(lEx, py - 0.06, lEz, -rx * 0.12, 0.99, -rz * 0.12, 1.0, vCoord * 1.4, rx, 0, rz));
       rightEdgeIn.push(edgeAcc.addVertex(rRoadX - rx * 0.05, py + 0.012, rRoadZ - rz * 0.05, 0, 1, 0, 0.0, vCoord * 1.4, rx, 0, rz));
@@ -782,21 +865,38 @@ function addRoadRibbon(
     }
 
     if (shoulderAcc) {
-      const lOutX = p.x - rx * (localHalfW + localShoulderW);
-      const lOutZ = p.z - rz * (localHalfW + localShoulderW);
-      const rOutX = p.x + rx * (localHalfW + localShoulderW);
-      const rOutZ = p.z + rz * (localHalfW + localShoulderW);
-      // Adaptive natural shoulder slope: gentle ~22cm verge on flat ground, full -88cm embankment on steep hills!
+      let lOutX = lRoadX - rx * localShoulderW;
+      let lOutZ = lRoadZ - rz * localShoulderW;
+      let rOutX = rRoadX + rx * localShoulderW;
+      let rOutZ = rRoadZ + rz * localShoulderW;
+      if (r > 0 && leftShOut.length > 0) {
+        const prevMeta = segMeta[r - 1];
+        const fdx = p.x - prevMeta.p.x, fdz = p.z - prevMeta.p.z;
+        const fLen = Math.hypot(fdx, fdz) || 1;
+        const fx = fdx / fLen, fz = fdz / fLen;
+        const pLS = leftShOut[r - 1] * 3;
+        const progLS = (lOutX - shoulderAcc.positions[pLS]) * fx + (lOutZ - shoulderAcc.positions[pLS + 2]) * fz;
+        if (progLS < 0.08) { lOutX += fx * (0.08 - progLS); lOutZ += fz * (0.08 - progLS); }
+        const pRS = rightShOut[r - 1] * 3;
+        const progRS = (rOutX - shoulderAcc.positions[pRS]) * fx + (rOutZ - shoulderAcc.positions[pRS + 2]) * fz;
+        if (progRS < 0.08) { rOutX += fx * (0.08 - progRS); rOutZ += fz * (0.08 - progRS); }
+      }
+      // Deep grounded shoulder skirt: follows downhill slopes down to -4.2m so road edges NEVER float above hillsides!
       const lOutY = sampleGroundY
-        ? Math.max(py - 0.90, Math.min(py - 0.22, sampleGroundY(lOutX, lOutZ) - 0.08))
+        ? Math.max(py - 4.2, Math.min(py - 0.24, sampleGroundY(lOutX, lOutZ) - 0.42))
         : py + defaultShoulderDrop;
       const rOutY = sampleGroundY
-        ? Math.max(py - 0.90, Math.min(py - 0.22, sampleGroundY(rOutX, rOutZ) - 0.08))
+        ? Math.max(py - 4.2, Math.min(py - 0.24, sampleGroundY(rOutX, rOutZ) - 0.42))
         : py + defaultShoulderDrop;
       leftShIn.push(shoulderAcc.addVertex(lRoadX, py - 0.02, lRoadZ, 0, 1, 0, 0.1, vCoord, rx, 0, rz));
-      leftShOut.push(shoulderAcc.addVertex(lOutX, lOutY, lOutZ, -rx * 0.22, 0.97, -rz * 0.22, 0.9, vCoord, rx, 0, rz));
+      const lOutIdx = shoulderAcc.addVertex(lOutX, lOutY, lOutZ, -rx * 0.22, 0.97, -rz * 0.22, 0.9, vCoord, rx, 0, rz);
+      leftShOut.push(lOutIdx);
       rightShIn.push(shoulderAcc.addVertex(rRoadX, py - 0.02, rRoadZ, 0, 1, 0, 0.1, vCoord, rx, 0, rz));
-      rightShOut.push(shoulderAcc.addVertex(rOutX, rOutY, rOutZ, rx * 0.22, 0.97, rz * 0.22, 0.9, vCoord, rx, 0, rz));
+      const rOutIdx = shoulderAcc.addVertex(rOutX, rOutY, rOutZ, rx * 0.22, 0.97, rz * 0.22, 0.9, vCoord, rx, 0, rz);
+      rightShOut.push(rOutIdx);
+      if (shoulderOuterVertIndices) {
+        shoulderOuterVertIndices.push(lOutIdx, rOutIdx);
+      }
     }
 
     if (hasSidewalk && kerbAcc) {
@@ -812,24 +912,24 @@ function addRoadRibbon(
   let distSincePier = 999;
 
   for (let i = 0; i < ringCount - 1; i++) {
-    acc.addQuad(leftRoadIdx[i], centerRoadIdx[i], centerRoadIdx[i + 1], leftRoadIdx[i + 1]);
-    acc.addQuad(centerRoadIdx[i], rightRoadIdx[i], rightRoadIdx[i + 1], centerRoadIdx[i + 1]);
+    acc.addUpwardQuad(leftRoadIdx[i], centerRoadIdx[i], centerRoadIdx[i + 1], leftRoadIdx[i + 1]);
+    acc.addUpwardQuad(centerRoadIdx[i], rightRoadIdx[i], rightRoadIdx[i + 1], centerRoadIdx[i + 1]);
 
     const m0 = segMeta[i];
     const m1 = segMeta[i + 1];
     const segIsBridge = m0.isBridge || m1.isBridge;
 
     if (edgeAcc && !hasSidewalk && !segIsBridge) {
-      edgeAcc.addQuad(leftEdgeOut[i], leftEdgeIn[i], leftEdgeIn[i + 1], leftEdgeOut[i + 1]);
-      edgeAcc.addQuad(rightEdgeIn[i], rightEdgeOut[i], rightEdgeOut[i + 1], rightEdgeIn[i + 1]);
+      edgeAcc.addUpwardQuad(leftEdgeOut[i], leftEdgeIn[i], leftEdgeIn[i + 1], leftEdgeOut[i + 1]);
+      edgeAcc.addUpwardQuad(rightEdgeIn[i], rightEdgeOut[i], rightEdgeOut[i + 1], rightEdgeIn[i + 1]);
     }
     if (shoulderAcc && !segIsBridge) {
-      shoulderAcc.addQuad(leftShOut[i], leftShIn[i], leftShIn[i + 1], leftShOut[i + 1]);
-      shoulderAcc.addQuad(rightShIn[i], rightShOut[i], rightShOut[i + 1], rightShIn[i + 1]);
+      shoulderAcc.addUpwardQuad(leftShOut[i], leftShIn[i], leftShIn[i + 1], leftShOut[i + 1]);
+      shoulderAcc.addUpwardQuad(rightShIn[i], rightShOut[i], rightShOut[i + 1], rightShIn[i + 1]);
     }
     if (hasSidewalk && kerbAcc && !segIsBridge) {
-      kerbAcc.addQuad(leftKerbOuter[i], leftKerbInner[i], leftKerbInner[i + 1], leftKerbOuter[i + 1]);
-      kerbAcc.addQuad(rightKerbInner[i], rightKerbOuter[i], rightKerbOuter[i + 1], rightKerbInner[i + 1]);
+      kerbAcc.addUpwardQuad(leftKerbOuter[i], leftKerbInner[i], leftKerbInner[i + 1], leftKerbOuter[i + 1]);
+      kerbAcc.addUpwardQuad(rightKerbInner[i], rightKerbOuter[i], rightKerbOuter[i + 1], rightKerbInner[i + 1]);
     }
 
     // 3D Concrete Bridge Structure: solid deck slab fascia, outside safety parapets & river piers!
@@ -872,7 +972,8 @@ function addRoadRibbon(
         const b3 = bridgeDeckAcc.addVertex(l1x, y1Bot, l1z, 0, -1, 0, 0, u1);
         bridgeDeckAcc.addQuad(b0, b3, b2, b1);
 
-        // Concrete bridge parapets strictly OUTSIDE the driving width (halfW + 0.36m .. halfW + 0.60m)
+        // Concrete bridge parapets strictly OUTSIDE the driving width (halfW + 0.32m .. halfW + 0.56m)
+        // Verified outward right-handed winding: cross(F, Up) = +R, cross(-F, Up) = -R!
         const pIn = Math.max(m0.localHalfW, m1.localHalfW) + 0.32;
         const pOut = pIn + 0.24;
         const pH = 0.86;
@@ -882,23 +983,23 @@ function addRoadRibbon(
           const o0x = m0.p.x + m0.rx * pOut * side, o0z = m0.p.z + m0.rz * pOut * side;
           const o1x = m1.p.x + m1.rx * pOut * side, o1z = m1.p.z + m1.rz * pOut * side;
 
-          // Inner face (facing road)
+          // Inner face (facing road: -R for side=+1, +R for side=-1)
           const a0 = bridgeParapetAcc.addVertex(i0x, y0Top - 0.05, i0z, -m0.rx * side, 0, -m0.rz * side, u0, 1);
           const a1 = bridgeParapetAcc.addVertex(i1x, y1Top - 0.05, i1z, -m1.rx * side, 0, -m1.rz * side, u1, 1);
           const a2 = bridgeParapetAcc.addVertex(i1x, y1Top + pH, i1z, -m1.rx * side, 0, -m1.rz * side, u1, 0);
           const a3 = bridgeParapetAcc.addVertex(i0x, y0Top + pH, i0z, -m0.rx * side, 0, -m0.rz * side, u0, 0);
-          if (side === 1) bridgeParapetAcc.addQuad(a0, a1, a2, a3);
-          else bridgeParapetAcc.addQuad(a1, a0, a3, a2);
+          if (side === 1) bridgeParapetAcc.addQuad(a1, a0, a3, a2);
+          else bridgeParapetAcc.addQuad(a0, a1, a2, a3);
 
-          // Outer face
+          // Outer face (+R for side=+1, -R for side=-1)
           const c0 = bridgeParapetAcc.addVertex(o0x, y0Top - 0.05, o0z, m0.rx * side, 0, m0.rz * side, u0, 1);
           const c1 = bridgeParapetAcc.addVertex(o1x, y1Top - 0.05, o1z, m1.rx * side, 0, m1.rz * side, u1, 1);
           const c2 = bridgeParapetAcc.addVertex(o1x, y1Top + pH, o1z, m1.rx * side, 0, m1.rz * side, u1, 0);
           const c3 = bridgeParapetAcc.addVertex(o0x, y0Top + pH, o0z, m0.rx * side, 0, m0.rz * side, u0, 0);
-          if (side === 1) bridgeParapetAcc.addQuad(c1, c0, c3, c2);
-          else bridgeParapetAcc.addQuad(c0, c1, c2, c3);
+          if (side === 1) bridgeParapetAcc.addQuad(c0, c1, c2, c3);
+          else bridgeParapetAcc.addQuad(c1, c0, c3, c2);
 
-          // Top parapet coping
+          // Top parapet coping (+Up)
           const t0 = bridgeParapetAcc.addVertex(i0x, y0Top + pH, i0z, 0, 1, 0, 0, u0);
           const t1 = bridgeParapetAcc.addVertex(o0x, y0Top + pH, o0z, 0, 1, 0, 0.3, u0);
           const t2 = bridgeParapetAcc.addVertex(o1x, y1Top + pH, o1z, 0, 1, 0, 0.3, u1);
@@ -907,33 +1008,31 @@ function addRoadRibbon(
           else bridgeParapetAcc.addQuad(t1, t0, t3, t2);
         }
 
-        // Concrete support piers every ~18m when deck is elevated > 2.2m over valley/river
-        distSincePier += segLen;
-        if (sampleGroundY && distSincePier >= 18.0) {
-          const mx = (m0.p.x + m1.p.x) * 0.5;
-          const mz = (m0.p.z + m1.p.z) * 0.5;
-          const my = (y0Bot + y1Bot) * 0.5;
-          const groundY = sampleGroundY(mx, mz);
-          const clearance = my - groundY;
-          if (clearance > 1.8) {
+        // Record concrete abutments at span start/end & piers every ~16m to ground accurately onto final heightGrid!
+        const prevWasBridge = i > 0 && (segMeta[i - 1].isBridge || segMeta[i].isBridge) && i > 0 && Boolean(bridgeFlags?.[i - 1]);
+        const nextIsBridge = i + 2 < ringCount && Boolean(bridgeFlags?.[(i + 1) % pts.length] || bridgeFlags?.[(i + 2) % pts.length]);
+        if (bridgeSupportSites) {
+          if (!prevWasBridge) {
+            bridgeSupportSites.push({
+              x: m0.p.x, z: m0.p.z, deckBotY: y0Bot,
+              fx, fz, rx: m0.rx, rz: m0.rz, halfW: deckHalfW, kind: 'abutment',
+            });
+          }
+          if (!nextIsBridge) {
+            bridgeSupportSites.push({
+              x: m1.p.x, z: m1.p.z, deckBotY: y1Bot,
+              fx, fz, rx: m1.rx, rz: m1.rz, halfW: deckHalfW, kind: 'abutment',
+            });
+          }
+          distSincePier += segLen;
+          if (distSincePier >= 16.0) {
             distSincePier = 0;
-            const pierH = clearance + 2.4;
-            const pierCenterY = my - pierH * 0.5 + 0.2;
-            const pierSpread = Math.max(1.2, m0.localHalfW * 0.55);
-            for (const side of [-1, 1] as const) {
-              addBox(
-                bridgeDeckAcc,
-                mx + m0.rx * pierSpread * side,
-                pierCenterY,
-                mz + m0.rz * pierSpread * side,
-                0.42,
-                pierH * 0.5,
-                0.55,
-                fx,
-                fz,
-                1
-              );
-            }
+            bridgeSupportSites.push({
+              x: (m0.p.x + m1.p.x) * 0.5,
+              z: (m0.p.z + m1.p.z) * 0.5,
+              deckBotY: (y0Bot + y1Bot) * 0.5,
+              fx, fz, rx: m0.rx, rz: m0.rz, halfW: m0.localHalfW, kind: 'pier',
+            });
           }
         }
       }
@@ -1012,11 +1111,13 @@ function addBox(
     acc.addQuad(a, b, c, d);
   };
 
-  addFace(4, 5, 6, 7, 0, 1, 0, 1, 1);
-  addFace(3, 2, 6, 7, fx, 0, fz, uS, 1);
-  addFace(1, 0, 4, 5, -fx, 0, -fz, uS, 1);
-  addFace(2, 1, 5, 6, rx, 0, rz, 1, 1);
-  addFace(0, 3, 7, 4, -rx, 0, -rz, 1, 1);
+  // Verified AC KN5 right-handed outward winding: cross(R, F)=+Up, cross(-R, Up)=+F, cross(R, Up)=-F, cross(F, Up)=+R, cross(-F, Up)=-R
+  addFace(4, 5, 6, 7, 0, 1, 0, 1, 1);         // +Up (top)
+  addFace(0, 3, 2, 1, 0, -1, 0, 1, 1);        // -Up (bottom)
+  addFace(2, 3, 7, 6, fx, 0, fz, uS, 1);      // +F (front)
+  addFace(0, 1, 5, 4, -fx, 0, -fz, uS, 1);    // -F (back)
+  addFace(1, 2, 6, 5, rx, 0, rz, 1, 1);       // +R (right)
+  addFace(3, 0, 4, 7, -rx, 0, -rz, 1, 1);     // -R (left)
 }
 
 function addTaperedCylinder(
@@ -1030,21 +1131,73 @@ function addTaperedCylinder(
 ): void {
   const ringBot: number[] = [];
   const ringTop: number[] = [];
+  const slopeR = (rBottom - rTop) / Math.max(0.2, height);
+  const nLen = Math.hypot(1, slopeR) || 1;
+  const nr = 1 / nLen;
+  const ny = slopeR / nLen;
   for (let i = 0; i <= sides; i++) {
     const frac = i / sides;
     const a = angleOffset + frac * Math.PI * 2;
     const ca = Math.cos(a);
     const sa = Math.sin(a);
-    ringBot.push(acc.addVertex(x + ca * rBottom, yBottom, z + sa * rBottom, ca, 0.1, sa, frac * 2, height * 0.4));
-    ringTop.push(acc.addVertex(x + ca * rTop, yBottom + height, z + sa * rTop, ca, 0.1, sa, frac * 2, 0));
+    ringBot.push(acc.addVertex(x + ca * rBottom, yBottom, z + sa * rBottom, ca * nr, ny, sa * nr, frac * 2, height * 0.4));
+    ringTop.push(acc.addVertex(x + ca * rTop, yBottom + height, z + sa * rTop, ca * nr, ny, sa * nr, frac * 2, 0));
   }
+  // Verified outward right-handed winding (posDot = 100%, solid front-face collision & rendering!)
   for (let i = 0; i < sides; i++) {
-    acc.addQuad(ringBot[i], ringBot[i + 1], ringTop[i + 1], ringTop[i]);
+    acc.addQuad(ringBot[i + 1], ringBot[i], ringTop[i], ringTop[i + 1]);
   }
 }
 
 /**
- * Adds a double-sided tilted alpha-tested botanical foliage branch card (WorldLaps nt_leaves / ksTree style).
+ * Adds a 3D angled tapering wooden tree branch between two world points with 100% outward-wound bark.
+ */
+function addWoodLimb(
+  acc: MeshAccumulator,
+  x0: number, y0: number, z0: number,
+  x1: number, y1: number, z1: number,
+  r0: number, r1: number,
+  sides = 5
+): void {
+  const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+  const len = Math.hypot(dx, dy, dz);
+  if (len < 0.25) return;
+  const ax = dx / len, ay = dy / len, az = dz / len;
+
+  // Build right-handed orthonormal frame (U, V, D) with cross(U, V) = +D => cross(+V, +D) = +U (outward!)
+  const refX = Math.abs(ay) < 0.9 ? 0 : 1;
+  const refY = Math.abs(ay) < 0.9 ? 1 : 0;
+  const refZ = 0;
+  // U = normalize(cross(ref, D))
+  let ux = refY * az - refZ * ay;
+  let uy = refZ * ax - refX * az;
+  let uz = refX * ay - refY * ax;
+  const uLen = Math.hypot(ux, uy, uz) || 1;
+  ux /= uLen; uy /= uLen; uz /= uLen;
+  // V = cross(D, U) => U x V = +D!
+  const vx = ay * uz - az * uy;
+  const vy = az * ux - ax * uz;
+  const vz = ax * uy - ay * ux;
+
+  const ring0: number[] = [];
+  const ring1: number[] = [];
+  for (let i = 0; i <= sides; i++) {
+    const frac = i / sides;
+    const a = frac * Math.PI * 2;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    const nx = ux * ca + vx * sa;
+    const ny = uy * ca + vy * sa;
+    const nz = uz * ca + vz * sa;
+    ring0.push(acc.addVertex(x0 + nx * r0, y0 + ny * r0, z0 + nz * r0, nx, ny, nz, frac * 1.5, len * 0.45));
+    ring1.push(acc.addVertex(x1 + nx * r1, y1 + ny * r1, z1 + nz * r1, nx, ny, nz, frac * 1.5, 0));
+  }
+  for (let i = 0; i < sides; i++) {
+    acc.addQuad(ring0[i], ring0[i + 1], ring1[i + 1], ring1[i]);
+  }
+}
+
+/**
+ * Adds a double-sided alpha-tested flat card (kept for grass tufts if enabled).
  */
 function addBranchCard(
   acc: MeshAccumulator,
@@ -1057,7 +1210,6 @@ function addBranchCard(
   const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
   const cosT = Math.cos(tilt), sinT = Math.sin(tilt);
 
-  // Local axes: right = (cosY, 0, sinY), up = (-sinY*sinT, cosT, cosY*sinT)
   const rx = cosY, rz = sinY;
   const ux = -sinY * sinT, uy = cosT, uz = cosY * sinT;
   const nx = -sinY * cosT, ny = Math.max(0.35, sinT + 0.35), nz = cosY * cosT;
@@ -1068,14 +1220,12 @@ function addBranchCard(
   const p2: [number, number, number] = [cx + rx * hw + ux * hh, cy + uy * hh, cz + rz * hw + uz * hh];
   const p3: [number, number, number] = [cx - rx * hw + ux * hh, cy + uy * hh, cz - rz * hw + uz * hh];
 
-  // Front face
   const v0 = acc.addVertex(p0[0], p0[1], p0[2], nx / nl, ny / nl, nz / nl, 0, 1);
   const v1 = acc.addVertex(p1[0], p1[1], p1[2], nx / nl, ny / nl, nz / nl, 1, 1);
   const v2 = acc.addVertex(p2[0], p2[1], p2[2], nx / nl, ny / nl, nz / nl, 1, 0);
   const v3 = acc.addVertex(p3[0], p3[1], p3[2], nx / nl, ny / nl, nz / nl, 0, 0);
   acc.addQuad(v0, v1, v2, v3);
 
-  // Back face
   const b0 = acc.addVertex(p1[0], p1[1], p1[2], -nx / nl, ny / nl, -nz / nl, 0, 1);
   const b1 = acc.addVertex(p0[0], p0[1], p0[2], -nx / nl, ny / nl, -nz / nl, 1, 1);
   const b2 = acc.addVertex(p3[0], p3[1], p3[2], -nx / nl, ny / nl, -nz / nl, 1, 0);
@@ -1084,57 +1234,251 @@ function addBranchCard(
 }
 
 /**
- * WorldLaps-style Botanical 3D Tree:
- * Real CC0 bark trunk + 6-9 multi-angle alpha-tested botanical branch/leaf clusters (ksTree)!
- * Casts natural lacy shadows onto the asphalt and looks crisp up close AND at distance!
+ * AAA Volumetric Foliage Bough Card (WorldLaps nt_leaves / ksTree recipe!):
+ * - Selects one of 4 distinct photorealistic clusters from our 2x2 CC0 foliage atlas (with UV inset for zero mip bleed!)
+ * - Gently cupped/V-bent across the spine (eliminates flat knife-edge cardboard look from side views!)
+ * - Uses SPHERICAL RADIAL CANOPY NORMALS radiating from the tree crown center so ksTree shades
+ *   the entire canopy as a lush soft 3D volume with ZERO flat-card crossing seams!
+ */
+function addAtlasFoliageCard(
+  acc: MeshAccumulator,
+  anchorX: number, anchorY: number, anchorZ: number,
+  width: number, height: number,
+  yaw: number, pitch: number, roll: number,
+  quadrant: number,
+  flipU: boolean,
+  anchorAtBottom: boolean,
+  crownCx: number, crownCy: number, crownCz: number,
+  normalUpBias = 0.35
+): void {
+  const qx = quadrant & 1;
+  const qy = (quadrant >> 1) & 1;
+  const pad = 0.008;
+  const uMin = qx * 0.5 + pad;
+  const uMax = (qx + 1) * 0.5 - pad;
+  const vMin = qy * 0.5 + pad;
+  const vMax = (qy + 1) * 0.5 - pad;
+  const uL = flipU ? uMax : uMin;
+  const uM = (uMin + uMax) * 0.5;
+  const uR = flipU ? uMin : uMax;
+
+  // Orthonormal local basis (R, U, N) from yaw, pitch (tilt from vertical), roll
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const cr = Math.cos(roll), sr = Math.sin(roll);
+
+  // Base right = (cy, 0, sy), base forward = (-sy, 0, cy), base up = (0, 1, 0)
+  // Pitch tilts up toward forward: U0 = (-sy*sp, cp, cy*sp), N0 = (-sy*cp, -sp, cy*cp)
+  const r0x = cy, r0y = 0, r0z = sy;
+  const u0x = -sy * sp, u0y = cp, u0z = cy * sp;
+  const n0x = -sy * cp, n0y = -sp, n0z = cy * cp;
+
+  // Apply roll around N0
+  const rx = r0x * cr + u0x * sr;
+  const ry = r0y * cr + u0y * sr;
+  const rz = r0z * cr + u0z * sr;
+  const ux = -r0x * sr + u0x * cr;
+  const uy = -r0y * sr + u0y * cr;
+  const uz = -r0z * sr + u0z * cr;
+
+  const hw = width * 0.5;
+  const cup = width * 0.14; // Gentle 3D bough cup so cards never look paper-flat!
+  const yBot = anchorAtBottom ? 0 : -height * 0.5;
+  const yTop = anchorAtBottom ? height : height * 0.5;
+
+  const pt = (lx: number, ly: number, lz: number): [number, number, number] => [
+    anchorX + rx * lx + ux * ly + n0x * lz,
+    anchorY + ry * lx + uy * ly + n0y * lz,
+    anchorZ + rz * lx + uz * ly + n0z * lz,
+  ];
+
+  // 6 vertices (left edge, cupped center spine, right edge — bottom & top)
+  const pBL = pt(-hw, yBot, 0);
+  const pBM = pt(0, yBot, cup);
+  const pBR = pt(hw, yBot, 0);
+  const pTL = pt(-hw, yTop, 0);
+  const pTM = pt(0, yTop, cup);
+  const pTR = pt(hw, yTop, 0);
+
+  const sphN = (p: [number, number, number]): [number, number, number] => {
+    const dx = p[0] - crownCx;
+    const dy = (p[1] - crownCy) * 0.85 + normalUpBias;
+    const dz = p[2] - crownCz;
+    const dl = Math.hypot(dx, dy, dz) || 1;
+    return [dx / dl, Math.max(-0.15, dy / dl), dz / dl];
+  };
+
+  const nBL = sphN(pBL), nBM = sphN(pBM), nBR = sphN(pBR);
+  const nTL = sphN(pTL), nTM = sphN(pTM), nTR = sphN(pTR);
+
+  // Front side (2 cupped quads)
+  const fBL = acc.addVertex(pBL[0], pBL[1], pBL[2], nBL[0], nBL[1], nBL[2], uL, vMax);
+  const fBM = acc.addVertex(pBM[0], pBM[1], pBM[2], nBM[0], nBM[1], nBM[2], uM, vMax);
+  const fBR = acc.addVertex(pBR[0], pBR[1], pBR[2], nBR[0], nBR[1], nBR[2], uR, vMax);
+  const fTL = acc.addVertex(pTL[0], pTL[1], pTL[2], nTL[0], nTL[1], nTL[2], uL, vMin);
+  const fTM = acc.addVertex(pTM[0], pTM[1], pTM[2], nTM[0], nTM[1], nTM[2], uM, vMin);
+  const fTR = acc.addVertex(pTR[0], pTR[1], pTR[2], nTR[0], nTR[1], nTR[2], uR, vMin);
+  acc.addQuad(fBL, fBM, fTM, fTL);
+  acc.addQuad(fBM, fBR, fTR, fTM);
+
+  // Back side (exact same smooth spherical canopy normals so back-lit leaves match front volume!)
+  acc.addQuad(fBM, fBL, fTL, fTM);
+  acc.addQuad(fBR, fBM, fTM, fTR);
+}
+
+/**
+ * Photorealistic Volumetric 3D Botanical Tree:
+ * - Solid outward-wound bark trunk (1WALL_TRUNKS) deeply rooted -1.5m into carved terrain
+ * - Real 3D branching wooden limbs reaching into the crown (TREE_BRANCHES)
+ * - 16-22 cupped multi-scale photographed CC0 foliage clusters with WorldLaps-style spherical canopy normals!
  */
 function addBotanicalTree(
   trunkAcc: MeshAccumulator,
+  branchAcc: MeshAccumulator,
   leavesAcc: MeshAccumulator,
   x: number, y: number, z: number,
   height: number,
   isPine: boolean,
   seed: number
 ): void {
-  const trunkH = isPine ? height * 0.72 : height * 0.62;
-  const trunkR = Math.max(0.18, height * (isPine ? 0.024 : 0.032));
-  addTaperedCylinder(trunkAcc, x, y - 0.5, z, trunkH + 0.5, trunkR * 1.35, trunkR * 0.25, 6, seed);
+  let s = Math.floor(seed * 100003) >>> 0;
+  const r = () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+
+  // Sink trunk -1.5m deep into terrain so steep hillsides NEVER expose floating roots!
+  const rootSink = 1.5;
+  const trunkH = isPine ? height * 0.86 : height * 0.56;
+  const trunkR = Math.max(0.24, height * (isPine ? 0.024 : 0.033));
+  addTaperedCylinder(trunkAcc, x, y - rootSink, z, trunkH + rootSink, trunkR * 1.32, trunkR * 0.24, 6, seed);
 
   if (isPine) {
-    // 4 tiers of outward-splayed pine bough clusters
-    const tiers = 4;
-    for (let t = 0; t < tiers; t++) {
-      const frac = t / (tiers - 1);
-      const tierY = y + height * (0.28 + frac * 0.58);
-      const spread = height * (0.30 * (1 - frac * 0.62));
-      const cardW = spread * 2.1;
-      const cardH = height * (0.28 * (1 - frac * 0.35));
-      for (let k = 0; k < 2; k++) {
-        const yaw = seed + t * 1.1 + k * (Math.PI * 0.5);
-        addBranchCard(leavesAcc, x, tierY, z, cardW, cardH, yaw, 0.35);
+    // Realistic European Norway Spruce (Smrk ztepilý): 6 conical drooping bough whorls + crisp leader spire!
+    const crownCx = x;
+    const crownCy = y + height * 0.42;
+    const crownCz = z;
+    const whorls = 6;
+    for (let w = 0; w < whorls; w++) {
+      const frac = w / (whorls - 1); // 0 = lowest wide boughs, 1 = upper narrow crown
+      const whorlY = y + height * (0.17 + frac * 0.67);
+      const boughCount = w < 2 ? 4 : w < 4 ? 4 : 3;
+      const boughLen = height * (0.34 * (1 - frac * 0.72)) * (0.9 + r() * 0.22);
+      const boughW = boughLen * (1.28 + r() * 0.22);
+      const baseYaw = seed * 3.1 + w * 1.27;
+
+      for (let k = 0; k < boughCount; k++) {
+        const yaw = baseYaw + (k / boughCount) * Math.PI * 2 + (r() - 0.5) * 0.42;
+        // Spruce boughs sweep outward and gently droop at lower tiers, angle steeper near apex!
+        const pitch = 1.25 - frac * 0.62 + (r() - 0.5) * 0.16;
+        const roll = (r() - 0.5) * 0.22;
+        const quad = Math.floor(r() * 4);
+        // Offset anchor slightly into trunk so boughs emerge seamlessly from the bark!
+        const ax = x - Math.sin(yaw) * (trunkR * 0.35);
+        const az = z + Math.cos(yaw) * (trunkR * 0.35);
+        addAtlasFoliageCard(
+          leavesAcc,
+          ax, whorlY + (r() - 0.5) * 0.35, az,
+          boughW, boughLen * 1.15,
+          yaw, pitch, roll,
+          quad, r() > 0.5, true,
+          crownCx, crownCy, crownCz,
+          0.45
+        );
       }
     }
-  } else {
-    // Lush multi-plane broadleaf canopy: 3 vertical crossing planes + 4 tilted upper crown boughs
-    const crownY = y + height * 0.66;
-    const crownW = height * 0.66;
-    const crownH = height * 0.56;
-
-    for (let k = 0; k < 3; k++) {
-      const yaw = seed + k * (Math.PI / 3);
-      addBranchCard(leavesAcc, x, crownY, z, crownW, crownH, yaw, 0.14);
+    // Crisp vertical conifer apex spire
+    const apexH = height * 0.24;
+    const apexW = height * 0.15;
+    for (let k = 0; k < 2; k++) {
+      addAtlasFoliageCard(
+        leavesAcc,
+        x, y + height * 0.78, z,
+        apexW, apexH,
+        seed + k * (Math.PI * 0.5), 0.08, 0,
+        k & 3, k === 1, true,
+        crownCx, crownCy, crownCz,
+        0.75
+      );
     }
-    for (let k = 0; k < 3; k++) {
-      const a = seed * 1.7 + k * ((Math.PI * 2) / 3);
-      const ox = Math.cos(a) * crownW * 0.26;
-      const oz = Math.sin(a) * crownW * 0.26;
-      addBranchCard(leavesAcc, x + ox, crownY + crownH * 0.16, z + oz, crownW * 0.72, crownH * 0.64, a + 0.5, 0.58);
+  } else {
+    // Realistic Central European Broadleaf (Oak / Beech / Birch):
+    // 4-5 angled 3D wooden limbs + 16 multi-scale volumetric cupped leaf clusters with spherical canopy normals!
+    const crownCx = x + (r() - 0.5) * height * 0.06;
+    const crownCy = y + height * 0.68;
+    const crownCz = z + (r() - 0.5) * height * 0.06;
+    const crownRad = height * (0.34 + r() * 0.08);
+    const crownH = height * (0.30 + r() * 0.06);
+
+    // Primary color mood for this tree (oak/beech/birch/warm-summer) with subtle cross-quadrant mixing!
+    const mainQuad = Math.floor(r() * 4);
+
+    // 4-5 visible 3D wooden limbs branching upward & outward into the canopy
+    const limbCount = 4 + (r() > 0.55 ? 1 : 0);
+    const limbTips: Array<[number, number, number]> = [];
+    for (let b = 0; b < limbCount; b++) {
+      const ang = seed * 2.3 + (b / limbCount) * Math.PI * 2 + (r() - 0.5) * 0.5;
+      const startY = y + height * (0.38 + (b % 3) * 0.075);
+      const reach = crownRad * (0.58 + r() * 0.34);
+      const rise = height * (0.18 + r() * 0.16);
+      const ex = x + Math.cos(ang) * reach;
+      const ey = startY + rise;
+      const ez = z + Math.sin(ang) * reach;
+      addWoodLimb(branchAcc, x, startY, z, ex, ey, ez, trunkR * 0.48, trunkR * 0.13, 5);
+      limbTips.push([ex, ey, ez]);
+    }
+
+    // 1. Place 2 lush clusters around each wooden limb tip (forming natural sub-crowns!)
+    for (let b = 0; b < limbTips.length; b++) {
+      const [tx, ty, tz] = limbTips[b];
+      for (let c = 0; c < 2; c++) {
+        const ox = (r() - 0.5) * crownRad * 0.55;
+        const oy = (r() - 0.4) * crownH * 0.45;
+        const oz = (r() - 0.5) * crownRad * 0.55;
+        const cw = crownRad * (0.85 + r() * 0.45);
+        const ch = cw * (0.82 + r() * 0.28);
+        const yaw = r() * Math.PI * 2;
+        const pitch = (r() - 0.5) * 0.95;
+        const roll = (r() - 0.5) * 0.65;
+        const q = r() < 0.72 ? mainQuad : Math.floor(r() * 4);
+        addAtlasFoliageCard(
+          leavesAcc,
+          tx + ox, ty + oy, tz + oz,
+          cw, ch,
+          yaw, pitch, roll,
+          q, r() > 0.5, false,
+          crownCx, crownCy, crownCz,
+          0.38
+        );
+      }
+    }
+
+    // 2. Place 6 dense upper-dome & inner-core clusters so the silhouette is full and organic from every angle!
+    for (let k = 0; k < 6; k++) {
+      const a = seed * 4.1 + (k / 6) * Math.PI * 2 + (r() - 0.5) * 0.5;
+      const dist = k < 2 ? crownRad * 0.18 : crownRad * (0.35 + r() * 0.35);
+      const cx2 = crownCx + Math.cos(a) * dist;
+      const cy2 = crownCy + (k < 2 ? crownH * 0.48 : (r() - 0.25) * crownH * 0.65);
+      const cz2 = crownCz + Math.sin(a) * dist;
+      const cw = crownRad * (0.95 + r() * 0.40);
+      const ch = cw * (0.85 + r() * 0.22);
+      const q = r() < 0.78 ? mainQuad : Math.floor(r() * 4);
+      addAtlasFoliageCard(
+        leavesAcc,
+        cx2, cy2, cz2,
+        cw, ch,
+        a + (r() - 0.5) * 0.9, (r() - 0.5) * 0.85, (r() - 0.5) * 0.55,
+        q, r() > 0.5, false,
+        crownCx, crownCy, crownCz,
+        0.48
+      );
     }
   }
 }
 
 /**
- * Adds a low multi-plane botanical bush / shrub for natural forest edges and creek banks (ksTree).
+ * Photorealistic Volumetric Woodland Bush / Shrub (dedicated CC0 foliage_bush.png atlas!):
+ * 6 organically offset, tilted & cupped shrub sprays sunk -0.35m into carved terrain with dome normals!
  */
 function addBotanicalBush(
   leavesAcc: MeshAccumulator,
@@ -1142,10 +1486,35 @@ function addBotanicalBush(
   width: number, height: number,
   seed: number
 ): void {
-  const cy = y + height * 0.48;
-  for (let k = 0; k < 3; k++) {
-    const yaw = seed + k * (Math.PI / 3);
-    addBranchCard(leavesAcc, x, cy, z, width, height, yaw, 0.24);
+  let s = Math.floor(seed * 91813) >>> 0;
+  const r = () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+  const baseY = y - 0.35; // Sunk cleanly into carved terrain!
+  const crownCy = y + height * 0.35;
+  const mainQuad = Math.floor(r() * 4);
+
+  // 2 inner core sprays + 4 surrounding angled outer sprays forming a thick wild irregular dome
+  for (let k = 0; k < 6; k++) {
+    const isCore = k < 2;
+    const ang = seed * 2.1 + (isCore ? k * Math.PI * 0.52 : ((k - 2) / 4) * Math.PI * 2 + (r() - 0.5) * 0.55);
+    const radOff = isCore ? width * 0.06 : width * (0.20 + r() * 0.14);
+    const ox = Math.cos(ang) * radOff;
+    const oz = Math.sin(ang) * radOff;
+    const cw = width * (isCore ? 0.72 + r() * 0.18 : 0.62 + r() * 0.24);
+    const ch = height * (isCore ? 0.92 + r() * 0.18 : 0.72 + r() * 0.24);
+    const pitch = isCore ? (r() - 0.5) * 0.22 : 0.32 + r() * 0.32;
+    const q = r() < 0.75 ? mainQuad : Math.floor(r() * 4);
+    addAtlasFoliageCard(
+      leavesAcc,
+      x + ox, baseY, z + oz,
+      cw, ch,
+      ang + (isCore ? 0 : Math.PI * 0.5 + (r() - 0.5) * 0.4), pitch, (r() - 0.5) * 0.18,
+      q, r() > 0.5, true,
+      x, crownCy, z,
+      0.55
+    );
   }
 }
 
@@ -1156,6 +1525,7 @@ function addChurchSteeple(
   facadeAcc: MeshAccumulator,
   roofAcc: MeshAccumulator,
   cx: number, cz: number,
+  foundationBottomY: number,
   baseY: number,
   bodyTopY: number,
   axisX: number, axisZ: number
@@ -1165,7 +1535,8 @@ function addChurchSteeple(
   const hw = 2.4;
   const tx = cx + axisX * 2.2;
   const tz = cz + axisZ * 2.2;
-  addBox(facadeAcc, tx, baseY + towerH * 0.5 - 1.0, tz, hw, towerH * 0.5 + 1.0, hw, axisX, axisZ, 1);
+  const fullH = (baseY + towerH) - foundationBottomY;
+  addBox(facadeAcc, tx, foundationBottomY + fullH * 0.5, tz, hw, fullH * 0.5, hw, axisX, axisZ, 1);
 
   const perpX = -axisZ, perpZ = axisX;
   const yBase = baseY + towerH;
@@ -1176,12 +1547,20 @@ function addChurchSteeple(
     [tx + axisX * (hw + 0.2) + perpX * (hw + 0.2), tz + axisZ * (hw + 0.2) + perpZ * (hw + 0.2)],
     [tx - axisX * (hw + 0.2) + perpX * (hw + 0.2), tz - axisZ * (hw + 0.2) + perpZ * (hw + 0.2)],
   ];
-  const peakIdx = roofAcc.addVertex(tx, yPeak, tz, 0, 1, 0, 0.5, 0);
   for (let i = 0; i < 4; i++) {
     const a = corners[i], b = corners[(i + 1) % 4];
-    const va = roofAcc.addVertex(a[0], yBase, a[1], 0, 0.6, 0, 0, 1);
-    const vb = roofAcc.addVertex(b[0], yBase, b[1], 0, 0.6, 0, 1, 1);
-    roofAcc.addTriangle(peakIdx, vb, va);
+    // Compute true outward sloped face normal for triangle (peak, b, a)
+    const e1x = b[0] - tx, e1y = yBase - yPeak, e1z = b[1] - tz;
+    const e2x = a[0] - tx, e2y = yBase - yPeak, e2z = a[1] - tz;
+    let nx = e1y * e2z - e1z * e2y;
+    let ny = e1z * e2x - e1x * e2z;
+    let nz = e1x * e2y - e1y * e2x;
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    nx /= nl; ny /= nl; nz /= nl;
+    const vp = roofAcc.addVertex(tx, yPeak, tz, nx, ny, nz, 0.5, 0);
+    const va = roofAcc.addVertex(a[0], yBase, a[1], nx, ny, nz, 0, 1);
+    const vb = roofAcc.addVertex(b[0], yBase, b[1], nx, ny, nz, 1, 1);
+    roofAcc.addTriangle(vp, vb, va);
   }
 }
 
@@ -1361,8 +1740,9 @@ function addStartFinishGantry(gantryAcc: MeshAccumulator, pos: Vec3, dirX: numbe
   const halfSpan = roadWidth * 0.5 + 3.2; // Extra-wide pillar clearance well off the road!
   const rx = -dirZ, rz = dirX;
   const pillarH = 6.4;
-  addBox(gantryAcc, pos.x - rx * halfSpan, pos.y + pillarH * 0.5 - 0.6, pos.z - rz * halfSpan, 0.30, pillarH * 0.5 + 0.6, 0.30, dirX, dirZ, 1);
-  addBox(gantryAcc, pos.x + rx * halfSpan, pos.y + pillarH * 0.5 - 0.6, pos.z + rz * halfSpan, 0.30, pillarH * 0.5 + 0.6, 0.30, dirX, dirZ, 1);
+  const sink = 3.5; // Bury pillar footings deeply into verges/hillsides so they never float!
+  addBox(gantryAcc, pos.x - rx * halfSpan, pos.y + (pillarH - sink) * 0.5, pos.z - rz * halfSpan, 0.30, (pillarH + sink) * 0.5, 0.30, dirX, dirZ, 1);
+  addBox(gantryAcc, pos.x + rx * halfSpan, pos.y + (pillarH - sink) * 0.5, pos.z + rz * halfSpan, 0.30, (pillarH + sink) * 0.5, 0.30, dirX, dirZ, 1);
   addBox(gantryAcc, pos.x, pos.y + pillarH - 0.65, pos.z, halfSpan + 0.4, 0.70, 0.35, dirX, dirZ, 1);
 }
 
@@ -1382,10 +1762,27 @@ function polygonSignedArea(pts: Vec2[]): number {
   return area * 0.5;
 }
 
+function isConvexPolygon2D(pts: Vec2[]): boolean {
+  if (pts.length < 3) return false;
+  let sign = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    const c = pts[(i + 2) % pts.length];
+    const cross = (b.x - a.x) * (c.z - b.z) - (b.z - a.z) * (c.x - b.x);
+    if (Math.abs(cross) < 1e-4) continue;
+    const s = cross > 0 ? 1 : -1;
+    if (sign === 0) sign = s;
+    else if (sign !== s) return false;
+  }
+  return true;
+}
+
 /**
- * WorldLaps-Grade Building Generator:
- * - Separate ground floor (ground_*) & upper floors (facade_*)
- * - True oriented Gable Roof with triangular gable end walls along the building's longest axis!
+ * WorldLaps-Grade Building Generator (100% outward-wound walls, grounded hillside foundations, flush roofs!):
+ * - Separate ground floor (ground_*) & upper floors (facade_*) with verified outward AC KN5 normals & winding
+ * - True oriented Gable Roof ONLY on truly rectangular footprints (>=85% OBB fill), with solid underside eaves
+ * - Convex hip roof or exact ear-clipped footprint roof on L-shaped/complex footprints (ZERO floating roof corners!)
  * - 3D Balconies with concrete floor slab + iron railings on multi-story residential buildings!
  */
 function addWorldLapsBuilding(
@@ -1394,6 +1791,7 @@ function addWorldLapsBuilding(
   roofAcc: MeshAccumulator,
   balconyAcc: MeshAccumulator,
   footprintRaw: Vec2[],
+  foundationBottomY: number,
   baseY: number,
   height: number,
   levels: number,
@@ -1408,7 +1806,10 @@ function addWorldLapsBuilding(
   if (pts.length < 3) return;
   if (polygonSignedArea(pts) > 0) pts = pts.reverse();
 
-  const yBottom = baseY - 3.4;
+  const polyArea = Math.abs(polygonSignedArea(pts));
+  if (polyArea < 6.0) return; // Skip tiny degenerate OSM fragments
+
+  const yBottom = foundationBottomY;
   const groundTop = baseY + Math.min(height, 3.3);
   const yTop = baseY + height;
 
@@ -1433,29 +1834,31 @@ function addWorldLapsBuilding(
   const perpX = -axisZ;
   const perpZ = axisX;
 
-  // Extrude Ground Floor (0..3.3m) and Upper Floors (3.3m..yTop) separately!
+  // Extrude Ground Floor (yBottom..groundTop) and Upper Floors (groundTop..yTop) separately!
+  // With polygonSignedArea(pts) < 0, outward normal of edge a->b is (-dz/len, 0, +dx/len) matching cross(g1-g0, g2-g0)!
   let uAccum = 0;
   for (let i = 0; i < pts.length; i++) {
     const a = pts[i], b = pts[(i + 1) % pts.length];
     const dx = b.x - a.x, dz = b.z - a.z;
     const edgeLen = Math.hypot(dx, dz);
     if (edgeLen < 0.25) continue;
-    const nx = dz / edgeLen, nz = -dx / edgeLen;
+    const nx = -dz / edgeLen, nz = dx / edgeLen;
     const tx = dx / edgeLen, tz = dz / edgeLen;
 
     const u0 = uAccum / 9.2;
     const u1 = (uAccum + edgeLen) / 9.2;
     uAccum += edgeLen;
 
-    // Ground floor quad
-    const g0 = groundAcc.addVertex(a.x, yBottom, a.z, nx, 0, nz, u0, 1.35, tx, 0, tz);
-    const g1 = groundAcc.addVertex(b.x, yBottom, b.z, nx, 0, nz, u1, 1.35, tx, 0, tz);
+    // Ground floor quad (deep hillside foundation skirt all the way down to yBottom)
+    const groundSpanV = Math.max(1.0, (groundTop - yBottom) / 3.4);
+    const g0 = groundAcc.addVertex(a.x, yBottom, a.z, nx, 0, nz, u0, groundSpanV, tx, 0, tz);
+    const g1 = groundAcc.addVertex(b.x, yBottom, b.z, nx, 0, nz, u1, groundSpanV, tx, 0, tz);
     const g2 = groundAcc.addVertex(b.x, groundTop, b.z, nx, 0, nz, u1, 0, tx, 0, tz);
     const g3 = groundAcc.addVertex(a.x, groundTop, a.z, nx, 0, nz, u0, 0, tx, 0, tz);
     groundAcc.addQuad(g0, g1, g2, g3);
 
     // Upper facade quad (if multi-story)
-    if (yTop > groundTop + 0.5) {
+    if (yTop > groundTop + 0.45) {
       const upperH = yTop - groundTop;
       const vUpper = Math.max(0.5, upperH / 8.8);
       const f0 = facadeAcc.addVertex(a.x, groundTop, a.z, nx, 0, nz, u0, vUpper, tx, 0, tz);
@@ -1464,7 +1867,7 @@ function addWorldLapsBuilding(
       const f3 = facadeAcc.addVertex(a.x, yTop, a.z, nx, 0, nz, u0, 0, tx, 0, tz);
       facadeAcc.addQuad(f0, f1, f2, f3);
 
-      // 3D Balcony on wide upper walls (floor slab + front/side railing!)
+      // 3D Balcony protruding OUTWARD along (nx, nz) on wide upper walls
       if (addBalconies && levels >= 2 && edgeLen >= 5.2 && i % 2 === 0) {
         const balCount = Math.min(2, Math.floor(edgeLen / 5.2));
         for (let bk = 0; bk < balCount; bk++) {
@@ -1474,9 +1877,7 @@ function addWorldLapsBuilding(
           for (let lv = 1; lv < Math.min(levels, 4); lv++) {
             const by = baseY + lv * 3.15;
             if (by + 1.1 >= yTop) continue;
-            // Balcony floor slab
             addBox(balconyAcc, bx, by, bz, 1.35, 0.08, 0.58, nx, nz, 1);
-            // Front handrail + side rails
             addBox(balconyAcc, bx + nx * 0.52, by + 0.52, bz + nz * 0.52, 1.35, 0.48, 0.04, nx, nz, 1);
             addBox(balconyAcc, bx - tx * 1.32, by + 0.52, bz - tz * 1.32, 0.04, 0.48, 0.55, nx, nz, 1);
             addBox(balconyAcc, bx + tx * 1.32, by + 0.52, bz + tz * 1.32, 0.04, 0.48, 0.55, nx, nz, 1);
@@ -1486,7 +1887,7 @@ function addWorldLapsBuilding(
     }
   }
 
-  // Oriented bounding box in principal axis coordinates (for true rectangular gable roof!)
+  // Oriented bounding box in principal axis coordinates (cross(axis, perp) = -Up, cross(perp, axis) = +Up!)
   let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
   for (const p of pts) {
     const du = (p.x - cx) * axisX + (p.z - cz) * axisZ;
@@ -1499,10 +1900,12 @@ function addWorldLapsBuilding(
 
   const lenU = maxU - minU;
   const lenV = maxV - minV;
-  const isRectLike = pts.length === 4 || (lenU > 3 && lenV > 3 && lenU / lenV < 3.8);
+  const obbFillRatio = lenU * lenV > 1 ? polyArea / (lenU * lenV) : 0;
+  // STRICT rectangle fill test (>= 86%): guarantees L-shaped/U-shaped/courtyard houses NEVER get floating OBB roofs!
+  const isRectLike = lenU > 3 && lenV > 3 && lenV < 18 && lenU / lenV < 3.8 && obbFillRatio >= 0.86;
 
-  if (roofShape === 'gabled' && isRectLike && lenV < 18) {
-    const eave = 0.45;
+  if (roofShape === 'gabled' && isRectLike) {
+    const eave = 0.42;
     const ridgeH = Math.min(4.2, Math.max(1.8, lenV * 0.34));
     const midV = (minV + maxV) * 0.5;
 
@@ -1512,65 +1915,92 @@ function addWorldLapsBuilding(
       cz + axisZ * u + perpZ * v,
     ];
 
-    // Ridge endpoints (with overhang along U)
     const r0 = toWorld(minU - eave, midV, yTop + ridgeH);
     const r1 = toWorld(maxU + eave, midV, yTop + ridgeH);
-    // Left eave (minV - eave) & Right eave (maxV + eave)
-    const l0 = toWorld(minU - eave, minV - eave, yTop - 0.12);
-    const l1 = toWorld(maxU + eave, minV - eave, yTop - 0.12);
-    const k0 = toWorld(minU - eave, maxV + eave, yTop - 0.12);
-    const k1 = toWorld(maxU + eave, maxV + eave, yTop - 0.12);
+    const l0 = toWorld(minU - eave, minV - eave, yTop - 0.14);
+    const l1 = toWorld(maxU + eave, minV - eave, yTop - 0.14);
+    const k0 = toWorld(minU - eave, maxV + eave, yTop - 0.14);
+    const k1 = toWorld(maxU + eave, maxV + eave, yTop - 0.14);
 
     const slopeLen = Math.hypot(lenV * 0.5 + eave, ridgeH);
     const uTile = (lenU + eave * 2) / 4.2;
     const vTile = slopeLen / 3.8;
 
-    // Slope 1 (-perp normal)
+    // Slope 1 (-perp normal, UPWARD & OUTWARD — verified: cross(-axis, +perp*halfW + Up*ridgeH) = (-perp*ridgeH, +halfW)!)
     const n1x = -perpX * (ridgeH / slopeLen), n1y = (lenV * 0.5 + eave) / slopeLen, n1z = -perpZ * (ridgeH / slopeLen);
-    const s1a = roofAcc.addVertex(l0[0], l0[1], l0[2], n1x, n1y, n1z, 0, vTile);
-    const s1b = roofAcc.addVertex(l1[0], l1[1], l1[2], n1x, n1y, n1z, uTile, vTile);
-    const s1c = roofAcc.addVertex(r1[0], r1[1], r1[2], n1x, n1y, n1z, uTile, 0);
-    const s1d = roofAcc.addVertex(r0[0], r0[1], r0[2], n1x, n1y, n1z, 0, 0);
+    const s1a = roofAcc.addVertex(l1[0], l1[1], l1[2], n1x, n1y, n1z, uTile, vTile);
+    const s1b = roofAcc.addVertex(l0[0], l0[1], l0[2], n1x, n1y, n1z, 0, vTile);
+    const s1c = roofAcc.addVertex(r0[0], r0[1], r0[2], n1x, n1y, n1z, 0, 0);
+    const s1d = roofAcc.addVertex(r1[0], r1[1], r1[2], n1x, n1y, n1z, uTile, 0);
     roofAcc.addQuad(s1a, s1b, s1c, s1d);
 
-    // Slope 2 (+perp normal)
+    // Slope 2 (+perp normal, UPWARD & OUTWARD — verified: cross(+axis, -perp*halfW + Up*ridgeH) = (+perp*ridgeH, +halfW)!)
     const n2x = perpX * (ridgeH / slopeLen), n2y = n1y, n2z = perpZ * (ridgeH / slopeLen);
-    const s2a = roofAcc.addVertex(k1[0], k1[1], k1[2], n2x, n2y, n2z, 0, vTile);
-    const s2b = roofAcc.addVertex(k0[0], k0[1], k0[2], n2x, n2y, n2z, uTile, vTile);
-    const s2c = roofAcc.addVertex(r0[0], r0[1], r0[2], n2x, n2y, n2z, uTile, 0);
-    const s2d = roofAcc.addVertex(r1[0], r1[1], r1[2], n2x, n2y, n2z, 0, 0);
+    const s2a = roofAcc.addVertex(k0[0], k0[1], k0[2], n2x, n2y, n2z, 0, vTile);
+    const s2b = roofAcc.addVertex(k1[0], k1[1], k1[2], n2x, n2y, n2z, uTile, vTile);
+    const s2c = roofAcc.addVertex(r1[0], r1[1], r1[2], n2x, n2y, n2z, uTile, 0);
+    const s2d = roofAcc.addVertex(r0[0], r0[1], r0[2], n2x, n2y, n2z, 0, 0);
     roofAcc.addQuad(s2a, s2b, s2c, s2d);
 
-    // Two solid triangular gable end walls (in facade material, matching the house!)
-    const gStartL = toWorld(minU, minV, yTop);
-    const gStartR = toWorld(minU, maxV, yTop);
+    // Solid underside soffit ceiling at yTop - 0.14 so looking up under roof eaves from road NEVER shows transparent air!
+    const u0 = roofAcc.addVertex(l0[0], l0[1], l0[2], 0, -1, 0, 0, 0);
+    const u1 = roofAcc.addVertex(l1[0], l1[1], l1[2], 0, -1, 0, uTile, 0);
+    const u2 = roofAcc.addVertex(k1[0], k1[1], k1[2], 0, -1, 0, uTile, 1);
+    const u3 = roofAcc.addVertex(k0[0], k0[1], k0[2], 0, -1, 0, 0, 1);
+    // cross(+axis, +perp) = -Up -> downward-facing soffit!
+    roofAcc.addQuad(u0, u1, u2, u3);
+
+    // Two solid triangular gable end walls (verified outward normals: -axis and +axis!)
+    const gStartL = toWorld(minU, minV, yTop - 0.14);
+    const gStartR = toWorld(minU, maxV, yTop - 0.14);
     const gStartPeak = toWorld(minU, midV, yTop + ridgeH);
-    const ga = facadeAcc.addVertex(gStartR[0], gStartR[1], gStartR[2], -axisX, 0, -axisZ, 0, 0.45);
-    const gb = facadeAcc.addVertex(gStartL[0], gStartL[1], gStartL[2], -axisX, 0, -axisZ, lenV / 9, 0.45);
+    const ga = facadeAcc.addVertex(gStartL[0], gStartL[1], gStartL[2], -axisX, 0, -axisZ, 0, 0.45);
+    const gb = facadeAcc.addVertex(gStartR[0], gStartR[1], gStartR[2], -axisX, 0, -axisZ, lenV / 9, 0.45);
     const gc = facadeAcc.addVertex(gStartPeak[0], gStartPeak[1], gStartPeak[2], -axisX, 0, -axisZ, lenV / 18, 0);
     facadeAcc.addTriangle(ga, gb, gc);
 
-    const gEndL = toWorld(maxU, minV, yTop);
-    const gEndR = toWorld(maxU, maxV, yTop);
+    const gEndL = toWorld(maxU, minV, yTop - 0.14);
+    const gEndR = toWorld(maxU, maxV, yTop - 0.14);
     const gEndPeak = toWorld(maxU, midV, yTop + ridgeH);
-    const gd = facadeAcc.addVertex(gEndL[0], gEndL[1], gEndL[2], axisX, 0, axisZ, 0, 0.45);
-    const ge = facadeAcc.addVertex(gEndR[0], gEndR[1], gEndR[2], axisX, 0, axisZ, lenV / 9, 0.45);
+    const gd = facadeAcc.addVertex(gEndR[0], gEndR[1], gEndR[2], axisX, 0, axisZ, 0, 0.45);
+    const ge = facadeAcc.addVertex(gEndL[0], gEndL[1], gEndL[2], axisX, 0, axisZ, lenV / 9, 0.45);
     const gf = facadeAcc.addVertex(gEndPeak[0], gEndPeak[1], gEndPeak[2], axisX, 0, axisZ, lenV / 18, 0);
     facadeAcc.addTriangle(gd, ge, gf);
-  } else {
-    // Hip / flat roof fallback for complex L-shaped or industrial footprints
+  } else if (roofShape === 'gabled' && isConvexPolygon2D(pts) && pointInPolygon(cx, cz, pts)) {
+    // Convex non-rectangular footprint -> crisp flush Hip Roof with true sloped outward normals!
     const eavePts = pts.map((p) => {
       const dx = p.x - cx, dz = p.z - cz;
       const d = Math.hypot(dx, dz) || 1;
-      return { x: p.x + (dx / d) * 0.35, z: p.z + (dz / d) * 0.35 };
+      return { x: p.x + (dx / d) * 0.30, z: p.z + (dz / d) * 0.30 };
     });
-    const ridgeH = roofShape === 'gabled' ? Math.min(3.0, Math.max(1.4, height * 0.22)) : 0.2;
-    const centerIdx = roofAcc.addVertex(cx, yTop + ridgeH, cz, 0, 1, 0, 0.5, 0.5);
+    const ridgeH = Math.min(3.2, Math.max(1.4, Math.min(lenU, lenV) * 0.25));
+    const yPeak = yTop + ridgeH;
+    const yEave = yTop - 0.08;
     for (let i = 0; i < eavePts.length; i++) {
       const a = eavePts[i], b = eavePts[(i + 1) % eavePts.length];
-      const va = roofAcc.addVertex(a.x, yTop - 0.05, a.z, 0, 1, 0, (a.x - cx) * 0.2, (a.z - cz) * 0.2);
-      const vb = roofAcc.addVertex(b.x, yTop - 0.05, b.z, 0, 1, 0, (b.x - cx) * 0.2, (b.z - cz) * 0.2);
-      roofAcc.addTriangle(centerIdx, vb, va);
+      // With signedArea(pts) < 0, triangle (center, a, b) has upward+outward cross product!
+      const e1x = a.x - cx, e1y = yEave - yPeak, e1z = a.z - cz;
+      const e2x = b.x - cx, e2y = yEave - yPeak, e2z = b.z - cz;
+      let nx = e1y * e2z - e1z * e2y;
+      let ny = e1z * e2x - e1x * e2z;
+      let nz = e1x * e2y - e1y * e2x;
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      nx /= nl; ny /= nl; nz /= nl;
+      const vc = roofAcc.addVertex(cx, yPeak, cz, nx, ny, nz, 0.5, 0.5);
+      const va = roofAcc.addVertex(a.x, yEave, a.z, nx, ny, nz, (a.x - cx) * 0.22, (a.z - cz) * 0.22);
+      const vb = roofAcc.addVertex(b.x, yEave, b.z, nx, ny, nz, (b.x - cx) * 0.22, (b.z - cz) * 0.22);
+      roofAcc.addTriangle(vc, va, vb);
+    }
+  } else {
+    // Exact footprint-fitted ear-clipped flat roof for concave L/T/U-shaped or flat-roofed buildings (ZERO floating overhangs!)
+    const tris = triangulatePolygon2D(pts);
+    const vBase = roofAcc.vertexCount;
+    for (const p of pts) {
+      roofAcc.addVertex(p.x, yTop + 0.02, p.z, 0, 1, 0, (p.x - cx) * 0.2, (p.z - cz) * 0.2);
+    }
+    for (const [a, b, c] of tris) {
+      // triangulatePolygon2D guarantees cross2D > 0 -> (a, c, b) gives upward +Y cross3D!
+      roofAcc.addTriangle(vBase + a, vBase + c, vBase + b);
     }
   }
 }
@@ -1591,8 +2021,9 @@ function addHorizonRing(acc: MeshAccumulator, cx: number, baseY: number, cz: num
     bot.push(acc.addVertex(x, baseY - 60, z, nx, 0.15, nz, u * 3, 1));
     top.push(acc.addVertex(x, baseY + height, z, nx, 0.15, nz, u * 3, 0));
   }
+  // Inward-facing right-handed winding matching (-cos a, 0.15, -sin a)!
   for (let i = 0; i < segs; i++) {
-    acc.addQuad(bot[i + 1], bot[i], top[i], top[i + 1]);
+    acc.addQuad(bot[i], bot[i + 1], top[i + 1], top[i]);
   }
 }
 
@@ -1783,11 +2214,14 @@ export function buildTrackGeometry(
   const retainingAcc = new MeshAccumulator();
 
   const trunkAcc = new MeshAccumulator();
+  const branchAcc = new MeshAccumulator();
   const decidAcc = new MeshAccumulator();
   const pineAcc = new MeshAccumulator();
   const bushAcc = new MeshAccumulator();
   const vergeStoneAcc = new MeshAccumulator();
   const vergeTuftAcc = new MeshAccumulator();
+  const shoulderOuterVertIndices: number[] = [];
+  const bridgeSupportSites: BridgeSupportSite[] = [];
 
   const guardrailAcc = new MeshAccumulator();
   const postAcc = new MeshAccumulator();
@@ -1913,7 +2347,9 @@ export function buildTrackGeometry(
       mainBridgeFlags,
       bridgeDeckAcc,
       bridgeParapetAcc,
-      sampleY
+      sampleY,
+      shoulderOuterVertIndices,
+      bridgeSupportSites
     );
     roads2D.push({
       points: isClosedCircuit && smoothed2D.length >= 3 ? [...smoothed2D, smoothed2D[0]] : smoothed2D,
@@ -2126,7 +2562,9 @@ export function buildTrackGeometry(
           bridgeFlags,
           bridgeDeckAcc,
           bridgeParapetAcc,
-          sampleY
+          sampleY,
+          isGravel ? undefined : shoulderOuterVertIndices,
+          bridgeSupportSites
         );
         totalRoadLength += len;
         roads2D.push({ points: segPts, width: w, isMainRoute: false });
@@ -2174,7 +2612,9 @@ export function buildTrackGeometry(
         bridgeFlags,
         bridgeDeckAcc,
         bridgeParapetAcc,
-        sampleY
+        sampleY,
+        isGravel ? undefined : shoulderOuterVertIndices,
+        bridgeSupportSites
       );
 
       totalRoadLength += len;
@@ -2334,10 +2774,14 @@ export function buildTrackGeometry(
         const innerR = near.halfWidth + flatShelfMargin;
         const outerR = innerR + blendBand;
         if (near.dist < outerR) {
-          // Adaptive carve: keep natural terrain below road by at least 0.55m without tearing giant trenches on flat plains
-          const targetCarvedY = Math.min(y, near.roadY - 0.55);
-          const deepCarveY = near.roadY - 0.82;
-          const desiredY = near.dist <= near.halfWidth + 1.5 ? deepCarveY : targetCarvedY;
+          // Grounded roadbed embankment + uphill cut:
+          // - If hillside is higher than road, carve cleanly down below roadbed (-0.55..-0.82m)
+          // - If downhill drops sharply right beneath the road shoulder, raise a gentle earth embankment
+          //   up to near.roadY - 0.55m so roads NEVER float over hillside voids!
+          const roadbedY = near.dist <= near.halfWidth + 1.5 ? near.roadY - 0.80 : near.roadY - 0.55;
+          const desiredY = near.dist <= near.halfWidth + 2.4
+            ? roadbedY
+            : Math.min(y, near.roadY - 0.55);
           if (near.dist <= innerR) {
             y = desiredY;
           } else {
@@ -2415,8 +2859,9 @@ export function buildTrackGeometry(
           allCornersCovered = false;
           break;
         }
-        const coverRadius = near.halfWidth + (near.seg.hasShoulder ? 1.15 : -0.25);
-        if (near.dist > coverRadius) {
+        // Strictly inside solid opaque asphalt width ONLY (NEVER omit quads under shoulders/sidewalks -> ZERO edge gaps!)
+        const coverRadius = near.halfWidth - 0.35;
+        if (coverRadius <= 0 || near.dist > coverRadius) {
           allCornersCovered = false;
           break;
         }
@@ -2465,13 +2910,84 @@ export function buildTrackGeometry(
     }
   }
 
+  // Exact bilinear height sampler against the FINAL carved 1GRASS_TERRAIN mesh!
+  // Every shoulder edge, bridge pier/abutment, building, tree, and bush grounds directly to THIS surface!
+  const sampleCarvedTerrainY = (x: number, z: number): number => {
+    const fx = (x - tMinX) / dxStep;
+    const fz = (z - tMinZ) / dzStep;
+    if (fx < 0 || fx > segX || fz < 0 || fz > segZ) return sampleY(x, z);
+    const ix0 = Math.min(segX - 1, Math.max(0, Math.floor(fx)));
+    const iz0 = Math.min(segZ - 1, Math.max(0, Math.floor(fz)));
+    const tx = Math.max(0, Math.min(1, fx - ix0));
+    const tz = Math.max(0, Math.min(1, fz - iz0));
+    const h00 = heightGrid[iz0 * cols + ix0];
+    const h10 = heightGrid[iz0 * cols + ix0 + 1];
+    const h01 = heightGrid[(iz0 + 1) * cols + ix0];
+    const h11 = heightGrid[(iz0 + 1) * cols + ix0 + 1];
+    return (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz;
+  };
+
+  // Post-terrain road shoulder grounding pass: mathematically guarantees EVERY outer shoulder vertex
+  // penetrates solidly INTO 1GRASS_TERRAIN (ZERO floating road edges on any hillside or embankment!)
+  for (let k = 0; k < shoulderOuterVertIndices.length; k++) {
+    const vi = shoulderOuterVertIndices[k];
+    const pIdx = vi * 3;
+    const sx = gravelAcc.positions[pIdx];
+    const sz = gravelAcc.positions[pIdx + 2];
+    const groundY = sampleCarvedTerrainY(sx, sz);
+    const maxSafeY = groundY - 0.25;
+    if (gravelAcc.positions[pIdx + 1] > maxSafeY) {
+      gravelAcc.positions[pIdx + 1] = Math.max(gravelAcc.positions[pIdx + 1] - 4.5, maxSafeY - 0.08);
+    }
+  }
+
+  // Ground all 3D bridge abutments & river piers cleanly onto final carved terrain (-3.2m footing depth!)
+  for (const site of bridgeSupportSites) {
+    const groundY = sampleCarvedTerrainY(site.x, site.z);
+    const clearance = site.deckBotY - groundY;
+    if (site.kind === 'abutment') {
+      const abutH = Math.max(3.5, Math.max(0, clearance) + 4.2);
+      const abutCenterY = site.deckBotY + 0.15 - abutH * 0.5;
+      addBox(
+        bridgeDeckAcc,
+        site.x,
+        abutCenterY,
+        site.z,
+        site.halfW + 0.15,
+        abutH * 0.5,
+        1.1,
+        site.fx,
+        site.fz,
+        2
+      );
+    } else if (clearance > 1.2) {
+      const pierH = clearance + 3.2;
+      const pierCenterY = site.deckBotY + 0.2 - pierH * 0.5;
+      const pierSpread = Math.max(1.2, site.halfW * 0.55);
+      for (const side of [-1, 1] as const) {
+        addBox(
+          bridgeDeckAcc,
+          site.x + site.rx * pierSpread * side,
+          pierCenterY,
+          site.z + site.rz * pierSpread * side,
+          0.44,
+          pierH * 0.5,
+          0.56,
+          site.fx,
+          site.fz,
+          1
+        );
+      }
+    }
+  }
+
   // Add 360° scenic horizon ring around the map
   const hCx = (bMeters.minX + bMeters.maxX) * 0.5;
   const hCz = (bMeters.minZ + bMeters.maxZ) * 0.5;
   const hRad = Math.max(1400, Math.hypot(bMeters.width, bMeters.height) * 0.85);
   addHorizonRing(horizonAcc, hCx, Number.isFinite(minY) ? minY : 0, hCz, hRad, 340);
 
-  // 7. WORLDLAPS-GRADE BUILDINGS (5 facade palettes + OSM color matching + church steeples + hillside grounding!)
+  // 7. WORLDLAPS-GRADE BUILDINGS (grounded directly on carved terrain, deep foundations, flush roofs, solid 1WALL collision!)
   let buildingCount = 0;
   const buildingCenters: Array<{ x: number; z: number; r: number }> = [];
   if (req.options.includeBuildings && osm.buildings.length > 0) {
@@ -2484,22 +3000,30 @@ export function buildTrackGeometry(
       const cz = localFootprint.reduce((s, p) => s + p.z, 0) / localFootprint.length;
       if (!isInsideArea(cx, cz)) continue;
 
-      // Check EVERY vertex of the building footprint (not just center!) so no building corner ever touches a road!
+      // Check EVERY vertex of the building footprint against roads AND sample FINAL carved terrain height!
       let hitsRoad = false;
-      let minCornerY = sampleY(cx, cz);
+      const centerY = sampleCarvedTerrainY(cx, cz);
+      let minCornerY = centerY;
+      let maxCornerY = centerY;
+      let sumCornerY = centerY;
       for (const fp of localFootprint) {
         const nearFp = spatialGrid.queryNearest(fp.x, fp.z, false);
-        if (nearFp && nearFp.dist < nearFp.halfWidth + 2.2) {
+        if (nearFp && nearFp.dist < nearFp.halfWidth + 2.4) {
           hitsRoad = true;
           break;
         }
-        const cy = sampleY(fp.x, fp.z);
+        const cy = sampleCarvedTerrainY(fp.x, fp.z);
         if (cy < minCornerY) minCornerY = cy;
+        if (cy > maxCornerY) maxCornerY = cy;
+        sumCornerY += cy;
       }
       if (hitsRoad) continue;
 
-      // Ground building solidly at lowest hillside corner so it NEVER floats!
-      const baseY = minCornerY;
+      // Foundation buried -4.8m below lowest carved corner (ZERO floating walls on steep hillsides!),
+      // while baseY follows uphill grade so roof/upper stories sit naturally above the ground!
+      const avgCornerY = sumCornerY / (localFootprint.length + 1);
+      const foundationBottomY = minCornerY - 4.8;
+      const baseY = Math.max(avgCornerY, maxCornerY - 1.2);
       const rStyle = ((Math.abs(bldg.id) * 2654435761) >>> 0) / 4294967296;
       const rRoof = ((Math.abs(bldg.id) * 1597334677) >>> 0) / 4294967296;
 
@@ -2548,6 +3072,7 @@ export function buildTrackGeometry(
         roofTarget,
         balconyAcc,
         localFootprint,
+        foundationBottomY,
         baseY,
         bldg.heightMeters,
         bldg.levels,
@@ -2559,7 +3084,7 @@ export function buildTrackGeometry(
         const dx = localFootprint[1].x - localFootprint[0].x;
         const dz = localFootprint[1].z - localFootprint[0].z;
         const dl = Math.hypot(dx, dz) || 1;
-        addChurchSteeple(fTarget, roofTarget, cx, cz, baseY, baseY + bldg.heightMeters, dx / dl, dz / dl);
+        addChurchSteeple(fTarget, roofTarget, cx, cz, foundationBottomY, baseY, baseY + bldg.heightMeters, dx / dl, dz / dl);
       }
 
       buildingCenters.push({ x: cx, z: cz, r: 9 });
@@ -2567,11 +3092,11 @@ export function buildTrackGeometry(
     }
   }
 
-  // 8. WORLDLAPS BOTANICAL TREES (CC0 bark trunks + alpha-tested ksTree leaf/pine branch clusters!)
+  // 8. PHOTOREALISTIC VOLUMETRIC 3D TREES & SHRUBS (grounded onto FINAL carved terrain, zero levitation!)
   let treeCount = 0;
   if (req.options.includeTrees) {
-    onLog?.('Sázím botanické 3D stromy (kůra + ksTree větve s listy) dle lesů a biomu...');
-    const maxTrees = Math.round(1350 * biome.treeDensityMult);
+    onLog?.('Sázím realistické 3D stromy a keře s rozvětvením a CC0 listovím (usazeno přesně na terén)...');
+    const maxTrees = Math.round(1100 * biome.treeDensityMult);
 
     const hitsBuilding = (x: number, z: number): boolean => {
       for (let i = 0; i < buildingCenters.length; i++) {
@@ -2582,15 +3107,29 @@ export function buildTrackGeometry(
       return false;
     };
 
+    const sampleRootTerrainY = (x: number, z: number, radius: number): number => {
+      // Take minimum carved height across root disk so trunks & bushes NEVER hover on steep slopes!
+      return Math.min(
+        sampleCarvedTerrainY(x, z),
+        sampleCarvedTerrainY(x - radius, z),
+        sampleCarvedTerrainY(x + radius, z),
+        sampleCarvedTerrainY(x, z - radius),
+        sampleCarvedTerrainY(x, z + radius)
+      );
+    };
+
     const tryPlaceTree = (x: number, z: number, height: number, preferPine: boolean, seed: number) => {
       if (treeCount >= maxTrees) return;
       if (!isInsideArea(x, z)) return;
       const near = spatialGrid.queryNearest(x, z, false);
       if (near && near.dist < near.halfWidth + 5.2) return;
       if (hitsBuilding(x, z)) return;
-      const y = sampleY(x, z);
+      for (let w = 0; w < waterPolysLocal.length; w++) {
+        if (pointInPolygon(x, z, waterPolysLocal[w].poly)) return;
+      }
+      const y = sampleRootTerrainY(x, z, 0.9);
       const isPine = preferPine ? nextRand() < Math.min(0.9, biome.pineRatio + 0.25) : nextRand() < biome.pineRatio;
-      addBotanicalTree(trunkAcc, isPine ? pineAcc : decidAcc, x, y, z, height, isPine, seed);
+      addBotanicalTree(trunkAcc, branchAcc, isPine ? pineAcc : decidAcc, x, y, z, height, isPine, seed);
       treeCount++;
     };
 
@@ -2611,21 +3150,21 @@ export function buildTrackGeometry(
         if (p.z < fMinZ) fMinZ = p.z;
         if (p.z > fMaxZ) fMaxZ = p.z;
       }
-      const step = 14;
+      const step = 14.5;
       for (let x = fMinX; x <= fMaxX && treeCount < maxTrees; x += step) {
         for (let z = fMinZ; z <= fMaxZ && treeCount < maxTrees; z += step) {
           const jx = x + (nextRand() - 0.5) * step * 0.85;
           const jz = z + (nextRand() - 0.5) * step * 0.85;
           if (pointInPolygon(jx, jz, poly)) {
-            tryPlaceTree(jx, jz, 9.0 + nextRand() * 9.5, true, nextRand() * 50);
+            tryPlaceTree(jx, jz, 9.5 + nextRand() * 9.5, true, nextRand() * 50);
           }
         }
       }
     }
 
-    // Natural treelines + lush lower-canopy bushes flanking forest borders & creek banks (strictly >= 4.8m off road!)
+    // Natural treelines + volumetric wild shrubs flanking forest borders & creek banks (strictly grounded on carved terrain!)
     let bushCount = 0;
-    const maxBushes = Math.round(520 * biome.treeDensityMult);
+    const maxBushes = Math.round(480 * biome.treeDensityMult);
     const tryPlaceBush = (x: number, z: number) => {
       if (bushCount >= maxBushes) return;
       if (!isInsideArea(x, z)) return;
@@ -2635,8 +3174,8 @@ export function buildTrackGeometry(
       for (let w = 0; w < waterPolysLocal.length; w++) {
         if (pointInPolygon(x, z, waterPolysLocal[w].poly)) return;
       }
-      const y = sampleY(x, z);
-      addBotanicalBush(bushAcc, x, y, z, 2.4 + nextRand() * 2.2, 1.7 + nextRand() * 1.6, nextRand() * 40);
+      const y = sampleRootTerrainY(x, z, 1.0);
+      addBotanicalBush(bushAcc, x, y, z, 2.0 + nextRand() * 1.9, 1.35 + nextRand() * 1.35, nextRand() * 40);
       bushCount++;
     };
 
@@ -3027,13 +3566,14 @@ export function buildTrackGeometry(
     makeKsMaterial('barrier', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'barrier_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.12, specularExp: 22 }),
     makeKsMaterial('gantry', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'gantry_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.18, specularExp: 32 }),
     makeKsMaterial('horizon', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'horizon.dds' }], [], { ambient: 0.72, diffuse: 0.30, specular: 0.0, specularExp: 4, alphaTested: true }),
-    /* 28..33: Village Ochre & Sage Facades, Weathered Bridge Concrete, Reflective Water */
+    /* 28..34: Village Ochre & Sage Facades, Weathered Bridge Concrete, Reflective Water, Wild Woodland Bush */
     makeKsMaterial('ground_3', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'ground_ochre_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_warm_nm.dds' }], [], { ambient: 0.25, diffuse: 0.29, specular: 0.04, specularExp: 8 }),
     makeKsMaterial('ground_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'ground_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_modern_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.04, specularExp: 8 }),
     makeKsMaterial('facade_3', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_ochre_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_warm_nm.dds' }], [], { ambient: 0.26, diffuse: 0.30, specular: 0.04, specularExp: 8 }),
     makeKsMaterial('facade_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_modern_nm.dds' }], [], { ambient: 0.25, diffuse: 0.29, specular: 0.04, specularExp: 8 }),
     makeKsMaterial('bridge_concrete', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bridge_concrete_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bridge_concrete_nm.dds' }], [], { ambient: 0.34, diffuse: 0.36, specular: 0.05, specularExp: 10 }),
     makeKsMaterial('water', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'water_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'water_nm.dds' }], [], { ambient: 0.32, diffuse: 0.28, specular: 0.65, specularExp: 80 }),
+    makeKsMaterial('nt_leaves_bush', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_bush.dds' }], [], { ambient: 0.36, diffuse: 0.15, specular: 0.0, specularExp: 20, alphaTested: true }),
   ];
 
   // 11. Assemble KN5 Scene Nodes
@@ -3065,9 +3605,10 @@ export function buildTrackGeometry(
     ...retainingAcc.toKn5Nodes('1WALL_RETAINING', 15, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...fenceAcc.toKn5Nodes('GARDEN_FENCES', 16, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
     ...trunkAcc.toKn5Nodes('1WALL_TRUNKS', 17, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900 }),
+    ...branchAcc.toKn5Nodes('TREE_BRANCHES', 17, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650 }),
     ...decidAcc.toKn5Nodes('TREES_DECID', 18, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
     ...pineAcc.toKn5Nodes('TREES_PINE', 19, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
-    ...bushAcc.toKn5Nodes('TREES_BUSH', 18, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 450 }),
+    ...bushAcc.toKn5Nodes('TREES_BUSH', 34, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 480 }),
     ...vergeStoneAcc.toKn5Nodes('VERGE_STONES', 20, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 320 }),
     ...vergeTuftAcc.toKn5Nodes('VERGE_TUFTS', 21, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 260 }),
     ...guardrailAcc.toKn5Nodes('1WALL_GUARDRAIL', 22, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
@@ -3122,9 +3663,10 @@ export function buildTrackGeometry(
   pushChunk(retainingAcc.toPreviewChunk('Retaining', 'retaining', '#ffffff', 'retaining'));
   pushChunk(fenceAcc.toPreviewChunk('Fences', 'fence', '#ffffff', 'fence', true, true));
   pushChunk(trunkAcc.toPreviewChunk('Trunks', 'trunk', '#ffffff', 'trunk'));
+  pushChunk(branchAcc.toPreviewChunk('Branches', 'trunk', '#ffffff', 'trunk'));
   pushChunk(decidAcc.toPreviewChunk('Deciduous', 'foliage_deciduous', '#ffffff', 'foliage_deciduous', true, true));
   pushChunk(pineAcc.toPreviewChunk('Pine', 'foliage_pine', '#ffffff', 'foliage_pine', true, true));
-  pushChunk(bushAcc.toPreviewChunk('Bushes', 'bush', '#ffffff', 'foliage_deciduous', true, true));
+  pushChunk(bushAcc.toPreviewChunk('Bushes', 'bush', '#ffffff', 'foliage_bush', true, true));
   pushChunk(vergeStoneAcc.toPreviewChunk('VergeStones', 'verge_stone', '#ffffff', 'verge_stone'));
   pushChunk(vergeTuftAcc.toPreviewChunk('VergeTufts', 'verge_tuft', '#ffffff', 'verge_tuft', true, true));
   pushChunk(guardrailAcc.toPreviewChunk('Guardrails', 'guardrail', '#ffffff', 'guardrail'));

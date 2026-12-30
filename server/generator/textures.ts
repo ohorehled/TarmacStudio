@@ -842,19 +842,33 @@ export function generateTrackTextures(
   previewTextures['roof_tile'] = rgbaToJpegDataUrl(roofClay, 512, 80);
   previewTextures['roof_slate'] = rgbaToJpegDataUrl(roofSlate, 512, 80);
 
-  // 5. WORLDLAPS-STYLE BOTANICAL TREES (CC0 Bark + Alpha-Tested Leaf/Pine Sprigs + Verge Tufts + Fences)
+  // 5. PHOTOREALISTIC CC0 BOTANICAL TREES & SHRUBS (2x2 Photo-Composited Poly Haven Leaf/Spruce Atlases!)
   const barkDiff = loadOrFallback('tree_bark_diff', 512, [92, 72, 52]);
   const barkNm = loadOrFallback('tree_bark_nm', 512, [128, 128, 255]);
   textures.set('nt_bark.dds', encodeDdsDXT1(barkDiff.rgba, 512, 512));
   textures.set('nt_bark_nm.dds', encodeDdsRGBA8888(barkNm.rgba, 512, 512));
   previewTextures['trunk'] = rgbaToJpegDataUrl(barkDiff, 256, 78);
 
-  const leavesDecid = generateBotanicalLeavesTexture(512, false, biome.foliageTint, 101);
-  const leavesPine = generateBotanicalLeavesTexture(512, true, biome.foliageTint, 202);
-  textures.set('nt_leaves_decid.dds', encodeDdsDXT5(leavesDecid.rgba, 512, 512));
-  textures.set('nt_leaves_pine.dds', encodeDdsDXT5(leavesPine.rgba, 512, 512));
-  previewTextures['foliage_deciduous'] = rgbaToPngDataUrl(leavesDecid, 256);
-  previewTextures['foliage_pine'] = rgbaToPngDataUrl(leavesPine, 256);
+  const loadedDecid = loadPbrFile('foliage_decid', 1024);
+  const loadedPine = loadPbrFile('foliage_pine', 1024);
+  const loadedBush = loadPbrFile('foliage_bush', 1024);
+
+  const leavesDecid = loadedDecid
+    ? tintCopy(loadedDecid, ...biome.foliageTint)
+    : generateBotanicalLeavesTexture(512, false, biome.foliageTint, 101);
+  const leavesPine = loadedPine
+    ? tintCopy(loadedPine, ...biome.foliageTint)
+    : generateBotanicalLeavesTexture(512, true, biome.foliageTint, 202);
+  const leavesBush = loadedBush
+    ? tintCopy(loadedBush, ...biome.foliageTint)
+    : generateBotanicalLeavesTexture(512, false, biome.foliageTint, 303);
+
+  textures.set('nt_leaves_decid.dds', encodeDdsDXT5(leavesDecid.rgba, leavesDecid.width, leavesDecid.height));
+  textures.set('nt_leaves_pine.dds', encodeDdsDXT5(leavesPine.rgba, leavesPine.width, leavesPine.height));
+  textures.set('nt_leaves_bush.dds', encodeDdsDXT5(leavesBush.rgba, leavesBush.width, leavesBush.height));
+  previewTextures['foliage_deciduous'] = rgbaToPngDataUrl(leavesDecid, 512);
+  previewTextures['foliage_pine'] = rgbaToPngDataUrl(leavesPine, 512);
+  previewTextures['foliage_bush'] = rgbaToPngDataUrl(leavesBush, 512);
 
   const vergeTuft = generateVergeTuftTexture(256, biome.foliageTint);
   textures.set('verge_tuft.dds', encodeDdsDXT5(vergeTuft.rgba, 256, 256));

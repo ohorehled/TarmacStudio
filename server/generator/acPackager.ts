@@ -262,9 +262,9 @@ VIBRATION_GAIN=0.20
 VIBRATION_LENGTH=0.6
 
 [SURFACE_4]
-KEY=WALL
-FRICTION=0.5
-DAMPING=0
+KEY=WATER
+FRICTION=0.25
+DAMPING=1.0
 WAV=
 WAV_PITCH=0
 FF_EFFECT=NULL
@@ -394,7 +394,7 @@ function buildCspExtConfig(req: TrackGenerationRequest, built: BuiltTrackResult)
     '',
     '; WorldLaps foliage & asphalt lighting calibration',
     '[MATERIAL_ADJUSTMENT_FOLIAGE]',
-    'MATERIALS=nt_leaves_decid, nt_leaves_pine, verge_tuft',
+    'MATERIALS=nt_leaves_decid, nt_leaves_pine, nt_leaves_bush, verge_tuft',
     'KEY_0=ksAmbient',
     'VALUE_0=0.36',
     'KEY_1=ksDiffuse',

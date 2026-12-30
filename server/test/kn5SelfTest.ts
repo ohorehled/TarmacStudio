@@ -108,6 +108,24 @@ async function runSelfTest() {
           { lat: 49.4020, lon: 17.8950 },
         ],
       },
+      {
+        id: 102,
+        heightMeters: 7.5,
+        levels: 2,
+        roofShape: 'gabled',
+        buildingType: 'house',
+        color: 'green',
+        // Concave L-shaped village farmhouse (must get exact footprint roof, ZERO overhanging floating roof!)
+        footprint: [
+          { lat: 49.4032, lon: 17.8955 },
+          { lat: 49.4032, lon: 17.8959 },
+          { lat: 49.4034, lon: 17.8959 },
+          { lat: 49.4034, lon: 17.8957 },
+          { lat: 49.4036, lon: 17.8957 },
+          { lat: 49.4036, lon: 17.8955 },
+          { lat: 49.4032, lon: 17.8955 },
+        ],
+      },
     ],
     trees: [
       { lat: 49.402, lon: 17.891, heightMeters: 12 },
@@ -281,11 +299,49 @@ async function runSelfTest() {
     `Verified v0.3.0: 3D bridges (max grade ${(maxGradeStep * 100).toFixed(1)}%), seamless village junction (join dist ${minJoinDist.toFixed(2)}m vs halfW ${built.mainRouteHalfWidth.toFixed(2)}m), 3D rivers & ponds!`
   );
 
+  // Verify 100% outward right-handed AC KN5 winding on EVERY single-sided solid mesh
+  // (guarantees zero backface-culled walls/roofs/trunks AND 100% solid 1WALL_* crash physics!)
+  const doubleSidedPrefixes = ['TREES_DECID', 'TREES_PINE', 'TREES_BUSH', 'VERGE_TUFTS', 'GARDEN_FENCES'];
+  for (const node of built.kn5Scene.rootNode.children) {
+    if (!node.mesh) continue;
+    if (doubleSidedPrefixes.some((p) => node.name.startsWith(p))) continue;
+    const p = node.mesh.positions;
+    const nm = node.mesh.normals;
+    const idx = node.mesh.indices;
+    let badWinding = 0;
+    for (let t = 0; t < idx.length; t += 3) {
+      const a = idx[t] * 3, b = idx[t + 1] * 3, c = idx[t + 2] * 3;
+      const e1x = p[b] - p[a], e1y = p[b + 1] - p[a + 1], e1z = p[b + 2] - p[a + 2];
+      const e2x = p[c] - p[a], e2y = p[c + 1] - p[a + 1], e2z = p[c + 2] - p[a + 2];
+      const cx = e1y * e2z - e1z * e2y;
+      const cy = e1z * e2x - e1x * e2z;
+      const cz = e1x * e2y - e1y * e2x;
+      const area = Math.hypot(cx, cy, cz);
+      if (area < 1e-6) continue;
+      const dot = cx * nm[a] + cy * nm[a + 1] + cz * nm[a + 2];
+      if (dot < -1e-4) badWinding++;
+    }
+    if (badWinding > 0) {
+      throw new Error(`Inverted triangle winding detected in '${node.name}': ${badWinding} inverted tris!`);
+    }
+  }
+  console.log('Verified: 100% outward AC KN5 triangle winding across ALL roads, terrain, walls, roofs, bridges, trunks & horizon!');
+
   const outZip = path.resolve(process.cwd(), 'output', '_selftest_v3.zip');
   const zipBytes = await packageAssettoCorsaZip('selftest_v3', req, built, kn5Buf, null, outZip);
   if (!fs.existsSync(outZip) || zipBytes < 100_000) {
     throw new Error(`ZIP archive creation failed (size=${zipBytes})`);
   }
+  // Verify surfaces.ini inside ZIP does NOT define KEY=WALL (defining KEY=WALL breaks hardcoded AC 1WALL solid collision!)
+  const AdmZip = (await import('adm-zip')).default;
+  const z = new AdmZip(outZip);
+  const surfEntry = z.getEntry('content/tracks/selftest_v3/data/surfaces.ini');
+  if (!surfEntry) throw new Error('surfaces.ini missing from ZIP!');
+  const surfText = surfEntry.getData().toString('utf8');
+  if (/KEY\s*=\s*WALL/i.test(surfText)) {
+    throw new Error('surfaces.ini MUST NOT contain KEY=WALL (breaks AC solid 1WALL collision)!');
+  }
+  console.log('Verified: surfaces.ini omits KEY=WALL so AC hardcoded 1WALL_* solid collision is 100% active!');
   console.log(`ZIP package created successfully: ${outZip} (${(zipBytes / 1024).toFixed(1)} KB)`);
   fs.unlinkSync(outZip);
 
