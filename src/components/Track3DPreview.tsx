@@ -249,6 +249,13 @@ export const Track3DPreview: React.FC<Track3DPreviewProps> = ({
         chunk.category === 'building_brick' ||
         chunk.category === 'building_ochre' ||
         chunk.category === 'building_sage' ||
+        chunk.category === 'building_peach' ||
+        chunk.category === 'building_plinth' ||
+        chunk.category === 'building_window' ||
+        chunk.category === 'building_trim' ||
+        chunk.category === 'building_door' ||
+        chunk.category === 'building_metal' ||
+        chunk.category === 'building_chimney' ||
         chunk.category === 'roof_tile' ||
         chunk.category === 'roof_slate' ||
         chunk.category === 'balcony' ||
@@ -261,7 +268,13 @@ export const Track3DPreview: React.FC<Track3DPreviewProps> = ({
         chunk.category === 'foliage_pine' ||
         chunk.category === 'bush' ||
         chunk.category === 'verge_tuft';
-      const isMetallic = chunk.category === 'guardrail' || chunk.category === 'lamp' || chunk.category === 'gantry' || chunk.category === 'balcony';
+      const isMetallic =
+        chunk.category === 'guardrail' ||
+        chunk.category === 'lamp' ||
+        chunk.category === 'gantry' ||
+        chunk.category === 'balcony' ||
+        chunk.category === 'building_metal' ||
+        chunk.category === 'building_window';
       const isHorizon = chunk.category === 'horizon';
 
       const mappedTex = isTerrain

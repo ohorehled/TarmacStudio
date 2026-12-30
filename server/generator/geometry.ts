@@ -1779,41 +1779,104 @@ function isConvexPolygon2D(pts: Vec2[]): boolean {
 }
 
 /**
- * WorldLaps-Grade Building Generator (100% outward-wound walls, grounded hillside foundations, flush roofs!):
- * - Separate ground floor (ground_*) & upper floors (facade_*) with verified outward AC KN5 normals & winding
- * - True oriented Gable Roof ONLY on truly rectangular footprints (>=85% OBB fill), with solid underside eaves
- * - Convex hip roof or exact ear-clipped footprint roof on L-shaped/complex footprints (ZERO floating roof corners!)
- * - 3D Balconies with concrete floor slab + iron railings on multi-story residential buildings!
+ * Clips a 2D polygon against the half-plane: dot(p - origin, normal) >= dMin (Sutherland-Hodgman).
+ * Used to split long monolithic OSM row-house blocks into realistic 8-15 m wide individual houses!
  */
-function addWorldLapsBuilding(
-  groundAcc: MeshAccumulator,
-  facadeAcc: MeshAccumulator,
-  roofAcc: MeshAccumulator,
-  balconyAcc: MeshAccumulator,
+function clipPolyHalfPlane2D(
+  pts: Vec2[],
+  ox: number,
+  oz: number,
+  nx: number,
+  nz: number,
+  dMin: number
+): Vec2[] {
+  if (pts.length < 3) return [];
+  const out: Vec2[] = [];
+  const evalD = (p: Vec2) => (p.x - ox) * nx + (p.z - oz) * nz - dMin;
+
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    const da = evalD(a);
+    const db = evalD(b);
+    const aIn = da >= -1e-4;
+    const bIn = db >= -1e-4;
+
+    if (aIn && bIn) {
+      out.push(b);
+    } else if (aIn && !bIn) {
+      const t = da / (da - db || 1e-6);
+      out.push({ x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t });
+    } else if (!aIn && bIn) {
+      const t = da / (da - db || 1e-6);
+      out.push({ x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t });
+      out.push(b);
+    }
+  }
+  // Remove near-duplicate vertices
+  const clean: Vec2[] = [];
+  for (const p of out) {
+    const prev = clean[clean.length - 1];
+    if (!prev || Math.hypot(p.x - prev.x, p.z - prev.z) > 0.12) clean.push(p);
+  }
+  if (clean.length > 2 && Math.hypot(clean[0].x - clean[clean.length - 1].x, clean[0].z - clean[clean.length - 1].z) < 0.12) {
+    clean.pop();
+  }
+  return clean.length >= 3 ? clean : [];
+}
+
+interface BuildingParcel {
+  footprint: Vec2[];
+  parcelId: number;
+  sliceIndex: number;
+  totalSlices: number;
+  splitAxisX: number;
+  splitAxisZ: number;
+  partyCx: number;
+  partyCz: number;
+  partyUMin: number | null;
+  partyUMax: number | null;
+}
+
+const NON_SPLITTING_BUILDING_TYPES = new Set([
+  'industrial',
+  'warehouse',
+  'church',
+  'cathedral',
+  'chapel',
+  'school',
+  'hospital',
+  'sports_hall',
+  'supermarket',
+  'retail',
+  'barn',
+  'farm_auxiliary',
+  'train_station',
+  'greenhouse',
+  'hangar',
+  'stadium',
+]);
+
+/**
+ * Splits long monolithic OSM footprints (e.g. village row-houses / terraces >= 17.5 m long)
+ * into individual realistic houses 8-15 m wide using exact Sutherland-Hodgman polygon clipping!
+ */
+function splitLongBuildingFootprint(
   footprintRaw: Vec2[],
-  foundationBottomY: number,
-  baseY: number,
-  height: number,
-  levels: number,
-  roofShape: 'flat' | 'gabled',
-  addBalconies: boolean
-): void {
+  bldgId: number,
+  buildingType: string
+): BuildingParcel[] {
   let pts = footprintRaw.slice();
   if (pts.length > 2) {
     const f = pts[0], l = pts[pts.length - 1];
-    if (Math.hypot(f.x - l.x, f.z - l.z) < 0.1) pts.pop();
+    if (Math.hypot(f.x - l.x, f.z - l.z) < 0.12) pts.pop();
   }
-  if (pts.length < 3) return;
+  if (pts.length < 3) return [];
   if (polygonSignedArea(pts) > 0) pts = pts.reverse();
 
   const polyArea = Math.abs(polygonSignedArea(pts));
-  if (polyArea < 6.0) return; // Skip tiny degenerate OSM fragments
+  if (polyArea < 6.0) return [];
 
-  const yBottom = foundationBottomY;
-  const groundTop = baseY + Math.min(height, 3.3);
-  const yTop = baseY + height;
-
-  // Find principal axis from longest wall edge (for true oriented gable roof!)
   let cx = 0, cz = 0;
   for (const p of pts) { cx += p.x; cz += p.z; }
   cx /= pts.length;
@@ -1834,9 +1897,367 @@ function addWorldLapsBuilding(
   const perpX = -axisZ;
   const perpZ = axisX;
 
-  // Extrude Ground Floor (yBottom..groundTop) and Upper Floors (groundTop..yTop) separately!
-  // With polygonSignedArea(pts) < 0, outward normal of edge a->b is (-dz/len, 0, +dx/len) matching cross(g1-g0, g2-g0)!
-  let uAccum = 0;
+  let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+  for (const p of pts) {
+    const du = (p.x - cx) * axisX + (p.z - cz) * axisZ;
+    const dv = (p.x - cx) * perpX + (p.z - cz) * perpZ;
+    if (du < minU) minU = du;
+    if (du > maxU) maxU = du;
+    if (dv < minV) minV = dv;
+    if (dv > maxV) maxV = dv;
+  }
+  const lenU = maxU - minU;
+  const lenV = maxV - minV;
+  const obbFill = lenU * lenV > 1 ? polyArea / (lenU * lenV) : 0;
+
+  const shouldSplit =
+    !NON_SPLITTING_BUILDING_TYPES.has(buildingType) &&
+    lenU >= 17.5 &&
+    lenV >= 4.0 &&
+    lenV <= 19.0 &&
+    obbFill >= 0.72;
+
+  if (!shouldSplit) {
+    return [
+      {
+        footprint: pts,
+        parcelId: bldgId,
+        sliceIndex: 0,
+        totalSlices: 1,
+        splitAxisX: axisX,
+        splitAxisZ: axisZ,
+        partyCx: cx,
+        partyCz: cz,
+        partyUMin: null,
+        partyUMax: null,
+      },
+    ];
+  }
+
+  // Choose parcel count so each house sits cleanly in the 8.0 - 15.0 m width range!
+  const minCount = Math.max(2, Math.ceil(lenU / 14.8));
+  const maxCount = Math.max(minCount, Math.floor(lenU / 8.2));
+  const targetCount = Math.max(minCount, Math.min(maxCount, Math.round(lenU / 11.2)));
+
+  const rawWeights: number[] = [];
+  let sumW = 0;
+  for (let i = 0; i < targetCount; i++) {
+    const h = (((Math.abs(bldgId * 73 + i * 197 + 13) * 2654435761) >>> 0) / 4294967296);
+    const w = 0.84 + h * 0.34; // Natural variation in lot widths (8-15m!)
+    rawWeights.push(w);
+    sumW += w;
+  }
+
+  const parcels: BuildingParcel[] = [];
+  let curU = minU;
+  for (let i = 0; i < targetCount; i++) {
+    const segW = i === targetCount - 1 ? maxU - curU : (rawWeights[i] / sumW) * lenU;
+    const nextU = curU + segW;
+    const clippedA = clipPolyHalfPlane2D(pts, cx, cz, axisX, axisZ, curU);
+    const clippedB = clipPolyHalfPlane2D(clippedA, cx, cz, -axisX, -axisZ, -nextU);
+    if (clippedB.length >= 3 && Math.abs(polygonSignedArea(clippedB)) >= 14.0) {
+      parcels.push({
+        footprint: clippedB,
+        parcelId: bldgId * 37 + i,
+        sliceIndex: i,
+        totalSlices: targetCount,
+        splitAxisX: axisX,
+        splitAxisZ: axisZ,
+        partyCx: cx,
+        partyCz: cz,
+        partyUMin: i > 0 ? curU : null,
+        partyUMax: i < targetCount - 1 ? nextU : null,
+      });
+    }
+    curU = nextU;
+  }
+
+  return parcels.length > 0
+    ? parcels
+    : [
+        {
+          footprint: pts,
+          parcelId: bldgId,
+          sliceIndex: 0,
+          totalSlices: 1,
+          splitAxisX: axisX,
+          splitAxisZ: axisZ,
+          partyCx: cx,
+          partyCz: cz,
+          partyUMin: null,
+          partyUMax: null,
+        },
+      ];
+}
+
+interface BuildingDetailAccumulators {
+  plinthAcc: MeshAccumulator;
+  windowAcc: MeshAccumulator;
+  trimAcc: MeshAccumulator;
+  doorAcc: MeshAccumulator;
+  metalAcc: MeshAccumulator;
+  chimneyAcc: MeshAccumulator;
+}
+
+/**
+ * Architectural Central-European Building Generator (v0.4.1):
+ * - Real metric dimensions: floor = 3.0 m, door = 0.90 x 2.10 m, window = 1.20 x 1.40 m, UV mapped in meters!
+ * - True 13 cm recessed windows with 3D frames, mullions, transoms & protruding sills (parapety)
+ * - 3D recessed entrance door ONLY on the street-facing wall
+ * - Separate dressed-stone plinth (sokl) extending -4.8 m into hillsides (1WALL_PLINTH)
+ * - Smooth clean pastel gables (optionally 1 small centered attic window on larger houses — never wallpaper!)
+ * - 0.45 m roof overhangs with solid soffits, 3D metal eaves gutters (okapy), downspouts & masonry chimneys (komíny)
+ * - 100% outward right-handed AC KN5 winding across all walls, reveals, trim, roofs & 1WALL_* collision meshes!
+ */
+function addDetailedBuilding(
+  facadeAcc: MeshAccumulator,
+  roofAcc: MeshAccumulator,
+  balconyAcc: MeshAccumulator,
+  detail: BuildingDetailAccumulators,
+  parcel: BuildingParcel,
+  foundationBottomY: number,
+  baseY: number,
+  height: number,
+  levels: number,
+  roofShape: 'flat' | 'gabled',
+  buildingType: string,
+  streetDirX: number,
+  streetDirZ: number,
+  addBalconies: boolean,
+  highDetail: boolean
+): void {
+  let pts = parcel.footprint.slice();
+  if (pts.length > 2) {
+    const f = pts[0], l = pts[pts.length - 1];
+    if (Math.hypot(f.x - l.x, f.z - l.z) < 0.1) pts.pop();
+  }
+  if (pts.length < 3) return;
+  if (polygonSignedArea(pts) > 0) pts = pts.reverse();
+
+  const polyArea = Math.abs(polygonSignedArea(pts));
+  if (polyArea < 6.0) return;
+
+  const FLOOR_H = 3.0;
+  const PLASTER_TILE = 4.0; // 1 UV = 4.0 m x 4.0 m real metric plaster
+  const PLINTH_TILE_W = 2.0;
+  const PLINTH_TILE_H = 1.0;
+  const WIN_W = 1.20;
+  const WIN_H = 1.40;
+  const WIN_SILL_H = 0.90;
+  const WIN_RECESS = 0.13; // 13 cm true 3D window recess
+  const DOOR_W = 0.90;
+  const DOOR_H = 2.10;
+  const DOOR_RECESS = 0.12;
+
+  const isUtility =
+    buildingType === 'garage' ||
+    buildingType === 'garages' ||
+    buildingType === 'shed' ||
+    buildingType === 'hut' ||
+    buildingType === 'greenhouse' ||
+    buildingType === 'barn' ||
+    buildingType === 'farm_auxiliary' ||
+    buildingType === 'industrial' ||
+    buildingType === 'warehouse';
+  const isChurch = buildingType === 'church' || buildingType === 'cathedral' || buildingType === 'chapel';
+
+  const plinthH = isUtility ? 0.35 : 0.55;
+  const yBottom = foundationBottomY;
+  const yPlinthTop = baseY + Math.min(plinthH, height * 0.25);
+  const yTop = baseY + height;
+  const actualFloors = Math.max(1, Math.min(12, levels));
+  const floorStep = height / actualFloors;
+
+  let cx = 0, cz = 0;
+  for (const p of pts) { cx += p.x; cz += p.z; }
+  cx /= pts.length;
+  cz /= pts.length;
+
+  // Principal axis (longest edge, or split axis for terraced parcels so roofs align cleanly!)
+  let bestEdgeLen = 0;
+  let axisX = 1, axisZ = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const len = Math.hypot(dx, dz);
+    if (len > bestEdgeLen) {
+      bestEdgeLen = len;
+      axisX = dx / (len || 1);
+      axisZ = dz / (len || 1);
+    }
+  }
+  if (parcel.totalSlices > 1) {
+    // Keep terraced row houses' ridge running cleanly along the row!
+    axisX = parcel.splitAxisX;
+    axisZ = parcel.splitAxisZ;
+  }
+  const perpX = -axisZ;
+  const perpZ = axisX;
+
+  const isPartyEdge = (a: Vec2, b: Vec2, nx: number, nz: number): boolean => {
+    if (parcel.partyUMin === null && parcel.partyUMax === null) return false;
+    const dotA = Math.abs(nx * parcel.splitAxisX + nz * parcel.splitAxisZ);
+    if (dotA < 0.88) return false;
+    const mx = (a.x + b.x) * 0.5;
+    const mz = (a.z + b.z) * 0.5;
+    const uMid = (mx - parcel.partyCx) * parcel.splitAxisX + (mz - parcel.partyCz) * parcel.splitAxisZ;
+    if (parcel.partyUMin !== null && Math.abs(uMid - parcel.partyUMin) < 0.45) return true;
+    if (parcel.partyUMax !== null && Math.abs(uMid - parcel.partyUMax) < 0.45) return true;
+    return false;
+  };
+
+  // Detect the single street-facing wall edge (ONLY this edge receives the 0.90 x 2.10 m entrance door!)
+  let streetEdgeIdx = -1;
+  let bestStreetDot = 0.22;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const len = Math.hypot(dx, dz);
+    if (len < 3.0) continue;
+    const nx = -dz / len, nz = dx / len;
+    if (isPartyEdge(a, b, nx, nz)) continue;
+    const d = nx * streetDirX + nz * streetDirZ;
+    // Slight preference for longer front walls when nearly equal
+    const score = d + Math.min(0.12, len * 0.008);
+    if (d > 0.22 && score > bestStreetDot) {
+      bestStreetDot = score;
+      streetEdgeIdx = i;
+    }
+  }
+
+  const seedHash = (n: number) => (((Math.abs(parcel.parcelId * 97 + n * 31) * 2654435761) >>> 0) / 4294967296);
+
+  // Helper: emit an outward-wound wall quad along wall (a -> b) at signed outward offset `outOff`
+  const emitWallQuad = (
+    acc: MeshAccumulator,
+    a: Vec2, tx: number, tz: number, nx: number, nz: number,
+    s0: number, s1: number, y0: number, y1: number,
+    outOff: number,
+    tileW: number, tileH: number, yRef: number,
+    unitUV = false
+  ) => {
+    if (s1 - s0 < 0.02 || y1 - y0 < 0.02) return;
+    const x0 = a.x + tx * s0 + nx * outOff;
+    const z0 = a.z + tz * s0 + nz * outOff;
+    const x1 = a.x + tx * s1 + nx * outOff;
+    const z1 = a.z + tz * s1 + nz * outOff;
+    const u0 = unitUV ? 0 : s0 / tileW;
+    const u1 = unitUV ? 1 : s1 / tileW;
+    const vBot = unitUV ? 1 : (yRef - y0) / tileH;
+    const vTop = unitUV ? 0 : (yRef - y1) / tileH;
+    const v0 = acc.addVertex(x0, y0, z0, nx, 0, nz, u0, vBot, tx, 0, tz);
+    const v1 = acc.addVertex(x1, y0, z1, nx, 0, nz, u1, vBot, tx, 0, tz);
+    const v2 = acc.addVertex(x1, y1, z1, nx, 0, nz, u1, vTop, tx, 0, tz);
+    const v3 = acc.addVertex(x0, y1, z0, nx, 0, nz, u0, vTop, tx, 0, tz);
+    acc.addQuad(v0, v1, v2, v3);
+  };
+
+  // Helper: emit 4 outward-wound recessed plaster reveal/jamb quads (depth = 10-15 cm inward!)
+  const emitRecessJambs = (
+    acc: MeshAccumulator,
+    a: Vec2, tx: number, tz: number, nx: number, nz: number,
+    s0: number, s1: number, y0: number, y1: number, depth: number,
+    includeBottom: boolean
+  ) => {
+    const ox0 = a.x + tx * s0, oz0 = a.z + tz * s0;
+    const ox1 = a.x + tx * s1, oz1 = a.z + tz * s1;
+    const ix0 = ox0 - nx * depth, iz0 = oz0 - nz * depth;
+    const ix1 = ox1 - nx * depth, iz1 = oz1 - nz * depth;
+    const uD = depth / PLASTER_TILE;
+    const vH = (y1 - y0) / PLASTER_TILE;
+    const uW = (s1 - s0) / PLASTER_TILE;
+
+    // Left jamb (normal +T = (-N) x Up)
+    {
+      const j0 = acc.addVertex(ox0, y0, oz0, tx, 0, tz, 0, vH);
+      const j1 = acc.addVertex(ix0, y0, iz0, tx, 0, tz, uD, vH);
+      const j2 = acc.addVertex(ix0, y1, iz0, tx, 0, tz, uD, 0);
+      const j3 = acc.addVertex(ox0, y1, oz0, tx, 0, tz, 0, 0);
+      acc.addQuad(j0, j1, j2, j3);
+    }
+    // Right jamb (normal -T = (+N) x Up)
+    {
+      const j0 = acc.addVertex(ix1, y0, iz1, -tx, 0, -tz, 0, vH);
+      const j1 = acc.addVertex(ox1, y0, oz1, -tx, 0, -tz, uD, vH);
+      const j2 = acc.addVertex(ox1, y1, oz1, -tx, 0, -tz, uD, 0);
+      const j3 = acc.addVertex(ix1, y1, iz1, -tx, 0, -tz, 0, 0);
+      acc.addQuad(j0, j1, j2, j3);
+    }
+    // Top lintel reveal underside (normal -Up = T x N)
+    {
+      const j0 = acc.addVertex(ix0, y1, iz0, 0, -1, 0, 0, 0);
+      const j1 = acc.addVertex(ix1, y1, iz1, 0, -1, 0, uW, 0);
+      const j2 = acc.addVertex(ox1, y1, oz1, 0, -1, 0, uW, uD);
+      const j3 = acc.addVertex(ox0, y1, oz0, 0, -1, 0, 0, uD);
+      acc.addQuad(j0, j1, j2, j3);
+    }
+    // Bottom sill reveal top (normal +Up = N x T)
+    if (includeBottom) {
+      const j0 = acc.addVertex(ix0, y0, iz0, 0, 1, 0, 0, 0);
+      const j1 = acc.addVertex(ox0, y0, oz0, 0, 1, 0, 0, uD);
+      const j2 = acc.addVertex(ox1, y0, oz1, 0, 1, 0, uW, uD);
+      const j3 = acc.addVertex(ix1, y0, iz1, 0, 1, 0, uW, 0);
+      acc.addQuad(j0, j1, j2, j3);
+    }
+  };
+
+  // Helper: add 3D window frame, central mullion, upper transom & protruding sill (parapet)
+  const emitWindowTrimAndSill = (
+    a: Vec2, tx: number, tz: number, nx: number, nz: number,
+    s0: number, s1: number, y0: number, y1: number, depth: number
+  ) => {
+    const sMid = (s0 + s1) * 0.5;
+    const w = s1 - s0;
+    const h = y1 - y0;
+    const frameThick = 0.055;
+    const frameDepth = 0.055;
+    const fOff = -(depth - frameDepth * 0.5 - 0.005); // sits flush right in front of recessed glass!
+    const px = (s: number, off: number) => a.x + tx * s + nx * off;
+    const pz = (s: number, off: number) => a.z + tz * s + nz * off;
+
+    // Protruding 3D stone/painted window sill (parapet) jutting +7cm proud of wall!
+    const sillW = w + 0.14;
+    const sillDepth = depth + 0.08;
+    const sillOff = -depth * 0.5 + 0.035;
+    addBox(detail.trimAcc, px(sMid, sillOff), y0 - 0.025, pz(sMid, sillOff), sillW * 0.5, 0.032, sillDepth * 0.5, nx, nz, 1);
+
+    if (!highDetail) return;
+
+    // Outer 4-sided 3D window frame bars
+    addBox(detail.trimAcc, px(sMid, fOff), y1 - frameThick * 0.5, pz(sMid, fOff), w * 0.5, frameThick * 0.5, frameDepth * 0.5, nx, nz, 1);
+    addBox(detail.trimAcc, px(sMid, fOff), y0 + frameThick * 0.5, pz(sMid, fOff), w * 0.5, frameThick * 0.5, frameDepth * 0.5, nx, nz, 1);
+    addBox(detail.trimAcc, px(s0 + frameThick * 0.5, fOff), (y0 + y1) * 0.5, pz(s0 + frameThick * 0.5, fOff), frameThick * 0.5, h * 0.5, frameDepth * 0.5, nx, nz, 1);
+    addBox(detail.trimAcc, px(s1 - frameThick * 0.5, fOff), (y0 + y1) * 0.5, pz(s1 - frameThick * 0.5, fOff), frameThick * 0.5, h * 0.5, frameDepth * 0.5, nx, nz, 1);
+    // Central vertical casement mullion + upper horizontal transom (authentic European window!)
+    addBox(detail.trimAcc, px(sMid, fOff), (y0 + y1) * 0.5, pz(sMid, fOff), 0.024, h * 0.5 - frameThick, frameDepth * 0.45, nx, nz, 1);
+    if (h >= 1.1) {
+      const yTransom = y0 + h * 0.68;
+      addBox(detail.trimAcc, px(sMid, fOff), yTransom, pz(sMid, fOff), w * 0.5 - frameThick, 0.02, frameDepth * 0.45, nx, nz, 1);
+    }
+  };
+
+  // Helper: add 3D door frame & stone entrance threshold step
+  const emitDoorTrim = (
+    a: Vec2, tx: number, tz: number, nx: number, nz: number,
+    s0: number, s1: number, y0: number, y1: number, depth: number
+  ) => {
+    const sMid = (s0 + s1) * 0.5;
+    const w = s1 - s0;
+    const h = y1 - y0;
+    const fThick = 0.06;
+    const fOff = -(depth - 0.035);
+    const px = (s: number, off: number) => a.x + tx * s + nx * off;
+    const pz = (s: number, off: number) => a.z + tz * s + nz * off;
+
+    // 3-sided outer door casing
+    addBox(detail.trimAcc, px(sMid, fOff), y1 - fThick * 0.5, pz(sMid, fOff), w * 0.5 + 0.04, fThick * 0.5, 0.035, nx, nz, 1);
+    addBox(detail.trimAcc, px(s0 + fThick * 0.5, fOff), (y0 + y1) * 0.5, pz(s0 + fThick * 0.5, fOff), fThick * 0.5, h * 0.5, 0.035, nx, nz, 1);
+    addBox(detail.trimAcc, px(s1 - fThick * 0.5, fOff), (y0 + y1) * 0.5, pz(s1 - fThick * 0.5, fOff), fThick * 0.5, h * 0.5, 0.035, nx, nz, 1);
+    // Stone doorstep protruding +0.30 m onto front walkway
+    addBox(detail.plinthAcc, px(sMid, 0.14), y0 - 0.06, pz(sMid, 0.14), w * 0.5 + 0.14, 0.08, 0.24, nx, nz, 1);
+  };
+
+  // 1. Extrude EVERY perimeter wall edge with real metric plinth (sokl), segmented plaster walls, 13cm recessed windows & street door!
   for (let i = 0; i < pts.length; i++) {
     const a = pts[i], b = pts[(i + 1) % pts.length];
     const dx = b.x - a.x, dz = b.z - a.z;
@@ -1845,49 +2266,141 @@ function addWorldLapsBuilding(
     const nx = -dz / edgeLen, nz = dx / edgeLen;
     const tx = dx / edgeLen, tz = dz / edgeLen;
 
-    const u0 = uAccum / 9.2;
-    const u1 = (uAccum + edgeLen) / 9.2;
-    uAccum += edgeLen;
+    const party = isPartyEdge(a, b, nx, nz);
+    const isStreetWall = i === streetEdgeIdx && !isUtility && !isChurch;
+    const isGableSideWall = roofShape === 'gabled' && Math.abs(nx * axisX + nz * axisZ) > 0.72;
 
-    // Ground floor quad (deep hillside foundation skirt all the way down to yBottom)
-    const groundSpanV = Math.max(1.0, (groundTop - yBottom) / 3.4);
-    const g0 = groundAcc.addVertex(a.x, yBottom, a.z, nx, 0, nz, u0, groundSpanV, tx, 0, tz);
-    const g1 = groundAcc.addVertex(b.x, yBottom, b.z, nx, 0, nz, u1, groundSpanV, tx, 0, tz);
-    const g2 = groundAcc.addVertex(b.x, groundTop, b.z, nx, 0, nz, u1, 0, tx, 0, tz);
-    const g3 = groundAcc.addVertex(a.x, groundTop, a.z, nx, 0, nz, u0, 0, tx, 0, tz);
-    groundAcc.addQuad(g0, g1, g2, g3);
-
-    // Upper facade quad (if multi-story)
-    if (yTop > groundTop + 0.45) {
-      const upperH = yTop - groundTop;
-      const vUpper = Math.max(0.5, upperH / 8.8);
-      const f0 = facadeAcc.addVertex(a.x, groundTop, a.z, nx, 0, nz, u0, vUpper, tx, 0, tz);
-      const f1 = facadeAcc.addVertex(b.x, groundTop, b.z, nx, 0, nz, u1, vUpper, tx, 0, tz);
-      const f2 = facadeAcc.addVertex(b.x, yTop, b.z, nx, 0, nz, u1, 0, tx, 0, tz);
-      const f3 = facadeAcc.addVertex(a.x, yTop, a.z, nx, 0, nz, u0, 0, tx, 0, tz);
-      facadeAcc.addQuad(f0, f1, f2, f3);
-
-      // 3D Balcony protruding OUTWARD along (nx, nz) on wide upper walls
-      if (addBalconies && levels >= 2 && edgeLen >= 5.2 && i % 2 === 0) {
-        const balCount = Math.min(2, Math.floor(edgeLen / 5.2));
-        for (let bk = 0; bk < balCount; bk++) {
-          const frac = (bk + 0.5) / balCount;
-          const bx = a.x + dx * frac + nx * 0.58;
-          const bz = a.z + dz * frac + nz * 0.58;
-          for (let lv = 1; lv < Math.min(levels, 4); lv++) {
-            const by = baseY + lv * 3.15;
-            if (by + 1.1 >= yTop) continue;
-            addBox(balconyAcc, bx, by, bz, 1.35, 0.08, 0.58, nx, nz, 1);
-            addBox(balconyAcc, bx + nx * 0.52, by + 0.52, bz + nz * 0.52, 1.35, 0.48, 0.04, nx, nz, 1);
-            addBox(balconyAcc, bx - tx * 1.32, by + 0.52, bz - tz * 1.32, 0.04, 0.48, 0.55, nx, nz, 1);
-            addBox(balconyAcc, bx + tx * 1.32, by + 0.52, bz + tz * 1.32, 0.04, 0.48, 0.55, nx, nz, 1);
+    // Decide whether this wall receives a ground-floor entrance door (ONLY on street-facing wall!)
+    let doorS0 = -1, doorS1 = -1;
+    // Compute horizontal window bay centers along this wall (real metric 2.8-3.4 m rhythm, >=0.95 m corner piers!)
+    const bays: number[] = [];
+    if (!party && !isUtility && edgeLen >= 3.0) {
+      const margin = Math.max(0.90, Math.min(1.35, edgeLen * 0.14));
+      const usable = edgeLen - margin * 2;
+      if (usable >= WIN_W) {
+        const bayPitch = isGableSideWall ? 3.4 : 2.95 + seedHash(i + 3) * 0.45;
+        let bayCount = Math.max(1, Math.floor((usable + bayPitch - WIN_W) / bayPitch));
+        if (isGableSideWall) {
+          // Gable side walls have fewer, calmer windows (0..2 max on standard village houses!)
+          if (edgeLen < 5.0 && !isStreetWall) bayCount = 0;
+          else bayCount = Math.min(bayCount, edgeLen < 9.5 ? 2 : 3);
+        }
+        if (bayCount === 1) {
+          bays.push(edgeLen * 0.5);
+        } else if (bayCount > 1) {
+          const span = edgeLen - margin * 2 - WIN_W;
+          for (let k = 0; k < bayCount; k++) {
+            bays.push(margin + WIN_W * 0.5 + (k / (bayCount - 1)) * span);
           }
         }
       }
     }
+
+    let doorBayIdx = -1;
+    if (isStreetWall && bays.length > 0 && height >= DOOR_H + 0.35) {
+      // Place door at center bay (or offset 1 bay if even count)
+      doorBayIdx = bays.length === 1 ? 0 : Math.floor(bays.length * 0.5);
+      doorS0 = bays[doorBayIdx] - DOOR_W * 0.5;
+      doorS1 = bays[doorBayIdx] + DOOR_W * 0.5;
+    }
+
+    // Plinth (sokl): foundationBottomY .. yPlinthTop (split cleanly around street entrance door!)
+    if (doorS0 >= 0) {
+      emitWallQuad(detail.plinthAcc, a, tx, tz, nx, nz, 0, doorS0, yBottom, yPlinthTop, 0, PLINTH_TILE_W, PLINTH_TILE_H, yPlinthTop);
+      emitWallQuad(detail.plinthAcc, a, tx, tz, nx, nz, doorS1, edgeLen, yBottom, yPlinthTop, 0, PLINTH_TILE_W, PLINTH_TILE_H, yPlinthTop);
+      // Below doorway threshold down to foundationBottomY
+      emitWallQuad(detail.plinthAcc, a, tx, tz, nx, nz, doorS0, doorS1, yBottom, baseY, 0, PLINTH_TILE_W, PLINTH_TILE_H, yPlinthTop);
+    } else {
+      emitWallQuad(detail.plinthAcc, a, tx, tz, nx, nz, 0, edgeLen, yBottom, yPlinthTop, 0, PLINTH_TILE_W, PLINTH_TILE_H, yPlinthTop);
+    }
+
+    // If no openings at all (party wall, garage/shed, very narrow edge) -> single clean metric plaster quad!
+    if (bays.length === 0) {
+      emitWallQuad(facadeAcc, a, tx, tz, nx, nz, 0, edgeLen, yPlinthTop, yTop, 0, PLASTER_TILE, PLASTER_TILE, yTop);
+      continue;
+    }
+
+    // Per-floor segmented plaster walls + 13 cm recessed 3D windows & street door!
+    for (let fl = 0; fl < actualFloors; fl++) {
+      const flBot = baseY + fl * floorStep;
+      const flTop = fl === actualFloors - 1 ? yTop : baseY + (fl + 1) * floorStep;
+      const wallBot = fl === 0 ? yPlinthTop : flBot;
+
+      const winBot = Math.max(wallBot + 0.12, flBot + Math.min(WIN_SILL_H, floorStep * 0.30));
+      const winTop = Math.min(flTop - 0.25, winBot + WIN_H);
+      const canFitWindows = winTop - winBot >= 0.85;
+
+      if (!canFitWindows) {
+        emitWallQuad(facadeAcc, a, tx, tz, nx, nz, 0, edgeLen, wallBot, flTop, 0, PLASTER_TILE, PLASTER_TILE, yTop);
+        continue;
+      }
+
+      const hasDoorThisFloor = fl === 0 && doorBayIdx >= 0;
+      const doorTop = baseY + Math.min(DOOR_H, floorStep - 0.25);
+
+      // Build ordered openings along [0..edgeLen] for this floor
+      type WallOpening = { s0: number; s1: number; y0: number; y1: number; kind: 'window' | 'door' };
+      const openings: WallOpening[] = [];
+      for (let bi = 0; bi < bays.length; bi++) {
+        if (hasDoorThisFloor && bi === doorBayIdx) {
+          openings.push({ s0: doorS0, s1: doorS1, y0: baseY, y1: doorTop, kind: 'door' });
+        } else {
+          const s0 = bays[bi] - WIN_W * 0.5;
+          const s1 = bays[bi] + WIN_W * 0.5;
+          if (s0 >= 0.20 && s1 <= edgeLen - 0.20) {
+            openings.push({ s0, s1, y0: winBot, y1: winTop, kind: 'window' });
+          }
+        }
+      }
+      openings.sort((o1, o2) => o1.s0 - o2.s0);
+
+      // Emit wall columns cleanly across [0..edgeLen] around each opening (ZERO overlap, ZERO Z-fighting!)
+      let cursorS = 0;
+      for (const op of openings) {
+        // Solid full-height pier strip to the left of opening
+        if (op.s0 > cursorS + 0.02) {
+          emitWallQuad(facadeAcc, a, tx, tz, nx, nz, cursorS, op.s0, wallBot, flTop, 0, PLASTER_TILE, PLASTER_TILE, yTop);
+        }
+        // Spandrel below opening (for windows, above plinth/floor bottom)
+        if (op.y0 > wallBot + 0.02) {
+          emitWallQuad(facadeAcc, a, tx, tz, nx, nz, op.s0, op.s1, wallBot, op.y0, 0, PLASTER_TILE, PLASTER_TILE, yTop);
+        }
+        // Lintel above opening up to floor top
+        if (flTop > op.y1 + 0.02) {
+          emitWallQuad(facadeAcc, a, tx, tz, nx, nz, op.s0, op.s1, op.y1, flTop, 0, PLASTER_TILE, PLASTER_TILE, yTop);
+        }
+
+        if (op.kind === 'door') {
+          emitRecessJambs(facadeAcc, a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, DOOR_RECESS, false);
+          emitWallQuad(detail.doorAcc, a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, -DOOR_RECESS, 1, 1, op.y1, true);
+          emitDoorTrim(a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, DOOR_RECESS);
+        } else {
+          emitRecessJambs(facadeAcc, a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, WIN_RECESS, true);
+          emitWallQuad(detail.windowAcc, a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, -WIN_RECESS, 1, 1, op.y1, true);
+          emitWindowTrimAndSill(a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, WIN_RECESS);
+        }
+        cursorS = op.s1;
+      }
+      // Solid full-height pier strip to the right of the last opening
+      if (edgeLen > cursorS + 0.02) {
+        emitWallQuad(facadeAcc, a, tx, tz, nx, nz, cursorS, edgeLen, wallBot, flTop, 0, PLASTER_TILE, PLASTER_TILE, yTop);
+      }
+
+      // Optional subtle 3D balcony ONLY on multi-story (levels >= 2) residential street/garden facades
+      if (addBalconies && highDetail && fl >= 1 && !isGableSideWall && !party && edgeLen >= 6.5 && i % 2 === 0 && bays.length >= 2) {
+        const bMid = bays[Math.floor(bays.length * 0.5)];
+        const bx = a.x + tx * bMid + nx * 0.55;
+        const bz = a.z + tz * bMid + nz * 0.55;
+        const by = flBot;
+        addBox(balconyAcc, bx, by, bz, 1.35, 0.08, 0.55, nx, nz, 1);
+        addBox(balconyAcc, bx + nx * 0.50, by + 0.50, bz + nz * 0.50, 1.35, 0.45, 0.04, nx, nz, 1);
+        addBox(balconyAcc, bx - tx * 1.32, by + 0.50, bz - tz * 1.32, 0.04, 0.45, 0.52, nx, nz, 1);
+        addBox(balconyAcc, bx + tx * 1.32, by + 0.50, bz + tz * 1.32, 0.04, 0.45, 0.52, nx, nz, 1);
+      }
+    }
   }
 
-  // Oriented bounding box in principal axis coordinates (cross(axis, perp) = -Up, cross(perp, axis) = +Up!)
+  // 2. Roof, Overhang (0.45 m), Smooth Gables, 3D Gutters (okapy), Downspouts & Chimneys (komíny)!
   let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
   for (const p of pts) {
     const du = (p.x - cx) * axisX + (p.z - cz) * axisZ;
@@ -1901,32 +2414,39 @@ function addWorldLapsBuilding(
   const lenU = maxU - minU;
   const lenV = maxV - minV;
   const obbFillRatio = lenU * lenV > 1 ? polyArea / (lenU * lenV) : 0;
-  // STRICT rectangle fill test (>= 86%): guarantees L-shaped/U-shaped/courtyard houses NEVER get floating OBB roofs!
-  const isRectLike = lenU > 3 && lenV > 3 && lenV < 18 && lenU / lenV < 3.8 && obbFillRatio >= 0.86;
+  const isRectLike = lenU > 3 && lenV > 3 && lenV < 18.5 && lenU / lenV < 4.2 && obbFillRatio >= 0.84;
+
+  const toWorld = (u: number, v: number, y: number): [number, number, number] => [
+    cx + axisX * u + perpX * v,
+    y,
+    cz + axisZ * u + perpZ * v,
+  ];
 
   if (roofShape === 'gabled' && isRectLike) {
-    const eave = 0.42;
-    const ridgeH = Math.min(4.2, Math.max(1.8, lenV * 0.34));
+    const eave = 0.46; // Realistic 46 cm roof overhang
+    // Slightly varied Czech roof pitch (30-40 deg) per house so terraced row houses look organic!
+    const pitchFactor = 0.30 + seedHash(17) * 0.11;
+    const ridgeH = Math.min(4.4, Math.max(1.7, lenV * pitchFactor));
     const midV = (minV + maxV) * 0.5;
+    const midU = (minU + maxU) * 0.5;
 
-    const toWorld = (u: number, v: number, y: number): [number, number, number] => [
-      cx + axisX * u + perpX * v,
-      y,
-      cz + axisZ * u + perpZ * v,
-    ];
+    // On row-house shared party walls, don't overhang into the neighbor's roof along U!
+    const eaveMinU = parcel.partyUMin !== null ? 0.02 : eave;
+    const eaveMaxU = parcel.partyUMax !== null ? 0.02 : eave;
 
-    const r0 = toWorld(minU - eave, midV, yTop + ridgeH);
-    const r1 = toWorld(maxU + eave, midV, yTop + ridgeH);
-    const l0 = toWorld(minU - eave, minV - eave, yTop - 0.14);
-    const l1 = toWorld(maxU + eave, minV - eave, yTop - 0.14);
-    const k0 = toWorld(minU - eave, maxV + eave, yTop - 0.14);
-    const k1 = toWorld(maxU + eave, maxV + eave, yTop - 0.14);
+    const r0 = toWorld(minU - eaveMinU, midV, yTop + ridgeH);
+    const r1 = toWorld(maxU + eaveMaxU, midV, yTop + ridgeH);
+    const l0 = toWorld(minU - eaveMinU, minV - eave, yTop - 0.16);
+    const l1 = toWorld(maxU + eaveMaxU, minV - eave, yTop - 0.16);
+    const k0 = toWorld(minU - eaveMinU, maxV + eave, yTop - 0.16);
+    const k1 = toWorld(maxU + eaveMaxU, maxV + eave, yTop - 0.16);
 
     const slopeLen = Math.hypot(lenV * 0.5 + eave, ridgeH);
-    const uTile = (lenU + eave * 2) / 4.2;
-    const vTile = slopeLen / 3.8;
+    const roofSpanU = lenU + eaveMinU + eaveMaxU;
+    const uTile = roofSpanU / 3.6;
+    const vTile = slopeLen / 3.2;
 
-    // Slope 1 (-perp normal, UPWARD & OUTWARD — verified: cross(-axis, +perp*halfW + Up*ridgeH) = (-perp*ridgeH, +halfW)!)
+    // Slope 1 (-perp normal, UPWARD & OUTWARD)
     const n1x = -perpX * (ridgeH / slopeLen), n1y = (lenV * 0.5 + eave) / slopeLen, n1z = -perpZ * (ridgeH / slopeLen);
     const s1a = roofAcc.addVertex(l1[0], l1[1], l1[2], n1x, n1y, n1z, uTile, vTile);
     const s1b = roofAcc.addVertex(l0[0], l0[1], l0[2], n1x, n1y, n1z, 0, vTile);
@@ -1934,7 +2454,7 @@ function addWorldLapsBuilding(
     const s1d = roofAcc.addVertex(r1[0], r1[1], r1[2], n1x, n1y, n1z, uTile, 0);
     roofAcc.addQuad(s1a, s1b, s1c, s1d);
 
-    // Slope 2 (+perp normal, UPWARD & OUTWARD — verified: cross(+axis, -perp*halfW + Up*ridgeH) = (+perp*ridgeH, +halfW)!)
+    // Slope 2 (+perp normal, UPWARD & OUTWARD)
     const n2x = perpX * (ridgeH / slopeLen), n2y = n1y, n2z = perpZ * (ridgeH / slopeLen);
     const s2a = roofAcc.addVertex(k0[0], k0[1], k0[2], n2x, n2y, n2z, 0, vTile);
     const s2b = roofAcc.addVertex(k1[0], k1[1], k1[2], n2x, n2y, n2z, uTile, vTile);
@@ -1942,43 +2462,90 @@ function addWorldLapsBuilding(
     const s2d = roofAcc.addVertex(r0[0], r0[1], r0[2], n2x, n2y, n2z, 0, 0);
     roofAcc.addQuad(s2a, s2b, s2c, s2d);
 
-    // Solid underside soffit ceiling at yTop - 0.14 so looking up under roof eaves from road NEVER shows transparent air!
-    const u0 = roofAcc.addVertex(l0[0], l0[1], l0[2], 0, -1, 0, 0, 0);
-    const u1 = roofAcc.addVertex(l1[0], l1[1], l1[2], 0, -1, 0, uTile, 0);
-    const u2 = roofAcc.addVertex(k1[0], k1[1], k1[2], 0, -1, 0, uTile, 1);
-    const u3 = roofAcc.addVertex(k0[0], k0[1], k0[2], 0, -1, 0, 0, 1);
-    // cross(+axis, +perp) = -Up -> downward-facing soffit!
-    roofAcc.addQuad(u0, u1, u2, u3);
+    // Solid underside soffit ceiling at yTop - 0.16 (downward-facing)
+    const u0 = detail.trimAcc.addVertex(l0[0], l0[1], l0[2], 0, -1, 0, 0, 0);
+    const u1 = detail.trimAcc.addVertex(l1[0], l1[1], l1[2], 0, -1, 0, uTile, 0);
+    const u2 = detail.trimAcc.addVertex(k1[0], k1[1], k1[2], 0, -1, 0, uTile, 1);
+    const u3 = detail.trimAcc.addVertex(k0[0], k0[1], k0[2], 0, -1, 0, 0, 1);
+    detail.trimAcc.addQuad(u0, u1, u2, u3);
 
-    // Two solid triangular gable end walls (verified outward normals: -axis and +axis!)
-    const gStartL = toWorld(minU, minV, yTop - 0.14);
-    const gStartR = toWorld(minU, maxV, yTop - 0.14);
+    // Two smooth clean pastel gable triangles (UV mapped in meters — ZERO wallpaper windows!)
+    const gStartL = toWorld(minU, minV, yTop - 0.16);
+    const gStartR = toWorld(minU, maxV, yTop - 0.16);
     const gStartPeak = toWorld(minU, midV, yTop + ridgeH);
-    const ga = facadeAcc.addVertex(gStartL[0], gStartL[1], gStartL[2], -axisX, 0, -axisZ, 0, 0.45);
-    const gb = facadeAcc.addVertex(gStartR[0], gStartR[1], gStartR[2], -axisX, 0, -axisZ, lenV / 9, 0.45);
-    const gc = facadeAcc.addVertex(gStartPeak[0], gStartPeak[1], gStartPeak[2], -axisX, 0, -axisZ, lenV / 18, 0);
+    const ga = facadeAcc.addVertex(gStartL[0], gStartL[1], gStartL[2], -axisX, 0, -axisZ, 0, (ridgeH + 0.16) / PLASTER_TILE);
+    const gb = facadeAcc.addVertex(gStartR[0], gStartR[1], gStartR[2], -axisX, 0, -axisZ, lenV / PLASTER_TILE, (ridgeH + 0.16) / PLASTER_TILE);
+    const gc = facadeAcc.addVertex(gStartPeak[0], gStartPeak[1], gStartPeak[2], -axisX, 0, -axisZ, (lenV * 0.5) / PLASTER_TILE, 0);
     facadeAcc.addTriangle(ga, gb, gc);
 
-    const gEndL = toWorld(maxU, minV, yTop - 0.14);
-    const gEndR = toWorld(maxU, maxV, yTop - 0.14);
+    const gEndL = toWorld(maxU, minV, yTop - 0.16);
+    const gEndR = toWorld(maxU, maxV, yTop - 0.16);
     const gEndPeak = toWorld(maxU, midV, yTop + ridgeH);
-    const gd = facadeAcc.addVertex(gEndR[0], gEndR[1], gEndR[2], axisX, 0, axisZ, 0, 0.45);
-    const ge = facadeAcc.addVertex(gEndL[0], gEndL[1], gEndL[2], axisX, 0, axisZ, lenV / 9, 0.45);
-    const gf = facadeAcc.addVertex(gEndPeak[0], gEndPeak[1], gEndPeak[2], axisX, 0, axisZ, lenV / 18, 0);
+    const gd = facadeAcc.addVertex(gEndR[0], gEndR[1], gEndR[2], axisX, 0, axisZ, 0, (ridgeH + 0.16) / PLASTER_TILE);
+    const ge = facadeAcc.addVertex(gEndL[0], gEndL[1], gEndL[2], axisX, 0, axisZ, lenV / PLASTER_TILE, (ridgeH + 0.16) / PLASTER_TILE);
+    const gf = facadeAcc.addVertex(gEndPeak[0], gEndPeak[1], gEndPeak[2], axisX, 0, axisZ, (lenV * 0.5) / PLASTER_TILE, 0);
     facadeAcc.addTriangle(gd, ge, gf);
+
+    // Optional single small centered attic window on ~35% of larger non-party gables (smooth plaster otherwise!)
+    if (!isUtility && !isChurch && highDetail && lenV >= 6.8 && ridgeH >= 2.2 && seedHash(29) < 0.35) {
+      const awW = 0.78, awH = 0.88;
+      const awY = yTop + ridgeH * 0.38;
+      for (const endSide of [-1, 1] as const) {
+        if (endSide === -1 && parcel.partyUMin !== null) continue;
+        if (endSide === 1 && parcel.partyUMax !== null) continue;
+        const uG = endSide === -1 ? minU : maxU;
+        const gx = axisX * endSide, gz = axisZ * endSide;
+        const awPos = toWorld(uG, midV, awY);
+        // Subtle 3D framed attic window sitting cleanly on the smooth gable
+        addBox(detail.trimAcc, awPos[0] + gx * 0.03, awPos[1], awPos[2] + gz * 0.03, awW * 0.5 + 0.05, awH * 0.5 + 0.05, 0.035, gx, gz, 1);
+        addBox(detail.trimAcc, awPos[0] + gx * 0.05, awPos[1] - awH * 0.5 - 0.06, awPos[2] + gz * 0.05, awW * 0.5 + 0.09, 0.03, 0.06, gx, gz, 1);
+        addBox(detail.windowAcc, awPos[0] + gx * 0.055, awPos[1], awPos[2] + gz * 0.055, awW * 0.45, awH * 0.45, 0.015, gx, gz, 1);
+      }
+    }
+
+    // 3D Metal Eaves Gutters (okapy) along BOTH lower eaves + 1 vertical downspout pipe!
+    if (highDetail) {
+      const gutterCenterU = (minU - eaveMinU + maxU + eaveMaxU) * 0.5;
+      const gutterHalfLen = roofSpanU * 0.5 + 0.02;
+      const gY = yTop - 0.20;
+      const gLeft = toWorld(gutterCenterU, minV - eave - 0.05, gY);
+      const gRight = toWorld(gutterCenterU, maxV + eave + 0.05, gY);
+      addBox(detail.metalAcc, gLeft[0], gLeft[1], gLeft[2], gutterHalfLen, 0.055, 0.06, -perpX, -perpZ, 1);
+      addBox(detail.metalAcc, gRight[0], gRight[1], gRight[2], gutterHalfLen, 0.055, 0.06, perpX, perpZ, 1);
+
+      // Vertical downspout pipe descending neatly down one outer corner to baseY + 0.2m
+      const dpSideV = perpX * streetDirX + perpZ * streetDirZ >= 0 ? maxV + 0.08 : minV - 0.08;
+      const dpU = parcel.partyUMax === null ? maxU - 0.14 : minU + 0.14;
+      const dpH = Math.max(1.0, gY - (baseY + 0.15));
+      const dpPos = toWorld(dpU, dpSideV, baseY + 0.15 + dpH * 0.5);
+      addBox(detail.metalAcc, dpPos[0], dpPos[1], dpPos[2], 0.042, dpH * 0.5, 0.042, axisX, axisZ, 1);
+    }
+
+    // 3D Masonry Chimney (komín) with overhanging dark cap near the roof ridge (~85% of village/residential houses!)
+    if (!isUtility && !isChurch && seedHash(43) < 0.85) {
+      const chU = midU + (seedHash(47) - 0.5) * Math.min(lenU * 0.45, 3.6);
+      const chSide = seedHash(53) > 0.5 ? 1 : -1;
+      const chV = midV + chSide * Math.min(lenV * 0.18, 1.1);
+      const chBotY = yTop + ridgeH * 0.35;
+      const chTopY = yTop + ridgeH + 0.85 + seedHash(59) * 0.45;
+      const chH = chTopY - chBotY;
+      const chPos = toWorld(chU, chV, chBotY + chH * 0.5);
+      addBox(detail.chimneyAcc, chPos[0], chPos[1], chPos[2], 0.28, chH * 0.5, 0.28, axisX, axisZ, 1);
+      addBox(detail.metalAcc, chPos[0], chTopY + 0.04, chPos[2], 0.35, 0.045, 0.35, axisX, axisZ, 1);
+    }
   } else if (roofShape === 'gabled' && isConvexPolygon2D(pts) && pointInPolygon(cx, cz, pts)) {
-    // Convex non-rectangular footprint -> crisp flush Hip Roof with true sloped outward normals!
+    // Convex non-rectangular footprint -> crisp flush Hip Roof with overhang, gutters & chimney!
+    const eave = 0.36;
     const eavePts = pts.map((p) => {
       const dx = p.x - cx, dz = p.z - cz;
       const d = Math.hypot(dx, dz) || 1;
-      return { x: p.x + (dx / d) * 0.30, z: p.z + (dz / d) * 0.30 };
+      return { x: p.x + (dx / d) * eave, z: p.z + (dz / d) * eave };
     });
-    const ridgeH = Math.min(3.2, Math.max(1.4, Math.min(lenU, lenV) * 0.25));
+    const ridgeH = Math.min(3.4, Math.max(1.5, Math.min(lenU, lenV) * 0.26));
     const yPeak = yTop + ridgeH;
-    const yEave = yTop - 0.08;
+    const yEave = yTop - 0.12;
     for (let i = 0; i < eavePts.length; i++) {
       const a = eavePts[i], b = eavePts[(i + 1) % eavePts.length];
-      // With signedArea(pts) < 0, triangle (center, a, b) has upward+outward cross product!
       const e1x = a.x - cx, e1y = yEave - yPeak, e1z = a.z - cz;
       const e2x = b.x - cx, e2y = yEave - yPeak, e2z = b.z - cz;
       let nx = e1y * e2z - e1z * e2y;
@@ -1987,20 +2554,47 @@ function addWorldLapsBuilding(
       const nl = Math.hypot(nx, ny, nz) || 1;
       nx /= nl; ny /= nl; nz /= nl;
       const vc = roofAcc.addVertex(cx, yPeak, cz, nx, ny, nz, 0.5, 0.5);
-      const va = roofAcc.addVertex(a.x, yEave, a.z, nx, ny, nz, (a.x - cx) * 0.22, (a.z - cz) * 0.22);
-      const vb = roofAcc.addVertex(b.x, yEave, b.z, nx, ny, nz, (b.x - cx) * 0.22, (b.z - cz) * 0.22);
+      const va = roofAcc.addVertex(a.x, yEave, a.z, nx, ny, nz, (a.x - cx) * 0.25, (a.z - cz) * 0.25);
+      const vb = roofAcc.addVertex(b.x, yEave, b.z, nx, ny, nz, (b.x - cx) * 0.25, (b.z - cz) * 0.25);
       roofAcc.addTriangle(vc, va, vb);
+
+      // Perimeter eave gutter (okap)
+      if (highDetail) {
+        const gdx = b.x - a.x, gdz = b.z - a.z;
+        const gLen = Math.hypot(gdx, gdz);
+        if (gLen > 0.5) {
+          const gnx = -gdz / gLen, gnz = gdx / gLen;
+          addBox(detail.metalAcc, (a.x + b.x) * 0.5 + gnx * 0.04, yEave - 0.04, (a.z + b.z) * 0.5 + gnz * 0.04, gLen * 0.5, 0.05, 0.055, gnx, gnz, 1);
+        }
+      }
+    }
+    if (!isUtility && !isChurch && seedHash(61) < 0.80) {
+      const chBotY = yTop + ridgeH * 0.45;
+      const chTopY = yPeak + 0.85;
+      const chH = chTopY - chBotY;
+      addBox(detail.chimneyAcc, cx + axisX * 0.6, chBotY + chH * 0.5, cz + axisZ * 0.6, 0.28, chH * 0.5, 0.28, axisX, axisZ, 1);
+      addBox(detail.metalAcc, cx + axisX * 0.6, chTopY + 0.04, cz + axisZ * 0.6, 0.35, 0.045, 0.35, axisX, axisZ, 1);
     }
   } else {
-    // Exact footprint-fitted ear-clipped flat roof for concave L/T/U-shaped or flat-roofed buildings (ZERO floating overhangs!)
+    // Exact footprint-fitted ear-clipped flat roof + crisp perimeter roof parapet coping (ZERO floating overhangs on L/T/U shapes!)
     const tris = triangulatePolygon2D(pts);
     const vBase = roofAcc.vertexCount;
     for (const p of pts) {
-      roofAcc.addVertex(p.x, yTop + 0.02, p.z, 0, 1, 0, (p.x - cx) * 0.2, (p.z - cz) * 0.2);
+      roofAcc.addVertex(p.x, yTop + 0.02, p.z, 0, 1, 0, (p.x - cx) * 0.25, (p.z - cz) * 0.25);
     }
     for (const [a, b, c] of tris) {
-      // triangulatePolygon2D guarantees cross2D > 0 -> (a, c, b) gives upward +Y cross3D!
       roofAcc.addTriangle(vBase + a, vBase + c, vBase + b);
+    }
+    if (highDetail) {
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i], b = pts[(i + 1) % pts.length];
+        const gdx = b.x - a.x, gdz = b.z - a.z;
+        const gLen = Math.hypot(gdx, gdz);
+        if (gLen > 0.5) {
+          const gnx = -gdz / gLen, gnz = gdx / gLen;
+          addBox(detail.metalAcc, (a.x + b.x) * 0.5, yTop + 0.10, (a.z + b.z) * 0.5, gLen * 0.5 + 0.05, 0.10, 0.12, gnx, gnz, 1);
+        }
+      }
     }
   }
 }
@@ -2194,19 +2788,29 @@ export function buildTrackGeometry(
   const kerbAcc = new MeshAccumulator();
   const terrainAcc = new MeshAccumulator();
 
-  const groundWarmAcc = new MeshAccumulator();
-  const groundModAcc = new MeshAccumulator();
-  const groundBrickAcc = new MeshAccumulator();
-  const groundOchreAcc = new MeshAccumulator();
-  const groundSageAcc = new MeshAccumulator();
   const facadeWarmAcc = new MeshAccumulator();
   const facadeModAcc = new MeshAccumulator();
   const facadeBrickAcc = new MeshAccumulator();
   const facadeOchreAcc = new MeshAccumulator();
   const facadeSageAcc = new MeshAccumulator();
+  const facadePeachAcc = new MeshAccumulator();
+  const plinthAcc = new MeshAccumulator();
+  const windowAcc = new MeshAccumulator();
+  const trimAcc = new MeshAccumulator();
+  const doorAcc = new MeshAccumulator();
+  const bldgMetalAcc = new MeshAccumulator();
+  const chimneyAcc = new MeshAccumulator();
   const roofTileAcc = new MeshAccumulator();
   const roofSlateAcc = new MeshAccumulator();
   const balconyAcc = new MeshAccumulator();
+  const buildingDetailAcc: BuildingDetailAccumulators = {
+    plinthAcc,
+    windowAcc,
+    trimAcc,
+    doorAcc,
+    metalAcc: bldgMetalAcc,
+    chimneyAcc,
+  };
   const bridgeDeckAcc = new MeshAccumulator();
   const bridgeParapetAcc = new MeshAccumulator();
   const waterAcc = new MeshAccumulator();
@@ -2987,108 +3591,191 @@ export function buildTrackGeometry(
   const hRad = Math.max(1400, Math.hypot(bMeters.width, bMeters.height) * 0.85);
   addHorizonRing(horizonAcc, hCx, Number.isFinite(minY) ? minY : 0, hCz, hRad, 340);
 
-  // 7. WORLDLAPS-GRADE BUILDINGS (grounded directly on carved terrain, deep foundations, flush roofs, solid 1WALL collision!)
+  // 7. ARCHITECTURAL 3D BUILDINGS (split long row-houses 8-15m, clean pastel plasters, recessed windows, street doors, plinths, gutters & chimneys!)
   let buildingCount = 0;
   const buildingCenters: Array<{ x: number; z: number; r: number }> = [];
   if (req.options.includeBuildings && osm.buildings.length > 0) {
-    onLog?.('Stavím 3D budovy se sedlovými štíty, balkony, barvami z OSM a věžemi kostelů...');
+    onLog?.('Stavím 3D domy (dělení dlouhých bloků 8–15 m, zapuštěná okna, sokly, okapy, komíny a čisté pastelové omítky)...');
+    const pastelPool = [facadeWarmAcc, facadeModAcc, facadeOchreAcc, facadeSageAcc, facadePeachAcc];
+    const isUrbanBiome = biome.id === 'urban';
+
     for (const bldg of osm.buildings) {
-      if (buildingCount >= 2400) break;
+      if (buildingCount >= 2800) break;
       const localFootprint = bldg.footprint.map((p) => proj.toLocal(p.lat, p.lon));
       if (localFootprint.length < 3) continue;
-      const cx = localFootprint.reduce((s, p) => s + p.x, 0) / localFootprint.length;
-      const cz = localFootprint.reduce((s, p) => s + p.z, 0) / localFootprint.length;
-      if (!isInsideArea(cx, cz)) continue;
 
-      // Check EVERY vertex of the building footprint against roads AND sample FINAL carved terrain height!
-      let hitsRoad = false;
-      const centerY = sampleCarvedTerrainY(cx, cz);
-      let minCornerY = centerY;
-      let maxCornerY = centerY;
-      let sumCornerY = centerY;
-      for (const fp of localFootprint) {
-        const nearFp = spatialGrid.queryNearest(fp.x, fp.z, false);
-        if (nearFp && nearFp.dist < nearFp.halfWidth + 2.4) {
-          hitsRoad = true;
-          break;
+      const parcels = splitLongBuildingFootprint(localFootprint, bldg.id, bldg.buildingType);
+      let prevStyleIdx = -1;
+
+      for (const parcel of parcels) {
+        if (buildingCount >= 2800) break;
+        const pts = parcel.footprint;
+        const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+        const cz = pts.reduce((s, p) => s + p.z, 0) / pts.length;
+        if (!isInsideArea(cx, cz)) continue;
+
+        // Check EVERY vertex AND edge midpoint against roads (zero road encroachment!) & sample carved terrain!
+        let hitsRoad = false;
+        const centerY = sampleCarvedTerrainY(cx, cz);
+        let minCornerY = centerY;
+        let maxCornerY = centerY;
+        let sumCornerY = centerY;
+        for (let vi = 0; vi < pts.length; vi++) {
+          const fp = pts[vi];
+          const nextFp = pts[(vi + 1) % pts.length];
+          const nearFp = spatialGrid.queryNearest(fp.x, fp.z, false);
+          if (nearFp && nearFp.dist < nearFp.halfWidth + 2.5) {
+            hitsRoad = true;
+            break;
+          }
+          const mx = (fp.x + nextFp.x) * 0.5;
+          const mz = (fp.z + nextFp.z) * 0.5;
+          const nearMid = spatialGrid.queryNearest(mx, mz, false);
+          if (nearMid && nearMid.dist < nearMid.halfWidth + 2.4) {
+            hitsRoad = true;
+            break;
+          }
+          const cy = sampleCarvedTerrainY(fp.x, fp.z);
+          if (cy < minCornerY) minCornerY = cy;
+          if (cy > maxCornerY) maxCornerY = cy;
+          sumCornerY += cy;
         }
-        const cy = sampleCarvedTerrainY(fp.x, fp.z);
-        if (cy < minCornerY) minCornerY = cy;
-        if (cy > maxCornerY) maxCornerY = cy;
-        sumCornerY += cy;
+        if (hitsRoad) continue;
+
+        // Ground each individual house/parcel solidly onto its OWN local carved terrain!
+        const avgCornerY = sumCornerY / (pts.length + 1);
+        const foundationBottomY = minCornerY - 4.8;
+        const baseY = Math.max(avgCornerY, maxCornerY - 1.15);
+
+        // Determine nearest street direction & distance (doors ONLY face street; ultra-distant buildings simplify fine frames!)
+        const nearRoadGlobal = spatialGrid.queryNearestGlobal(cx, cz, false);
+        let streetDirX = 0, streetDirZ = 1;
+        let distToRoad = 999;
+        if (nearRoadGlobal) {
+          distToRoad = nearRoadGlobal.dist;
+          const sdx = nearRoadGlobal.px - cx;
+          const sdz = nearRoadGlobal.pz - cz;
+          const sdl = Math.hypot(sdx, sdz) || 1;
+          streetDirX = sdx / sdl;
+          streetDirZ = sdz / sdl;
+        }
+        const highDetail = distToRoad < 185;
+
+        const rStyle = ((Math.abs(parcel.parcelId) * 2654435761) >>> 0) / 4294967296;
+        const rHeight = ((Math.abs(parcel.parcelId * 13 + 7) * 2246822519) >>> 0) / 4294967296;
+        const rRoof = ((Math.abs(parcel.parcelId * 17 + 3) * 1597334677) >>> 0) / 4294967296;
+
+        // Realistic metric heights: 3.0 m per floor; untagged village houses = 1-2 floors (never 3-4!)
+        let levels = bldg.levels;
+        let heightMeters = bldg.heightMeters;
+        const hasExplicitDim = Boolean(bldg.hasExplicitHeight || bldg.hasExplicitLevels);
+        const isUtilityBldg =
+          bldg.buildingType === 'garage' ||
+          bldg.buildingType === 'garages' ||
+          bldg.buildingType === 'shed' ||
+          bldg.buildingType === 'hut' ||
+          bldg.buildingType === 'barn' ||
+          bldg.buildingType === 'greenhouse';
+        const isChurchBldg =
+          bldg.buildingType === 'church' || bldg.buildingType === 'cathedral' || bldg.buildingType === 'chapel';
+
+        if (!hasExplicitDim && !isUtilityBldg && !isChurchBldg) {
+          if (isUrbanBiome) {
+            levels = rHeight < 0.25 ? 2 : rHeight < 0.72 ? 3 : 4;
+          } else {
+            // Rural / village houses: strictly 1-2 floors (with natural mix between parcels of split row-houses!)
+            levels = rHeight < 0.54 ? 1 : 2;
+          }
+          // Subtle ±0.20 m eave step variation on split row houses so rooflines break naturally
+          const eaveJitter = parcel.totalSlices > 1 ? (rRoof - 0.5) * 0.40 : 0;
+          heightMeters = levels * 3.0 + eaveJitter;
+        } else if (parcel.totalSlices > 1 && !bldg.hasExplicitHeight && !isChurchBldg) {
+          // Even when levels are tagged on a terrace block, vary eaves slightly between neighboring houses
+          heightMeters = levels * 3.0 + (rRoof - 0.5) * 0.35;
+        }
+
+        // Clean bright pastel plasters (95%+ of houses); brick ONLY rarely (~4%) or when explicitly tagged!
+        let fTarget = facadeWarmAcc;
+        let chosenStyleIdx = 0;
+        const col = (bldg.color || '').toLowerCase();
+        if (parcel.totalSlices === 1 && col.length > 0) {
+          if (col.includes('yellow') || col.includes('ochre') || col.includes('gold') || col.includes('cream')) {
+            chosenStyleIdx = 2; fTarget = facadeOchreAcc;
+          } else if (col.includes('green') || col.includes('olive') || col.includes('sage') || col.includes('mint')) {
+            chosenStyleIdx = 3; fTarget = facadeSageAcc;
+          } else if (col.includes('orange') || col.includes('peach') || col.includes('pink') || col.includes('salmon') || col.includes('beige')) {
+            chosenStyleIdx = 4; fTarget = facadePeachAcc;
+          } else if (col.includes('brick') || col.includes('terracotta') || col.includes('red') || col.includes('brown')) {
+            chosenStyleIdx = 5; fTarget = facadeBrickAcc;
+          } else if (col.includes('white') || col.includes('grey') || col.includes('gray') || col.includes('silver')) {
+            chosenStyleIdx = 1; fTarget = facadeModAcc;
+          } else {
+            chosenStyleIdx = 0; fTarget = facadeWarmAcc;
+          }
+        } else if (
+          (bldg.buildingType === 'industrial' || bldg.buildingType === 'warehouse') &&
+          rStyle > 0.70
+        ) {
+          chosenStyleIdx = 5;
+          fTarget = facadeBrickAcc;
+        } else if (rStyle > 0.96 && !isChurchBldg) {
+          // Rare natural brick house (~4%)
+          chosenStyleIdx = 5;
+          fTarget = facadeBrickAcc;
+        } else {
+          // 96% clean light pastel plasters (warm cream, alabaster white, pastel ochre, pastel sage, pastel peach)
+          chosenStyleIdx = Math.floor((rStyle / 0.96) * pastelPool.length) % pastelPool.length;
+          if (chosenStyleIdx === prevStyleIdx) {
+            chosenStyleIdx = (chosenStyleIdx + 1) % pastelPool.length;
+          }
+          fTarget = pastelPool[chosenStyleIdx];
+        }
+        prevStyleIdx = chosenStyleIdx;
+
+        const rCol = (bldg.roofColor || '').toLowerCase();
+        let roofTarget = bldg.roofShape === 'flat' || rRoof > biome.tileRoofRatio ? roofSlateAcc : roofTileAcc;
+        if (parcel.totalSlices === 1 && rCol.length > 0) {
+          if (rCol.includes('grey') || rCol.includes('gray') || rCol.includes('black') || rCol.includes('slate')) {
+            roofTarget = roofSlateAcc;
+          } else if (rCol.includes('red') || rCol.includes('brown') || rCol.includes('orange') || rCol.includes('terracotta')) {
+            roofTarget = roofTileAcc;
+          }
+        }
+
+        const addBalc =
+          levels >= 2 &&
+          !isChurchBldg &&
+          !isUtilityBldg &&
+          rRoof < biome.balconyChance * 0.65;
+
+        addDetailedBuilding(
+          fTarget,
+          roofTarget,
+          balconyAcc,
+          buildingDetailAcc,
+          parcel,
+          foundationBottomY,
+          baseY,
+          heightMeters,
+          levels,
+          bldg.roofShape,
+          bldg.buildingType,
+          streetDirX,
+          streetDirZ,
+          addBalc,
+          highDetail
+        );
+
+        if (isChurchBldg && parcel.sliceIndex === 0) {
+          const dx = pts[1].x - pts[0].x;
+          const dz = pts[1].z - pts[0].z;
+          const dl = Math.hypot(dx, dz) || 1;
+          addChurchSteeple(fTarget, roofTarget, cx, cz, foundationBottomY, baseY, baseY + heightMeters, dx / dl, dz / dl);
+        }
+
+        buildingCenters.push({ x: cx, z: cz, r: 8.5 });
+        buildingCount++;
       }
-      if (hitsRoad) continue;
-
-      // Foundation buried -4.8m below lowest carved corner (ZERO floating walls on steep hillsides!),
-      // while baseY follows uphill grade so roof/upper stories sit naturally above the ground!
-      const avgCornerY = sumCornerY / (localFootprint.length + 1);
-      const foundationBottomY = minCornerY - 4.8;
-      const baseY = Math.max(avgCornerY, maxCornerY - 1.2);
-      const rStyle = ((Math.abs(bldg.id) * 2654435761) >>> 0) / 4294967296;
-      const rRoof = ((Math.abs(bldg.id) * 1597334677) >>> 0) / 4294967296;
-
-      let gTarget = groundWarmAcc;
-      let fTarget = facadeWarmAcc;
-      const col = (bldg.color || '').toLowerCase();
-      if (col.includes('yellow') || col.includes('ochre') || col.includes('gold') || col.includes('orange') || col.includes('cream')) {
-        gTarget = groundOchreAcc;
-        fTarget = facadeOchreAcc;
-      } else if (col.includes('green') || col.includes('olive') || col.includes('sage') || col.includes('mint')) {
-        gTarget = groundSageAcc;
-        fTarget = facadeSageAcc;
-      } else if (col.includes('red') || col.includes('brown') || col.includes('brick') || col.includes('terracotta')) {
-        gTarget = groundBrickAcc;
-        fTarget = facadeBrickAcc;
-      } else if (col.includes('white') || col.includes('grey') || col.includes('gray') || col.includes('silver') || col.includes('blue')) {
-        gTarget = groundModAcc;
-        fTarget = facadeModAcc;
-      } else if (bldg.levels >= 4 || rStyle > 0.80) {
-        gTarget = groundModAcc;
-        fTarget = facadeModAcc;
-      } else if (rStyle > 0.62) {
-        gTarget = groundOchreAcc;
-        fTarget = facadeOchreAcc;
-      } else if (rStyle > 0.46) {
-        gTarget = groundSageAcc;
-        fTarget = facadeSageAcc;
-      } else if (rStyle > 0.30) {
-        gTarget = groundBrickAcc;
-        fTarget = facadeBrickAcc;
-      }
-
-      const rCol = (bldg.roofColor || '').toLowerCase();
-      let roofTarget = bldg.roofShape === 'flat' || rRoof > biome.tileRoofRatio ? roofSlateAcc : roofTileAcc;
-      if (rCol.includes('grey') || rCol.includes('gray') || rCol.includes('black') || rCol.includes('slate')) {
-        roofTarget = roofSlateAcc;
-      } else if (rCol.includes('red') || rCol.includes('brown') || rCol.includes('orange') || rCol.includes('terracotta')) {
-        roofTarget = roofTileAcc;
-      }
-
-      const addBalc = bldg.levels >= 2 && bldg.buildingType !== 'church' && bldg.buildingType !== 'chapel' && rRoof < biome.balconyChance;
-
-      addWorldLapsBuilding(
-        gTarget,
-        fTarget,
-        roofTarget,
-        balconyAcc,
-        localFootprint,
-        foundationBottomY,
-        baseY,
-        bldg.heightMeters,
-        bldg.levels,
-        bldg.roofShape,
-        addBalc
-      );
-
-      if (bldg.buildingType === 'church' || bldg.buildingType === 'chapel' || bldg.buildingType === 'cathedral') {
-        const dx = localFootprint[1].x - localFootprint[0].x;
-        const dz = localFootprint[1].z - localFootprint[0].z;
-        const dl = Math.hypot(dx, dz) || 1;
-        addChurchSteeple(fTarget, roofTarget, cx, cz, foundationBottomY, baseY, baseY + bldg.heightMeters, dx / dl, dz / dl);
-      }
-
-      buildingCenters.push({ x: cx, z: cz, r: 9 });
-      buildingCount++;
     }
   }
 
@@ -3539,13 +4226,13 @@ export function buildTrackGeometry(
       ],
       { ambient: 0.46, diffuse: 0.25, specular: 0.0, specularExp: 5 }
     ),
-    /* 7..12: Separate Ground Floors & Upper Facades (WorldLaps lighting calibrated!) */
-    makeKsMaterial('ground_0', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'ground_warm_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_warm_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.04, specularExp: 8 }),
-    makeKsMaterial('ground_1', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'ground_modern_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_modern_nm.dds' }], [], { ambient: 0.25, diffuse: 0.29, specular: 0.05, specularExp: 10 }),
-    makeKsMaterial('ground_2', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'ground_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.23, diffuse: 0.27, specular: 0.03, specularExp: 8 }),
-    makeKsMaterial('facade_0', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_warm_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_warm_nm.dds' }], [], { ambient: 0.25, diffuse: 0.29, specular: 0.04, specularExp: 8 }),
-    makeKsMaterial('facade_1', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_modern_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_modern_nm.dds' }], [], { ambient: 0.26, diffuse: 0.30, specular: 0.05, specularExp: 10 }),
-    makeKsMaterial('facade_2', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.03, specularExp: 8 }),
+    /* 7..12: Building Plinth (sokl), Window Glass, Trim/Frames/Sills & Clean Pastel Facades 0..2 */
+    makeKsMaterial('bldg_plinth', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_plinth_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bldg_plinth_nm.dds' }], [], { ambient: 0.28, diffuse: 0.30, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('bldg_window_glass', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_window_glass.dds' }], [], { ambient: 0.34, diffuse: 0.28, specular: 0.72, specularExp: 72 }),
+    makeKsMaterial('bldg_trim', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_trim_diff.dds' }], [], { ambient: 0.34, diffuse: 0.36, specular: 0.12, specularExp: 18 }),
+    makeKsMaterial('facade_0', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_warm_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_1', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_modern_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.31, diffuse: 0.35, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_2', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.26, diffuse: 0.30, specular: 0.03, specularExp: 8 }),
     /* 13..14: CC0 Normal-Mapped Clay & Slate Roofs */
     makeKsMaterial('roof_tile', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'roof_tile_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'roof_tile_nm.dds' }], [], { ambient: 0.48, diffuse: 0.48, specular: 0.06, specularExp: 12 }),
     makeKsMaterial('roof_slate', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'roof_slate_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'roof_slate_nm.dds' }], [], { ambient: 0.45, diffuse: 0.45, specular: 0.08, specularExp: 16 }),
@@ -3566,14 +4253,16 @@ export function buildTrackGeometry(
     makeKsMaterial('barrier', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'barrier_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.12, specularExp: 22 }),
     makeKsMaterial('gantry', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'gantry_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.18, specularExp: 32 }),
     makeKsMaterial('horizon', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'horizon.dds' }], [], { ambient: 0.72, diffuse: 0.30, specular: 0.0, specularExp: 4, alphaTested: true }),
-    /* 28..34: Village Ochre & Sage Facades, Weathered Bridge Concrete, Reflective Water, Wild Woodland Bush */
-    makeKsMaterial('ground_3', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'ground_ochre_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_warm_nm.dds' }], [], { ambient: 0.25, diffuse: 0.29, specular: 0.04, specularExp: 8 }),
-    makeKsMaterial('ground_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'ground_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_modern_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.04, specularExp: 8 }),
-    makeKsMaterial('facade_3', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_ochre_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_warm_nm.dds' }], [], { ambient: 0.26, diffuse: 0.30, specular: 0.04, specularExp: 8 }),
-    makeKsMaterial('facade_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_modern_nm.dds' }], [], { ambient: 0.25, diffuse: 0.29, specular: 0.04, specularExp: 8 }),
+    /* 28..36: Timber Doors, Zinc Gutters/Metal, Pastel Ochre/Sage/Peach Facades, Bridge Concrete, Water, Bush, Chimneys */
+    makeKsMaterial('bldg_door', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_door_diff.dds' }], [], { ambient: 0.28, diffuse: 0.32, specular: 0.10, specularExp: 18 }),
+    makeKsMaterial('bldg_metal', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_metal_diff.dds' }], [], { ambient: 0.32, diffuse: 0.34, specular: 0.38, specularExp: 36 }),
+    makeKsMaterial('facade_3', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_ochre_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('bridge_concrete', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bridge_concrete_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bridge_concrete_nm.dds' }], [], { ambient: 0.34, diffuse: 0.36, specular: 0.05, specularExp: 10 }),
     makeKsMaterial('water', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'water_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'water_nm.dds' }], [], { ambient: 0.32, diffuse: 0.28, specular: 0.65, specularExp: 80 }),
     makeKsMaterial('nt_leaves_bush', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_bush.dds' }], [], { ambient: 0.36, diffuse: 0.15, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('facade_5', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_peach_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('bldg_chimney', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.28, diffuse: 0.32, specular: 0.04, specularExp: 10 }),
   ];
 
   // 11. Assemble KN5 Scene Nodes
@@ -3589,16 +4278,18 @@ export function buildTrackGeometry(
     ...waterAcc.toKn5Nodes('WATER_SURFACE', 33, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
     ...bridgeDeckAcc.toKn5Nodes('BRIDGE_DECK', 32, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...bridgeParapetAcc.toKn5Nodes('1WALL_BRIDGE', 32, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...groundWarmAcc.toKn5Nodes('1WALL_GROUND_0', 7, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...groundModAcc.toKn5Nodes('1WALL_GROUND_1', 8, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...groundBrickAcc.toKn5Nodes('1WALL_GROUND_2', 9, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...groundOchreAcc.toKn5Nodes('1WALL_GROUND_3', 28, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...groundSageAcc.toKn5Nodes('1WALL_GROUND_4', 29, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...plinthAcc.toKn5Nodes('1WALL_PLINTH', 7, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...facadeWarmAcc.toKn5Nodes('1WALL_FACADE_0', 10, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...facadeModAcc.toKn5Nodes('1WALL_FACADE_1', 11, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...facadeBrickAcc.toKn5Nodes('1WALL_FACADE_2', 12, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...facadeOchreAcc.toKn5Nodes('1WALL_FACADE_3', 30, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...facadeSageAcc.toKn5Nodes('1WALL_FACADE_4', 31, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...facadePeachAcc.toKn5Nodes('1WALL_FACADE_5', 35, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...windowAcc.toKn5Nodes('BLDG_WINDOWS', 8, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...trimAcc.toKn5Nodes('BLDG_TRIM', 9, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
+    ...doorAcc.toKn5Nodes('BLDG_DOORS', 28, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
+    ...bldgMetalAcc.toKn5Nodes('BLDG_METAL', 29, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 380 }),
+    ...chimneyAcc.toKn5Nodes('BLDG_CHIMNEYS', 36, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650 }),
     ...roofTileAcc.toKn5Nodes('BLDG_ROOF_TILE', 13, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...roofSlateAcc.toKn5Nodes('BLDG_ROOF_SLATE', 14, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...balconyAcc.toKn5Nodes('BLDG_BALCONIES', 22, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 500 }),
@@ -3644,16 +4335,18 @@ export function buildTrackGeometry(
   pushChunk(asphaltEdgeAcc.toPreviewChunk('AsphaltEdge', 'asphalt_edge', '#ffffff', 'asphalt_edge', true, false));
   pushChunk(markingAcc.toPreviewChunk('Markings', 'markings', '#ffffff', 'markings'));
   pushChunk(kerbAcc.toPreviewChunk('Sidewalks', 'kerb', '#ffffff', 'kerb'));
-  pushChunk(groundWarmAcc.toPreviewChunk('GroundWarm', 'ground_warm', '#ffffff', 'ground_warm'));
-  pushChunk(groundModAcc.toPreviewChunk('GroundMod', 'ground_modern', '#ffffff', 'ground_modern'));
-  pushChunk(groundBrickAcc.toPreviewChunk('GroundBrick', 'ground_brick', '#ffffff', 'ground_brick'));
-  pushChunk(groundOchreAcc.toPreviewChunk('GroundOchre', 'ground_ochre', '#ffffff', 'ground_ochre'));
-  pushChunk(groundSageAcc.toPreviewChunk('GroundSage', 'ground_sage', '#ffffff', 'ground_sage'));
+  pushChunk(plinthAcc.toPreviewChunk('BldgPlinth', 'building_plinth', '#ffffff', 'building_plinth'));
   pushChunk(facadeWarmAcc.toPreviewChunk('BldgWarm', 'building_warm', '#ffffff', 'building_warm'));
   pushChunk(facadeModAcc.toPreviewChunk('BldgMod', 'building_modern', '#ffffff', 'building_modern'));
   pushChunk(facadeBrickAcc.toPreviewChunk('BldgBrick', 'building_brick', '#ffffff', 'building_brick'));
   pushChunk(facadeOchreAcc.toPreviewChunk('BldgOchre', 'building_ochre', '#ffffff', 'building_ochre'));
   pushChunk(facadeSageAcc.toPreviewChunk('BldgSage', 'building_sage', '#ffffff', 'building_sage'));
+  pushChunk(facadePeachAcc.toPreviewChunk('BldgPeach', 'building_peach', '#ffffff', 'building_peach'));
+  pushChunk(windowAcc.toPreviewChunk('BldgWindows', 'building_window', '#ffffff', 'building_window'));
+  pushChunk(trimAcc.toPreviewChunk('BldgTrim', 'building_trim', '#ffffff', 'building_trim'));
+  pushChunk(doorAcc.toPreviewChunk('BldgDoors', 'building_door', '#ffffff', 'building_door'));
+  pushChunk(bldgMetalAcc.toPreviewChunk('BldgMetal', 'building_metal', '#ffffff', 'building_metal'));
+  pushChunk(chimneyAcc.toPreviewChunk('BldgChimneys', 'building_chimney', '#ffffff', 'building_chimney'));
   pushChunk(roofTileAcc.toPreviewChunk('RoofTile', 'roof_tile', '#ffffff', 'roof_tile'));
   pushChunk(roofSlateAcc.toPreviewChunk('RoofSlate', 'roof_slate', '#ffffff', 'roof_slate'));
   pushChunk(balconyAcc.toPreviewChunk('Balconies', 'balcony', '#d4d4d8', 'guardrail'));

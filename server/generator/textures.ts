@@ -436,88 +436,203 @@ function generateFenceTexture(size = 256): RawImage {
 }
 
 /**
- * Composites real CC0 Poly Haven plaster/brick photo textures with crisp recessed European windows,
- * window frames, sills, ground-floor doors/garages, and subtle weather streaking!
+ * Generates a clean, realistic Central European pastel mineral-stucco plaster texture (mapped in real meters!).
+ * Fine mineral grain + subtle trowel micro-variation — ZERO blotchy stains and ZERO baked wallpaper windows!
  */
-function compositeBuildingTexture(
-  basePhoto: RawImage,
-  tint: [number, number, number],
-  isGroundFloor: boolean,
-  cols: number,
-  rows: number,
+function generateCleanPastelPlaster(
+  baseRGB: [number, number, number],
+  size: number,
   seed: number
 ): RawImage {
-  const size = basePhoto.width;
   const rgba = new Uint8Array(size * size * 4);
-
   for (let y = 0; y < size; y++) {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
+      // Gentle large-scale sunlight warmth variation (±2.5) + fine stucco sand grain (±4.5)
+      const trowel = (fbmTileable(u, v, 4, 3, seed) - 0.5) * 7.5;
+      const micro = (fbmTileable(u, v, 24, 2, seed + 19) - 0.5) * 5.0;
+      const grain = (hash2d(x, y, seed + 37) - 0.5) * 6.5;
+      const delta = trowel + micro + grain;
+      const idx = (y * size + x) * 4;
+      rgba[idx] = clampByte(baseRGB[0] + delta);
+      rgba[idx + 1] = clampByte(baseRGB[1] + delta * 0.98);
+      rgba[idx + 2] = clampByte(baseRGB[2] + delta * 0.95);
+      rgba[idx + 3] = 255;
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates a subtle fine-stucco normal map so pastel plaster catches crisp raking sunlight without looking concrete-pitted.
+ */
+function generateCleanPlasterNormal(size: number, seed: number): RawImage {
+  const hField = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      hField[y * size + x] =
+        fbmTileable(u, v, 16, 3, seed) * 0.55 + hash2d(x, y, seed + 5) * 0.45;
+    }
+  }
+  const rgba = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const xl = (x - 1 + size) % size;
+      const xr = (x + 1) % size;
+      const yd = (y - 1 + size) % size;
+      const yu = (y + 1) % size;
+      const dx = (hField[y * size + xr] - hField[y * size + xl]) * 0.95;
+      const dy = (hField[yu * size + x] - hField[yd * size + x]) * 0.95;
+      const nz = 1.0;
+      const len = Math.hypot(dx, dy, nz) || 1;
+      const idx = (y * size + x) * 4;
+      rgba[idx] = clampByte(((-dx / len) * 0.5 + 0.5) * 255);
+      rgba[idx + 1] = clampByte(((-dy / len) * 0.5 + 0.5) * 255);
+      rgba[idx + 2] = clampByte(((nz / len) * 0.5 + 0.5) * 255);
+      rgba[idx + 3] = 255;
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates a realistic architectural plinth / sokl texture (dressed stone / textured grey-warm base render, mapped in meters).
+ */
+function generateBuildingPlinthTexture(size: number): { diff: RawImage; nm: RawImage } {
+  const diff = new Uint8Array(size * size * 4);
+  const hField = new Float32Array(size * size);
+  const rows = 4;
+  const cols = 4;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const rowIdx = Math.floor(v * rows);
+    const rowFrac = (v * rows) % 1;
+    const rowOffset = (rowIdx % 2) * 0.5;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const colPos = (u * cols + rowOffset) % cols;
+      const colIdx = Math.floor(colPos);
+      const colFrac = colPos % 1;
+
+      const isMortar = rowFrac < 0.06 || colFrac < 0.035;
+      const blockTone = (hash2d(colIdx, rowIdx, 821) - 0.5) * 16;
+      const stoneNoise = (fbmTileable(u, v, 14, 3, 822) - 0.5) * 18;
+      const fine = (hash2d(x, y, 823) - 0.5) * 9;
       const idx = (y * size + x) * 4;
 
-      // Ground splash grime at bottom, subtle roof shadow at top
-      const grime = isGroundFloor ? Math.pow(v, 3) * 38 : Math.pow(1 - v, 4) * 22;
-      let r = basePhoto.rgba[idx] * tint[0] - grime;
-      let g = basePhoto.rgba[idx + 1] * tint[1] - grime;
-      let b = basePhoto.rgba[idx + 2] * tint[2] - grime;
-
-      if (isGroundFloor) {
-        // Stone plinth at bottom 16%
-        if (v > 0.84) {
-          const seam = (x % 64 < 2 || y % 32 < 2) ? -22 : 0;
-          r = r * 0.58 + 38 + seam;
-          g = g * 0.58 + 36 + seam;
-          b = b * 0.58 + 34 + seam;
-        } else {
-          // Ground floor: entrance door / garage door in bay 0, windows in remaining bays
-          const bay = Math.floor(u * cols);
-          const cellX = (u * cols) % 1;
-          if (bay === 0 && cellX > 0.20 && cellX < 0.80 && v > 0.26) {
-            // Wooden entrance / garage door
-            const frame = cellX < 0.26 || cellX > 0.74 || v < 0.31;
-            if (frame) {
-              r = 216; g = 212; b = 204;
-            } else {
-              const panel = (y % 28 < 2) ? -14 : 0;
-              r = 96 + panel; g = 74 + panel; b = 56 + panel;
-            }
-          } else if (cellX > 0.24 && cellX < 0.76 && v > 0.22 && v < 0.68) {
-            const isSill = v > 0.63;
-            const isFrame = cellX < 0.28 || cellX > 0.72 || v < 0.26 || Math.abs(cellX - 0.5) < 0.022;
-            if (isSill) { r = 210; g = 206; b = 198; }
-            else if (isFrame) { r = 232; g = 230; b = 224; }
-            else {
-              const grad = (v - 0.26) / 0.37;
-              r = 34 + grad * 32; g = 46 + grad * 40; b = 60 + grad * 46;
-            }
-          }
-        }
+      if (isMortar) {
+        const m = 122 + fine * 0.5;
+        diff[idx] = clampByte(m);
+        diff[idx + 1] = clampByte(m - 1);
+        diff[idx + 2] = clampByte(m - 3);
+        diff[idx + 3] = 255;
+        hField[y * size + x] = 0.25;
       } else {
-        // Upper floors: crisp European recessed windows + subtle lintels & sills
-        const cx = u * cols;
-        const cy = v * rows;
-        const cellX = cx % 1;
-        const cellY = cy % 1;
+        const base = 154 + blockTone + stoneNoise + fine;
+        diff[idx] = clampByte(base + 3);
+        diff[idx + 1] = clampByte(base + 1);
+        diff[idx + 2] = clampByte(base - 4);
+        diff[idx + 3] = 255;
+        hField[y * size + x] = 0.72 + stoneNoise * 0.006;
+      }
+    }
+  }
 
-        if (cellX > 0.23 && cellX < 0.77 && cellY > 0.16 && cellY < 0.76) {
-          const isSill = cellY > 0.71;
-          const isFrame =
-            cellX < 0.28 || cellX > 0.72 || cellY < 0.21 ||
-            Math.abs(cellX - 0.5) < 0.022 || Math.abs(cellY - 0.42) < 0.018;
-          if (isSill) {
-            r = 214; g = 210; b = 202;
-          } else if (isFrame) {
-            r = 234; g = 232; b = 226;
-          } else {
-            const roomHash = hash2d(Math.floor(cx), Math.floor(cy), seed + 77);
-            const grad = (cellY - 0.21) / 0.50;
-            const blind = roomHash > 0.65 && cellY < 0.38 ? 65 : 0;
-            r = 30 + grad * 34 + blind;
-            g = 42 + grad * 44 + blind * 0.9;
-            b = 58 + grad * 52 + blind * 0.8;
-          }
-        }
+  const nm = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const xl = (x - 1 + size) % size;
+      const xr = (x + 1) % size;
+      const yd = (y - 1 + size) % size;
+      const yu = (y + 1) % size;
+      const dx = (hField[y * size + xr] - hField[y * size + xl]) * 2.4;
+      const dy = (hField[yu * size + x] - hField[yd * size + x]) * 2.4;
+      const nz = 1.0;
+      const len = Math.hypot(dx, dy, nz) || 1;
+      const idx = (y * size + x) * 4;
+      nm[idx] = clampByte(((-dx / len) * 0.5 + 0.5) * 255);
+      nm[idx + 1] = clampByte(((-dy / len) * 0.5 + 0.5) * 255);
+      nm[idx + 2] = clampByte(((nz / len) * 0.5 + 0.5) * 255);
+      nm[idx + 3] = 255;
+    }
+  }
+  return { diff: { width: size, height: size, rgba: diff }, nm: { width: size, height: size, rgba: nm } };
+}
+
+/**
+ * Generates realistic architectural window glazing with sky reflection gradient & subtle sheer interior curtain depth.
+ */
+function generateWindowGlassTexture(size = 256): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const v = y / size; // 0 = top, 1 = bottom
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const idx = (y * size + x) * 4;
+      // Soft diagonal daylight sky reflection over deep shadowed room interior
+      const skyRefl = Math.max(0, 1 - v * 1.15) * 0.42 + Math.sin((u * 1.6 - v * 0.9) * Math.PI) * 0.08;
+      // Subtle translucent white lace curtain hints at top/left/right interior edges
+      const curtain =
+        (u < 0.24 || u > 0.76 ? (0.24 - Math.min(u, 1 - u)) * 2.2 : 0) *
+        (0.55 + 0.45 * Math.sin(u * Math.PI * 18)) *
+        (1 - v * 0.35);
+      const r = 24 + skyRefl * 68 + curtain * 95;
+      const g = 36 + skyRefl * 84 + curtain * 96;
+      const b = 50 + skyRefl * 102 + curtain * 92;
+      rgba[idx] = clampByte(r);
+      rgba[idx + 1] = clampByte(g);
+      rgba[idx + 2] = clampByte(b);
+      rgba[idx + 3] = 255;
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates a realistic Central European timber entrance door (mapped 1:1 to 0.90m x 2.10m door leaf!).
+ */
+function generateEntranceDoorTexture(size = 256): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const v = y / size; // 0 = top, 1 = bottom
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const idx = (y * size + x) * 4;
+      const grain = (fbmTileable(u * 4, v, 8, 3, 951) - 0.5) * 18;
+      // Rich warm oak/walnut timber door base
+      let r = 104 + grain;
+      let g = 74 + grain * 0.8;
+      let b = 52 + grain * 0.6;
+
+      // Upper small frosted glass window inset (u: 0.22..0.78, v: 0.12..0.38)
+      const inGlass = u > 0.22 && u < 0.78 && v > 0.12 && v < 0.38;
+      const inGlassBead = !inGlass && u > 0.18 && u < 0.82 && v > 0.09 && v < 0.41;
+      // Lower recessed wood panel (u: 0.20..0.80, v: 0.50..0.86)
+      const inPanel = u > 0.22 && u < 0.78 && v > 0.52 && v < 0.84;
+      const inPanelBead = !inPanel && u > 0.18 && u < 0.82 && v > 0.49 && v < 0.87;
+      // Metallic door handle & escutcheon on right lock stile (u: 0.82..0.90, v: 0.46..0.54)
+      const inHandle = u > 0.81 && u < 0.91 && v > 0.47 && v < 0.53;
+
+      if (inGlass) {
+        const gGrad = 0.5 + (1 - (v - 0.12) / 0.26) * 0.35;
+        r = 72 * gGrad;
+        g = 90 * gGrad;
+        b = 106 * gGrad;
+      } else if (inGlassBead || inPanelBead) {
+        r -= 20; g -= 16; b -= 12;
+      } else if (inPanel) {
+        r -= 9; g -= 7; b -= 5;
+      }
+      if (inHandle) {
+        r = 198; g = 186; b = 150;
+      }
+      // Subtle kickplate at bottom 5%
+      if (v > 0.95) {
+        r = 74; g = 76; b = 80;
       }
 
       rgba[idx] = clampByte(r);
@@ -526,7 +641,6 @@ function compositeBuildingTexture(
       rgba[idx + 3] = 255;
     }
   }
-
   return { width: size, height: size, rgba };
 }
 
@@ -713,53 +827,55 @@ export function generateTrackTextures(
   textures.set('verge_stone_nm.dds', encodeDdsRGBA8888(rockCliffNm.rgba, rockCliffNm.width, rockCliffNm.height));
   previewTextures['verge_stone'] = rgbaToJpegDataUrl(rockCliff, 256, 78);
 
-  // 4. WORLDLAPS-STYLE BUILDINGS: SEPARATE GROUND FLOORS + UPPER FACADES + CC0 ROOFS!
-  const plasterWarmPhoto = loadOrFallback('plaster_warm_diff', 512, [215, 198, 172]);
-  const plasterWarmNm = loadOrFallback('plaster_warm_nm', 512, [128, 128, 255]);
-  const plasterModPhoto = loadOrFallback('plaster_modern_diff', 512, [212, 214, 218]);
-  const plasterModNm = loadOrFallback('plaster_modern_nm', 512, [128, 128, 255]);
+  // 4. CLEAN PASTEL EUROPEAN PLASTERS (metric UV, zero baked wallpaper windows!) + 3D ARCHITECTURAL DETAIL TEXTURES
+  const plasterCleanNm = generateCleanPlasterNormal(512, 700);
   const brickPhoto = loadOrFallback('brick_wall_diff', 512, [166, 102, 82]);
   const brickNm = loadOrFallback('brick_wall_nm', 512, [128, 128, 255]);
 
-  const groundWarm = compositeBuildingTexture(plasterWarmPhoto, [1.05, 1.01, 0.94], true, 4, 1, 701);
-  const facadeWarm = compositeBuildingTexture(plasterWarmPhoto, [1.06, 1.02, 0.95], false, 4, 3, 702);
-  const groundMod = compositeBuildingTexture(plasterModPhoto, [1.08, 1.08, 1.08], true, 4, 1, 711);
-  const facadeMod = compositeBuildingTexture(plasterModPhoto, [1.10, 1.10, 1.10], false, 5, 3, 712);
-  const groundBrick = compositeBuildingTexture(brickPhoto, [1.04, 0.98, 0.94], true, 4, 1, 721);
-  const facadeBrick = compositeBuildingTexture(brickPhoto, [1.04, 0.98, 0.94], false, 4, 3, 722);
-  // Two additional authentic Central European plaster variants: warm village ochre & muted sage/grey-green
-  const groundOchre = compositeBuildingTexture(plasterWarmPhoto, [1.14, 1.00, 0.72], true, 4, 1, 731);
-  const facadeOchre = compositeBuildingTexture(plasterWarmPhoto, [1.16, 1.02, 0.74], false, 4, 3, 732);
-  const groundSage = compositeBuildingTexture(plasterModPhoto, [0.88, 0.96, 0.89], true, 4, 1, 741);
-  const facadeSage = compositeBuildingTexture(plasterModPhoto, [0.90, 0.98, 0.91], false, 4, 3, 742);
+  // 5 clean, bright, realistic Central European pastel plasters (warm ivory, alabaster white, soft ochre, pale sage, warm peach)
+  const facadeWarm = generateCleanPastelPlaster([234, 224, 206], 512, 701);
+  const facadeMod = generateCleanPastelPlaster([238, 239, 235], 512, 711);
+  const facadeOchre = generateCleanPastelPlaster([234, 212, 158], 512, 731);
+  const facadeSage = generateCleanPastelPlaster([206, 219, 200], 512, 741);
+  const facadePeach = generateCleanPastelPlaster([232, 204, 184], 512, 751);
+  // Clean un-windowed brick (used ONLY rarely ~4% or when explicitly tagged in OSM!)
+  const facadeBrick = tintCopy(brickPhoto, 1.02, 0.96, 0.92);
 
-  textures.set('ground_warm_diff.dds', encodeDdsDXT1(groundWarm.rgba, 512, 512));
   textures.set('facade_warm_diff.dds', encodeDdsDXT1(facadeWarm.rgba, 512, 512));
-  textures.set('facade_warm_nm.dds', encodeDdsRGBA8888(plasterWarmNm.rgba, 512, 512));
-
-  textures.set('ground_modern_diff.dds', encodeDdsDXT1(groundMod.rgba, 512, 512));
   textures.set('facade_modern_diff.dds', encodeDdsDXT1(facadeMod.rgba, 512, 512));
-  textures.set('facade_modern_nm.dds', encodeDdsRGBA8888(plasterModNm.rgba, 512, 512));
-
-  textures.set('ground_brick_diff.dds', encodeDdsDXT1(groundBrick.rgba, 512, 512));
+  textures.set('facade_ochre_diff.dds', encodeDdsDXT1(facadeOchre.rgba, 512, 512));
+  textures.set('facade_sage_diff.dds', encodeDdsDXT1(facadeSage.rgba, 512, 512));
+  textures.set('facade_peach_diff.dds', encodeDdsDXT1(facadePeach.rgba, 512, 512));
   textures.set('facade_brick_diff.dds', encodeDdsDXT1(facadeBrick.rgba, 512, 512));
+  textures.set('plaster_clean_nm.dds', encodeDdsRGBA8888(plasterCleanNm.rgba, 512, 512));
   textures.set('facade_brick_nm.dds', encodeDdsRGBA8888(brickNm.rgba, 512, 512));
 
-  textures.set('ground_ochre_diff.dds', encodeDdsDXT1(groundOchre.rgba, 512, 512));
-  textures.set('facade_ochre_diff.dds', encodeDdsDXT1(facadeOchre.rgba, 512, 512));
-  textures.set('ground_sage_diff.dds', encodeDdsDXT1(groundSage.rgba, 512, 512));
-  textures.set('facade_sage_diff.dds', encodeDdsDXT1(facadeSage.rgba, 512, 512));
+  // Dedicated 3D architectural detail textures (plinth/sokl, reflective window glass, white trim/sills, timber door, zinc gutters, brick chimney)
+  const plinthTex = generateBuildingPlinthTexture(256);
+  const windowGlassTex = generateWindowGlassTexture(256);
+  const trimTex = generateCleanPastelPlaster([240, 238, 232], 128, 761);
+  const doorTex = generateEntranceDoorTexture(256);
+  const metalTex = generateCleanPastelPlaster([74, 78, 84], 128, 771);
 
-  previewTextures['ground_warm'] = rgbaToJpegDataUrl(groundWarm, 512, 78);
-  previewTextures['building_warm'] = rgbaToJpegDataUrl(facadeWarm, 512, 78);
-  previewTextures['ground_modern'] = rgbaToJpegDataUrl(groundMod, 512, 78);
-  previewTextures['building_modern'] = rgbaToJpegDataUrl(facadeMod, 512, 78);
-  previewTextures['ground_brick'] = rgbaToJpegDataUrl(groundBrick, 512, 78);
-  previewTextures['building_brick'] = rgbaToJpegDataUrl(facadeBrick, 512, 78);
-  previewTextures['ground_ochre'] = rgbaToJpegDataUrl(groundOchre, 512, 78);
-  previewTextures['building_ochre'] = rgbaToJpegDataUrl(facadeOchre, 512, 78);
-  previewTextures['ground_sage'] = rgbaToJpegDataUrl(groundSage, 512, 78);
-  previewTextures['building_sage'] = rgbaToJpegDataUrl(facadeSage, 512, 78);
+  textures.set('bldg_plinth_diff.dds', encodeDdsDXT1(plinthTex.diff.rgba, 256, 256));
+  textures.set('bldg_plinth_nm.dds', encodeDdsRGBA8888(plinthTex.nm.rgba, 256, 256));
+  textures.set('bldg_window_glass.dds', encodeDdsDXT1(windowGlassTex.rgba, 256, 256));
+  textures.set('bldg_trim_diff.dds', encodeDdsDXT1(trimTex.rgba, 128, 128));
+  textures.set('bldg_door_diff.dds', encodeDdsDXT1(doorTex.rgba, 256, 256));
+  textures.set('bldg_metal_diff.dds', encodeDdsDXT1(metalTex.rgba, 128, 128));
+
+  previewTextures['building_warm'] = rgbaToJpegDataUrl(facadeWarm, 256, 82);
+  previewTextures['building_modern'] = rgbaToJpegDataUrl(facadeMod, 256, 82);
+  previewTextures['building_brick'] = rgbaToJpegDataUrl(facadeBrick, 256, 80);
+  previewTextures['building_ochre'] = rgbaToJpegDataUrl(facadeOchre, 256, 82);
+  previewTextures['building_sage'] = rgbaToJpegDataUrl(facadeSage, 256, 82);
+  previewTextures['building_peach'] = rgbaToJpegDataUrl(facadePeach, 256, 82);
+  previewTextures['building_plinth'] = rgbaToJpegDataUrl(plinthTex.diff, 256, 80);
+  previewTextures['building_window'] = rgbaToJpegDataUrl(windowGlassTex, 256, 84);
+  previewTextures['building_trim'] = rgbaToJpegDataUrl(trimTex, 128, 84);
+  previewTextures['building_door'] = rgbaToJpegDataUrl(doorTex, 256, 84);
+  previewTextures['building_metal'] = rgbaToJpegDataUrl(metalTex, 128, 82);
+  previewTextures['building_chimney'] = rgbaToJpegDataUrl(facadeBrick, 256, 80);
 
   // Realistic weathered bridge concrete (deck beams, parapets & piers)
   {

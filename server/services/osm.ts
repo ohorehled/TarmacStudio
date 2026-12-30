@@ -34,6 +34,8 @@ export interface OsmBuilding {
   footprint: LatLng[];
   heightMeters: number;
   levels: number;
+  hasExplicitHeight?: boolean;
+  hasExplicitLevels?: boolean;
   roofShape: 'flat' | 'gabled';
   buildingType: string;
   color?: string;
@@ -144,35 +146,62 @@ function parseWidth(tags: Record<string, string>, highway: string): number {
   return DEFAULT_ROAD_WIDTH[highway] ?? 5.6;
 }
 
-function parseBuildingDims(tags: Record<string, string>): { height: number; levels: number } {
+function parseBuildingDims(
+  tags: Record<string, string>,
+  id: number
+): { height: number; levels: number; hasExplicitHeight: boolean; hasExplicitLevels: boolean } {
   const bType = (tags.building || 'yes').toLowerCase();
-  let levels = 2;
+  const hRand = ((Math.abs(id) * 2654435761) >>> 0) / 4294967296;
+
+  let levels = hRand < 0.56 ? 1 : 2; // Realistic Central European village mix: 1-2 floors when untagged!
+  let hasExplicitLevels = false;
+  let hasExplicitHeight = false;
+
   if (tags['building:levels']) {
     const l = parseFloat(tags['building:levels'].replace(',', '.'));
-    if (!Number.isNaN(l) && l >= 1 && l <= 40) levels = Math.round(l);
-  } else if (bType === 'garage' || bType === 'garages' || bType === 'shed' || bType === 'hut') {
+    if (!Number.isNaN(l) && l >= 1 && l <= 40) {
+      levels = Math.round(l);
+      hasExplicitLevels = true;
+    }
+  } else if (
+    bType === 'garage' ||
+    bType === 'garages' ||
+    bType === 'shed' ||
+    bType === 'hut' ||
+    bType === 'greenhouse' ||
+    bType === 'carport' ||
+    bType === 'cabin'
+  ) {
     levels = 1;
-  } else if (bType === 'apartments' || bType === 'commercial' || bType === 'office') {
-    levels = 4;
-  } else if (bType === 'industrial' || bType === 'warehouse' || bType === 'barn') {
+  } else if (bType === 'apartments' || bType === 'office') {
+    levels = hRand < 0.5 ? 2 : 3;
+  } else if (bType === 'commercial' || bType === 'retail' || bType === 'school' || bType === 'public') {
     levels = 2;
+  } else if (bType === 'industrial' || bType === 'warehouse' || bType === 'barn' || bType === 'farm_auxiliary') {
+    levels = hRand < 0.65 ? 1 : 2;
+  } else if (bType === 'church' || bType === 'cathedral') {
+    levels = 4;
   }
 
-  let height = levels * 3.15 + 0.8;
+  // Real metric floor height: 3.0 m per floor (2.8 m for garages/sheds)
+  let height = levels * 3.0;
   if (tags.height) {
     const parsed = parseFloat(tags.height.replace(',', '.'));
-    if (!Number.isNaN(parsed) && parsed >= 2.5 && parsed <= 160) {
+    if (!Number.isNaN(parsed) && parsed >= 2.4 && parsed <= 160) {
       height = parsed;
-      levels = Math.max(1, Math.round((height - 0.8) / 3.15));
+      hasExplicitHeight = true;
+      if (!hasExplicitLevels) {
+        levels = Math.max(1, Math.round(height / 3.0));
+      }
     }
-  } else if (bType === 'garage' || bType === 'shed' || bType === 'hut') {
-    height = 3.1;
+  } else if (bType === 'garage' || bType === 'garages' || bType === 'shed' || bType === 'hut') {
+    height = 2.8;
   } else if (bType === 'church' || bType === 'cathedral') {
-    height = 15.0;
+    height = 12.0;
     levels = 4;
   }
 
-  return { height, levels };
+  return { height, levels, hasExplicitHeight, hasExplicitLevels };
 }
 
 export async function geocodeLocation(query: string): Promise<GeocodingResult[]> {
@@ -370,13 +399,15 @@ export async function fetchOsmData(
         hasSidewalk,
       });
     } else if (tags.building && geom.length >= 4) {
-      const dims = parseBuildingDims(tags);
+      const dims = parseBuildingDims(tags, el.id);
       const roofTag = (tags['roof:shape'] || '').toLowerCase();
       buildings.push({
         id: el.id,
         footprint: geom,
         heightMeters: dims.height,
         levels: dims.levels,
+        hasExplicitHeight: dims.hasExplicitHeight,
+        hasExplicitLevels: dims.hasExplicitLevels,
         roofShape: roofTag === 'flat' || dims.levels >= 5 || tags.building === 'industrial' || tags.building === 'warehouse' ? 'flat' : 'gabled',
         buildingType: (tags.building || 'yes').toLowerCase(),
         color: tags['building:colour'],

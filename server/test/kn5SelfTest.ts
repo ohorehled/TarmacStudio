@@ -110,7 +110,7 @@ async function runSelfTest() {
       },
       {
         id: 102,
-        heightMeters: 7.5,
+        heightMeters: 6.0,
         levels: 2,
         roofShape: 'gabled',
         buildingType: 'house',
@@ -124,6 +124,21 @@ async function runSelfTest() {
           { lat: 49.4036, lon: 17.8957 },
           { lat: 49.4036, lon: 17.8955 },
           { lat: 49.4032, lon: 17.8955 },
+        ],
+      },
+      {
+        id: 103,
+        heightMeters: 6.0,
+        levels: 2,
+        roofShape: 'gabled',
+        buildingType: 'yes',
+        // Long 45 m monolithic village row-house block -> must split into 4 individual 8-15 m houses!
+        footprint: [
+          { lat: 49.4027, lon: 17.8938 },
+          { lat: 49.4027, lon: 17.89445 },
+          { lat: 49.40279, lon: 17.89445 },
+          { lat: 49.40279, lon: 17.8938 },
+          { lat: 49.4027, lon: 17.8938 },
         ],
       },
     ],
@@ -297,6 +312,19 @@ async function runSelfTest() {
   }
   console.log(
     `Verified v0.3.0: 3D bridges (max grade ${(maxGradeStep * 100).toFixed(1)}%), seamless village junction (join dist ${minJoinDist.toFixed(2)}m vs halfW ${built.mainRouteHalfWidth.toFixed(2)}m), 3D rivers & ponds!`
+  );
+
+  // Verify v0.4.1 architectural upgrades: parcel splitting + 3D recessed windows, doors, plinths, gutters & chimneys!
+  if (built.stats.buildingCount < 6) {
+    throw new Error(`Expected long 45 m row-house block to split into 8-15 m houses (buildingCount=${built.stats.buildingCount}, expected >= 6)!`);
+  }
+  for (const reqNode of ['1WALL_PLINTH', 'BLDG_WINDOWS', 'BLDG_TRIM', 'BLDG_DOORS', 'BLDG_METAL', 'BLDG_CHIMNEYS']) {
+    if (!nodeNames.some((n) => n.startsWith(reqNode))) {
+      throw new Error(`Expected architectural 3D mesh node '${reqNode}' to be generated!`);
+    }
+  }
+  console.log(
+    `Verified v0.4.1 architecture: ${built.stats.buildingCount} houses (from 4 OSM footprints incl. 45m row split), 3D plinths, recessed windows, frames/sills, street doors, gutters & chimneys!`
   );
 
   // Verify 100% outward right-handed AC KN5 winding on EVERY single-sided solid mesh
