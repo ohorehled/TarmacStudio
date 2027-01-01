@@ -1195,22 +1195,22 @@ export function generateTrackTextures(
   previewTextures['building_metal'] = rgbaToJpegDataUrl(metalTex, 128, 82);
   previewTextures['building_chimney'] = rgbaToJpegDataUrl(facadeBrick, 256, 80);
 
-  // Realistic weathered bridge concrete (deck beams, parapets & piers)
+  // Realistic weathered dark-grey bridge concrete (NO streaky pale plaster!)
   {
-    const baseConcrete = loadOrFallback('plaster_modern_diff', 512, [148, 148, 144]);
     const concreteNm = loadOrFallback('plaster_modern_nm', 512, [128, 128, 255]);
-    const out = new Uint8Array(baseConcrete.rgba.length);
+    const out = new Uint8Array(512 * 512 * 4);
     for (let y = 0; y < 512; y++) {
       const v = y / 512;
-      const stain = Math.pow(v, 2.2) * 34 + (v < 0.08 ? 22 : 0);
+      const stain = Math.pow(v, 2.0) * 24 + (v < 0.06 ? 16 : 0);
       for (let x = 0; x < 512; x++) {
         const u = x / 512;
-        const seam = x % 128 < 2 ? -24 : 0;
-        const mottle = (fbmTileable(u, v, 8, 3, 641) - 0.5) * 26;
+        const seam = x % 128 < 2 ? -18 : 0;
+        const mottle = (fbmTileable(u, v, 10, 4, 641) - 0.5) * 22 + (hash2d(x, y, 642) - 0.5) * 9;
+        const base = 104 + mottle + seam - stain;
         const i = (y * 512 + x) * 4;
-        out[i] = clampByte(baseConcrete.rgba[i] * 0.78 + mottle + seam - stain);
-        out[i + 1] = clampByte(baseConcrete.rgba[i + 1] * 0.78 + mottle + seam - stain);
-        out[i + 2] = clampByte(baseConcrete.rgba[i + 2] * 0.76 + mottle + seam - stain);
+        out[i] = clampByte(base + 1);
+        out[i + 1] = clampByte(base);
+        out[i + 2] = clampByte(base - 3);
         out[i + 3] = 255;
       }
     }
@@ -1220,7 +1220,7 @@ export function generateTrackTextures(
     previewTextures['bridge_concrete'] = rgbaToJpegDataUrl(bridgeConcrete, 256, 80);
   }
 
-  // Natural reflective river/pond water diffuse + subtle wave ripple normal map
+  // Natural dark earthy European creek/pond water (NOT bright cyan swimming pool!)
   {
     const size = 256;
     const diff = new Uint8Array(size * size * 4);
@@ -1236,9 +1236,9 @@ export function generateTrackTextures(
           Math.cos((v * 18 - u * 4) * Math.PI * 2) * 0.08;
         hField[y * size + x] = wave;
         const i = (y * size + x) * 4;
-        diff[i] = clampByte(24 + wave * 24);
-        diff[i + 1] = clampByte(56 + wave * 34);
-        diff[i + 2] = clampByte(66 + wave * 38);
+        diff[i] = clampByte(20 + wave * 16);
+        diff[i + 1] = clampByte(30 + wave * 20);
+        diff[i + 2] = clampByte(25 + wave * 16);
         diff[i + 3] = 255;
       }
     }
@@ -1292,19 +1292,19 @@ export function generateTrackTextures(
   const loadedBush = loadPbrFile('foliage_bush', 1024);
 
   const [btR, btG, btB] = biome.foliageTint;
-  // Muted natural daylight tint (zero neon glow under AC / CSP!) + second deeper/warmer tonal variant for tree-to-tree variety
+  // Balanced natural daylight tones matching WorldLaps ksTree (soft sunny depth, never crushed dark!)
   const leavesDecid = loadedBroadleaf
-    ? tintCopy(loadedBroadleaf, btR * 0.94, btG * 0.92, btB * 0.92, 0.08)
-    : generateBotanicalLeavesTexture(512, false, [btR * 0.85, btG * 0.82, btB * 0.82], 101);
+    ? tintCopy(loadedBroadleaf, btR * 0.98, btG * 0.98, btB * 0.95, 0.05)
+    : generateBotanicalLeavesTexture(512, false, [btR * 0.92, btG * 0.90, btB * 0.88], 101);
   const leavesDecidDark = loadedBroadleaf
-    ? tintCopy(loadedBroadleaf, btR * 0.86, btG * 0.80, btB * 0.72, 0.14)
-    : generateBotanicalLeavesTexture(512, false, [btR * 0.76, btG * 0.72, btB * 0.66], 151);
+    ? tintCopy(loadedBroadleaf, btR * 0.90, btG * 0.86, btB * 0.78, 0.10)
+    : generateBotanicalLeavesTexture(512, false, [btR * 0.84, btG * 0.80, btB * 0.74], 151);
   const leavesPine = loadedConifer
-    ? tintCopy(loadedConifer, btR * 0.90, btG * 0.90, btB * 0.90, 0.08)
-    : generateBotanicalLeavesTexture(512, true, [btR * 0.80, btG * 0.82, btB * 0.80], 202);
+    ? tintCopy(loadedConifer, btR * 0.94, btG * 0.95, btB * 0.93, 0.05)
+    : generateBotanicalLeavesTexture(512, true, [btR * 0.88, btG * 0.90, btB * 0.88], 202);
   const leavesBush = loadedBush
-    ? tintCopy(loadedBush, btR * 0.90, btG * 0.88, btB * 0.86, 0.10)
-    : generateBotanicalLeavesTexture(512, false, [btR * 0.80, btG * 0.80, btB * 0.76], 303);
+    ? tintCopy(loadedBush, btR * 0.95, btG * 0.94, btB * 0.90, 0.06)
+    : generateBotanicalLeavesTexture(512, false, [btR * 0.88, btG * 0.88, btB * 0.84], 303);
 
   const FOLIAGE_ALPHA_REF = 102; // Matches ksAlphaRef = 0.40 for crisp coverage-preserved mipmaps!
   textures.set('nt_leaves_decid.dds', encodeDdsDXT5(leavesDecid.rgba, leavesDecid.width, leavesDecid.height, FOLIAGE_ALPHA_REF));

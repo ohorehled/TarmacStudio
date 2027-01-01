@@ -129,7 +129,7 @@ export default function App() {
   // Generation options
   const [options, setOptions] = useState<TrackOptions>({
     roadWidthScale: 1.0,
-    terrainResolution: 'medium',
+    terrainResolution: 'high',
     includeBuildings: true,
     includeTrees: true,
     includeSatelliteTexture: true,
@@ -785,39 +785,19 @@ export default function App() {
                   </select>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[11px] text-[#8A93A5] mb-1">Detail terénu</label>
-                    <select
-                      value={options.terrainResolution}
-                      onChange={(e) =>
-                        setOptions((o) => ({
-                          ...o,
-                          terrainResolution: e.target.value as TrackOptions['terrainResolution'],
-                        }))
-                      }
-                      className="w-full px-2.5 py-2 bg-[#08090C] border border-[#232836] rounded-md text-xs text-[#E8ECF2] focus:outline-none focus:border-[#FF4D1A]"
-                    >
-                      <option value="low">Rychlý (10 m)</option>
-                      <option value="medium">Vyvážený (6,5 m)</option>
-                      <option value="high">Vysoký (4,5 m)</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] text-[#8A93A5] mb-1">Počet pitboxů</label>
-                    <select
-                      value={options.pitBoxes}
-                      onChange={(e) => setOptions((o) => ({ ...o, pitBoxes: Number(e.target.value) }))}
-                      className="w-full px-2.5 py-2 bg-[#08090C] border border-[#232836] rounded-md text-xs text-[#E8ECF2] focus:outline-none focus:border-[#FF4D1A]"
-                    >
-                      {[4, 8, 12, 16, 24].map((n) => (
-                        <option key={n} value={n}>
-                          {n} aut
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                <div>
+                  <label className="block text-[11px] text-[#8A93A5] mb-1">Počet pitboxů</label>
+                  <select
+                    value={options.pitBoxes}
+                    onChange={(e) => setOptions((o) => ({ ...o, pitBoxes: Number(e.target.value) }))}
+                    className="w-full px-2.5 py-2 bg-[#08090C] border border-[#232836] rounded-md text-xs text-[#E8ECF2] focus:outline-none focus:border-[#FF4D1A]"
+                  >
+                    {[4, 8, 12, 16, 24].map((n) => (
+                      <option key={n} value={n}>
+                        {n} aut
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div>

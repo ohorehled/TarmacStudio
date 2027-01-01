@@ -969,9 +969,9 @@ function addRoadRibbon(
   const isLoop = closed && pts.length >= 3;
   const ringCount = isLoop ? pts.length + 1 : pts.length;
   const halfW = width * 0.5;
-  const edgeW = 0.45; // Ragged feathered asphalt_edge width!
-  const shoulderW = 2.15; // Crisp 0.55m verge tapering smoothly into terrain!
-  const defaultShoulderDrop = -0.82;
+  const edgeW = 0.55; // Ragged feathered asphalt_edge blending straight into flush grass!
+  const shoulderW = 0.65; // Subtle flush earth verge only where needed (zero wide brown ramps!)
+  const defaultShoulderDrop = -0.14;
   let totalDist = 0;
 
   const leftRoadIdx: number[] = [];
@@ -1108,10 +1108,10 @@ function addRoadRibbon(
         const progRE = (rEx - edgeAcc.positions[pRE]) * fx + (rEz - edgeAcc.positions[pRE + 2]) * fz;
         if (progRE < 0.06) { rEx += fx * (0.06 - progRE); rEz += fz * (0.06 - progRE); }
       }
-      leftEdgeIn.push(edgeAcc.addVertex(lRoadX + rx * 0.05, py + 0.012, lRoadZ + rz * 0.05, 0, 1, 0, 0.0, vCoord * 1.4, rx, 0, rz));
-      leftEdgeOut.push(edgeAcc.addVertex(lEx, py - 0.06, lEz, -rx * 0.12, 0.99, -rz * 0.12, 1.0, vCoord * 1.4, rx, 0, rz));
-      rightEdgeIn.push(edgeAcc.addVertex(rRoadX - rx * 0.05, py + 0.012, rRoadZ - rz * 0.05, 0, 1, 0, 0.0, vCoord * 1.4, rx, 0, rz));
-      rightEdgeOut.push(edgeAcc.addVertex(rEx, py - 0.06, rEz, rx * 0.12, 0.99, rz * 0.12, 1.0, vCoord * 1.4, rx, 0, rz));
+      leftEdgeIn.push(edgeAcc.addVertex(lRoadX + rx * 0.05, py + 0.008, lRoadZ + rz * 0.05, 0, 1, 0, 0.0, vCoord * 1.4, rx, 0, rz));
+      leftEdgeOut.push(edgeAcc.addVertex(lEx, py - 0.042, lEz, -rx * 0.08, 0.996, -rz * 0.08, 1.0, vCoord * 1.4, rx, 0, rz));
+      rightEdgeIn.push(edgeAcc.addVertex(rRoadX - rx * 0.05, py + 0.008, rRoadZ - rz * 0.05, 0, 1, 0, 0.0, vCoord * 1.4, rx, 0, rz));
+      rightEdgeOut.push(edgeAcc.addVertex(rEx, py - 0.042, rEz, rx * 0.08, 0.996, rz * 0.08, 1.0, vCoord * 1.4, rx, 0, rz));
     }
 
     if (shoulderAcc) {
@@ -1174,11 +1174,11 @@ function addRoadRibbon(
     const midZ = (m0.p.z + m1.p.z) * 0.5;
     const inJunc = Boolean(isInJunction && (isInJunction(midX, midZ) || isInJunction(m0.p.x, m0.p.z) || isInJunction(m1.p.x, m1.p.z)));
 
-    if (edgeAcc && !hasSidewalk && !segIsBridge && !inJunc) {
+    if (edgeAcc && !hasSidewalk && !segIsBridge) {
       edgeAcc.addUpwardQuad(leftEdgeOut[i], leftEdgeIn[i], leftEdgeIn[i + 1], leftEdgeOut[i + 1]);
       edgeAcc.addUpwardQuad(rightEdgeIn[i], rightEdgeOut[i], rightEdgeOut[i + 1], rightEdgeIn[i + 1]);
     }
-    if (shoulderAcc && !segIsBridge && !inJunc) {
+    if (shoulderAcc && !segIsBridge) {
       shoulderAcc.addUpwardQuad(leftShOut[i], leftShIn[i], leftShIn[i + 1], leftShOut[i + 1]);
       shoulderAcc.addUpwardQuad(rightShIn[i], rightShOut[i], rightShOut[i + 1], rightShIn[i + 1]);
     }
@@ -1540,25 +1540,72 @@ function addBranchCard(
 }
 
 /**
- * Adds one gently cupped crossed-plane crown slice from a 2x2 CC0 whole-crown atlas,
- * with smooth SPHERICAL RADIAL CANOPY NORMALS so ksTree shades the 3-4 crossed planes
- * as a single seamless 3D volume (zero X-seam lighting jumps and zero starfish artifacts!).
- * Every vertex is strictly bounded within horizontal radius <= width * 0.5 of (cx, cz).
+ * Adds a 3D angled tapering wooden tree branch between two world points with 100% outward-wound bark.
  */
-function addCrossedCrownPlane(
+function addWoodLimb(
   acc: MeshAccumulator,
-  cx: number, yBot: number, cz: number,
+  x0: number, y0: number, z0: number,
+  x1: number, y1: number, z1: number,
+  r0: number, r1: number,
+  sides = 5
+): void {
+  const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+  const len = Math.hypot(dx, dy, dz);
+  if (len < 0.25) return;
+  const ax = dx / len, ay = dy / len, az = dz / len;
+
+  const refX = Math.abs(ay) < 0.9 ? 0 : 1;
+  const refY = Math.abs(ay) < 0.9 ? 1 : 0;
+  const refZ = 0;
+  let ux = refY * az - refZ * ay;
+  let uy = refZ * ax - refX * az;
+  let uz = refX * ay - refY * ax;
+  const uLen = Math.hypot(ux, uy, uz) || 1;
+  ux /= uLen; uy /= uLen; uz /= uLen;
+  const vx = ay * uz - az * uy;
+  const vy = az * ux - ax * uz;
+  const vz = ax * uy - ay * ux;
+
+  const ring0: number[] = [];
+  const ring1: number[] = [];
+  for (let i = 0; i <= sides; i++) {
+    const frac = i / sides;
+    const a = frac * Math.PI * 2;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    const nx = ux * ca + vx * sa;
+    const ny = uy * ca + vy * sa;
+    const nz = uz * ca + vz * sa;
+    ring0.push(acc.addVertex(x0 + nx * r0, y0 + ny * r0, z0 + nz * r0, nx, ny, nz, frac * 1.5, len * 0.45));
+    ring1.push(acc.addVertex(x1 + nx * r1, y1 + ny * r1, z1 + nz * r1, nx, ny, nz, frac * 1.5, 0));
+  }
+  for (let i = 0; i < sides; i++) {
+    acc.addQuad(ring0[i], ring0[i + 1], ring1[i + 1], ring1[i]);
+  }
+}
+
+/**
+ * Volumetric 3D Cupped Foliage Branch Cluster Card (WorldLaps nt_leaves / ksTree recipe!):
+ * - Gently V-cupped along its spine so cards NEVER look paper-flat from side angles
+ * - Smooth SPHERICAL RADIAL CANOPY NORMALS from the tree crown center so ksTree shades
+ *   the entire 3D multi-branch tree as one lush organic volume (ZERO flat X-seams, ZERO tabletop caps!)
+ * - Clamps every emitted vertex strictly inside horizontal `maxRadius` from `(crownCx, crownCz)`!
+ */
+function addVolumetricFoliageCluster(
+  acc: MeshAccumulator,
+  anchorX: number, anchorY: number, anchorZ: number,
   width: number, height: number,
-  yaw: number,
+  yaw: number, pitch: number, roll: number,
   quadrant: number,
   flipU: boolean,
-  crownCenterY: number,
-  cupFactor = 0.06,
-  normalUpBias = 0.40
+  anchorAtBottom: boolean,
+  crownCx: number, crownCy: number, crownCz: number,
+  maxHorizRadius: number,
+  minVertY: number,
+  normalUpBias = 0.36
 ): void {
   const qx = quadrant & 1;
   const qy = (quadrant >> 1) & 1;
-  const pad = 0.008;
+  const pad = 0.010;
   const uMin = qx * 0.5 + pad;
   const uMax = (qx + 1) * 0.5 - pad;
   const vMin = qy * 0.5 + pad;
@@ -1567,25 +1614,55 @@ function addCrossedCrownPlane(
   const uM = (uMin + uMax) * 0.5;
   const uR = flipU ? uMin : uMax;
 
-  const hw = width * 0.49;
-  const cup = width * cupFactor;
-  const rx = Math.cos(yaw), rz = Math.sin(yaw);
-  const fx = -Math.sin(yaw), fz = Math.cos(yaw);
-  const yTop = yBot + height;
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const cr = Math.cos(roll), sr = Math.sin(roll);
 
-  const pBL: [number, number, number] = [cx - rx * hw, yBot, cz - rz * hw];
-  const pBM: [number, number, number] = [cx + fx * cup, yBot, cz + fz * cup];
-  const pBR: [number, number, number] = [cx + rx * hw, yBot, cz + rz * hw];
-  const pTL: [number, number, number] = [cx - rx * hw, yTop, cz - rz * hw];
-  const pTM: [number, number, number] = [cx + fx * cup, yTop, cz + fz * cup];
-  const pTR: [number, number, number] = [cx + rx * hw, yTop, cz + rz * hw];
+  const r0x = cy, r0y = 0, r0z = sy;
+  const u0x = -sy * sp, u0y = cp, u0z = cy * sp;
+  const n0x = -sy * cp, n0y = -sp, n0z = cy * cp;
+
+  const rx = r0x * cr + u0x * sr;
+  const ry = r0y * cr + u0y * sr;
+  const rz = r0z * cr + u0z * sr;
+  const ux = -r0x * sr + u0x * cr;
+  const uy = -r0y * sr + u0y * cr;
+  const uz = -r0z * sr + u0z * cr;
+
+  const hw = width * 0.5;
+  const cup = width * 0.14;
+  const yBot = anchorAtBottom ? 0 : -height * 0.5;
+  const yTop = anchorAtBottom ? height : height * 0.5;
+
+  const pt = (lx: number, ly: number, lz: number): [number, number, number] => {
+    let wx = anchorX + rx * lx + ux * ly + n0x * lz;
+    let wy = anchorY + ry * lx + uy * ly + n0y * lz;
+    let wz = anchorZ + rz * lx + uz * ly + n0z * lz;
+    // Strict horizontal containment within crownRadius so ZERO leaf vertices can ever clip houses or roads!
+    const hdx = wx - crownCx, hdz = wz - crownCz;
+    const hd = Math.hypot(hdx, hdz);
+    if (hd > maxHorizRadius && hd > 1e-4) {
+      const sc = maxHorizRadius / hd;
+      wx = crownCx + hdx * sc;
+      wz = crownCz + hdz * sc;
+    }
+    if (wy < minVertY) wy = minVertY;
+    return [wx, wy, wz];
+  };
+
+  const pBL = pt(-hw, yBot, 0);
+  const pBM = pt(0, yBot, cup);
+  const pBR = pt(hw, yBot, 0);
+  const pTL = pt(-hw, yTop, 0);
+  const pTM = pt(0, yTop, cup);
+  const pTR = pt(hw, yTop, 0);
 
   const sphN = (p: [number, number, number]): [number, number, number] => {
-    const dx = p[0] - cx;
-    const dy = (p[1] - crownCenterY) * 0.85 + normalUpBias * Math.max(1.5, height * 0.25);
-    const dz = p[2] - cz;
+    const dx = p[0] - crownCx;
+    const dy = (p[1] - crownCy) * 0.85 + normalUpBias * Math.max(1.2, height * 0.35);
+    const dz = p[2] - crownCz;
     const dl = Math.hypot(dx, dy, dz) || 1;
-    return [dx / dl, Math.max(-0.1, dy / dl), dz / dl];
+    return [dx / dl, Math.max(-0.12, dy / dl), dz / dl];
   };
 
   const nBL = sphN(pBL), nBM = sphN(pBM), nBR = sphN(pBR);
@@ -1598,7 +1675,6 @@ function addCrossedCrownPlane(
   const fTM = acc.addVertex(pTM[0], pTM[1], pTM[2], nTM[0], nTM[1], nTM[2], uM, vMin);
   const fTR = acc.addVertex(pTR[0], pTR[1], pTR[2], nTR[0], nTR[1], nTR[2], uR, vMin);
 
-  // Double-sided with identical smooth spherical canopy normals
   acc.addQuad(fBL, fBM, fTM, fTL);
   acc.addQuad(fBM, fBR, fTR, fTM);
   acc.addQuad(fBM, fBL, fTL, fTM);
@@ -1606,51 +1682,17 @@ function addCrossedCrownPlane(
 }
 
 /**
- * Adds a gentle horizontal-domed upper canopy cap inside the broadleaf crown so elevated/downhill
- * views never see an empty cross-slot from above! Strictly bounded inside crownWidth * 0.42.
- */
-function addBroadleafCrownCap(
-  acc: MeshAccumulator,
-  cx: number, capY: number, cz: number,
-  width: number,
-  yaw: number,
-  quadrant: number,
-  flipU: boolean
-): void {
-  const qx = quadrant & 1;
-  const qy = (quadrant >> 1) & 1;
-  const pad = 0.04;
-  const uMin = qx * 0.5 + pad;
-  const uMax = (qx + 1) * 0.5 - pad;
-  const vMin = qy * 0.5 + pad;
-  const vMax = (qy + 1) * 0.5 - pad;
-  const u0 = flipU ? uMax : uMin;
-  const u1 = flipU ? uMin : uMax;
-
-  const r = width * 0.38;
-  const c = Math.cos(yaw), s = Math.sin(yaw);
-  const rx = c * r, rz = s * r;
-  const fx = -s * r, fz = c * r;
-  const domeLift = width * 0.06;
-
-  const v0 = acc.addVertex(cx - rx - fx, capY - domeLift, cz - rz - fz, -0.25, 0.94, -0.25, u0, vMax);
-  const v1 = acc.addVertex(cx + rx - fx, capY - domeLift, cz + rz - fz, 0.25, 0.94, -0.25, u1, vMax);
-  const v2 = acc.addVertex(cx + rx + fx, capY - domeLift, cz + rz + fz, 0.25, 0.94, 0.25, u1, vMin);
-  const v3 = acc.addVertex(cx - rx + fx, capY - domeLift, cz - rz + fz, -0.25, 0.94, 0.25, u0, vMin);
-
-  acc.addQuad(v0, v1, v2, v3);
-  acc.addQuad(v1, v0, v3, v2);
-}
-
-/**
- * Photorealistic 5-Species Crossed-Plane Tree:
- * - Solid outward-wound bark trunk (1WALL_TRUNKS or 1WALL_TRUNKS_BIRCH) rooted -1.5 m into carved terrain
- * - 3-4 intersecting CC0 alpha-tested whole-crown planes starting LOW on the trunk (10-26% H)
- * - Spherical radial canopy normals + per-tree height/width/rotation/shade randomization!
+ * True 3D Multi-Branching Botanical 5-Species Tree (WorldLaps nt_leaves / nt_bark style!):
+ * - Solid outward-wound bark trunk (1WALL_TRUNKS or white 1WALL_TRUNKS_BIRCH) rooted -1.5 m into terrain
+ * - Real 3D angled wooden branches reaching organically into the crown
+ * - 14-20 cupped fine-detail CC0 foliage branch clusters (tiny realistic ~10cm leaves with daylight gaps!)
+ * - ZERO flat horizontal tabletop caps and ZERO stiff cardboard X-paddles!
  */
 function addSpeciesTree(
   trunkAcc: MeshAccumulator,
   birchTrunkAcc: MeshAccumulator,
+  branchAcc: MeshAccumulator,
+  birchBranchAcc: MeshAccumulator,
   leavesAcc: MeshAccumulator,
   x: number, y: number, z: number,
   metrics: TreeCrownMetrics,
@@ -1662,72 +1704,135 @@ function addSpeciesTree(
     return s / 4294967296;
   };
 
-  const { species, height, crownWidth, crownStartRatio, planes, quadrant, trunkRadius } = metrics;
+  const { species, height, crownRadius, crownStartRatio, quadrant, trunkRadius } = metrics;
   const rootSink = 1.5;
   const crownStartY = y + height * crownStartRatio;
-  const crownHeight = height - height * crownStartRatio;
-  const crownCenterY = crownStartY + crownHeight * 0.48;
+  const crownH = height - height * crownStartRatio;
+  const crownCy = crownStartY + crownH * 0.48;
+  const maxR = crownRadius * 0.98;
+  const minY = crownStartY - 0.15;
 
-  // Solid bark trunk penetrates cleanly into lower crown core so there is ZERO floating gap!
-  const trunkTopY = species === 'spruce'
-    ? y + height * 0.72
-    : crownStartY + crownHeight * 0.34;
   const targetTrunkAcc = species === 'birch' ? birchTrunkAcc : trunkAcc;
+  const targetBranchAcc = species === 'birch' ? birchBranchAcc : branchAcc;
+
+  if (species === 'spruce') {
+    // European Norway Spruce (Smrk): solid trunk up to 85% H + 6 tiered conical drooping bough whorls + spire!
+    addTaperedCylinder(targetTrunkAcc, x, y - rootSink, z, height * 0.85 + rootSink, trunkRadius * 1.28, trunkRadius * 0.20, 6, seed);
+    const whorls = 6;
+    for (let w = 0; w < whorls; w++) {
+      const frac = w / (whorls - 1);
+      const whorlY = y + height * (0.14 + frac * 0.68);
+      const boughCount = w < 2 ? 5 : w < 4 ? 4 : 3;
+      const boughLen = crownRadius * (1.06 * (1 - frac * 0.70)) * (0.90 + r() * 0.18);
+      const boughW = boughLen * (1.22 + r() * 0.20);
+      const baseYaw = seed * 3.1 + w * 1.27;
+
+      for (let k = 0; k < boughCount; k++) {
+        const yaw = baseYaw + (k / boughCount) * Math.PI * 2 + (r() - 0.5) * 0.40;
+        const pitch = 1.22 - frac * 0.58 + (r() - 0.5) * 0.16;
+        const roll = (r() - 0.5) * 0.22;
+        const q = (quadrant + w + k) & 3;
+        const ax = x - Math.sin(yaw) * (trunkRadius * 0.3);
+        const az = z + Math.cos(yaw) * (trunkRadius * 0.3);
+        addVolumetricFoliageCluster(
+          leavesAcc, ax, whorlY + (r() - 0.5) * 0.30, az,
+          boughW, boughLen * 1.15,
+          yaw, pitch, roll, q, r() > 0.5, true,
+          x, crownCy, z, maxR, minY, 0.42
+        );
+      }
+    }
+    // Crisp vertical spruce apex leader spire
+    const apexH = height * 0.22;
+    const apexW = crownRadius * 0.48;
+    for (let k = 0; k < 2; k++) {
+      addVolumetricFoliageCluster(
+        leavesAcc, x, y + height * 0.79, z,
+        apexW, apexH,
+        seed + k * (Math.PI * 0.5), 0.08, 0,
+        (quadrant + k) & 3, k === 1, true,
+        x, crownCy, z, maxR, minY, 0.72
+      );
+    }
+    return;
+  }
+
+  // Broadleaves (Lípa, Dub, Bříza, Ovocný strom):
+  // Real 3D tapered trunk + 4-5 angled 3D wooden branches + 14-18 cupped multi-angle fine-leaf clusters!
+  const trunkTopRatio = species === 'birch' ? 0.64 : species === 'fruit' ? 0.44 : 0.52;
   addTaperedCylinder(
     targetTrunkAcc,
-    x,
-    y - rootSink,
-    z,
-    (trunkTopY - y) + rootSink,
-    trunkRadius * 1.28,
-    trunkRadius * 0.28,
+    x, y - rootSink, z,
+    height * trunkTopRatio + rootSink,
+    trunkRadius * 1.30,
+    trunkRadius * 0.26,
     6,
     seed * 1.7
   );
 
-  // 3 or 4 intersecting crossed planes evenly distributed across 180° with subtle organic jitter
-  const baseYaw = r() * Math.PI * 2;
-  for (let p = 0; p < planes; p++) {
-    const yaw = baseYaw + (p / planes) * Math.PI + (r() - 0.5) * 0.14;
-    const planeWidth = crownWidth * (0.94 + r() * 0.06); // strictly <= crownWidth!
-    const planeHeight = crownHeight * (0.95 + r() * 0.08);
-    const yOff = (r() - 0.5) * crownHeight * 0.04;
-    const planeQ = species === 'spruce' ? ((quadrant + p) & 3) : quadrant;
-    const cup = species === 'spruce' ? 0.04 : 0.065;
-    addCrossedCrownPlane(
-      leavesAcc,
-      x,
-      crownStartY + yOff,
-      z,
-      planeWidth,
-      planeHeight,
-      yaw,
-      planeQ,
-      (p & 1) === 1,
-      crownCenterY,
-      cup,
-      species === 'spruce' ? 0.45 : 0.38
-    );
+  const limbCount = species === 'fruit' ? 4 : 5;
+  const limbTips: Array<[number, number, number]> = [];
+  for (let b = 0; b < limbCount; b++) {
+    const ang = seed * 2.3 + (b / limbCount) * Math.PI * 2 + (r() - 0.5) * 0.48;
+    const startY = crownStartY + crownH * (0.04 + (b % 3) * 0.14);
+    const reach = crownRadius * (species === 'birch' ? 0.48 + r() * 0.24 : 0.54 + r() * 0.26);
+    const rise = crownH * (0.28 + r() * 0.28);
+    const ex = x + Math.cos(ang) * reach;
+    const ey = Math.min(y + height * 0.86, startY + rise);
+    const ez = z + Math.sin(ang) * reach;
+    addWoodLimb(targetBranchAcc, x, startY, z, ex, ey, ez, trunkRadius * 0.46, trunkRadius * 0.12, 5);
+    limbTips.push([ex, ey, ez]);
   }
 
-  // Broad dome cap on wide broadleaves (linden, oak, fruit) for rich downhill/elevated views
-  if (species === 'linden' || species === 'oak' || species === 'fruit') {
-    addBroadleafCrownCap(
+  // 2 organic cupped fine-leaf branch clusters around each 3D limb tip
+  for (let b = 0; b < limbTips.length; b++) {
+    const [tx, ty, tz] = limbTips[b];
+    for (let c = 0; c < 2; c++) {
+      const ox = (r() - 0.5) * crownRadius * 0.42;
+      const oy = (r() - 0.42) * crownH * 0.28;
+      const oz = (r() - 0.5) * crownRadius * 0.42;
+      const cw = crownRadius * (species === 'birch' ? 0.92 + r() * 0.34 : 0.86 + r() * 0.38);
+      const ch = cw * (species === 'birch' ? 1.15 + r() * 0.25 : 0.84 + r() * 0.26);
+      addVolumetricFoliageCluster(
+        leavesAcc,
+        tx + ox, ty + oy, tz + oz,
+        cw, ch,
+        r() * Math.PI * 2, (r() - 0.5) * 0.95, (r() - 0.5) * 0.65,
+        quadrant, r() > 0.5, false,
+        x, crownCy, z, maxR, minY, 0.38
+      );
+    }
+  }
+
+  // 6-8 upper-dome, mid-skirt & inner-core organic clusters (irregular rounded crown, ZERO flat cap!)
+  const extraCount = species === 'fruit' ? 5 : 7;
+  for (let k = 0; k < extraCount; k++) {
+    const a = seed * 4.1 + (k / extraCount) * Math.PI * 2 + (r() - 0.5) * 0.55;
+    const isApex = k < 2;
+    const isLow = k >= extraCount - 2;
+    const dist = isApex ? crownRadius * 0.16 : crownRadius * (0.28 + r() * 0.34);
+    const cx2 = x + Math.cos(a) * dist;
+    const cy2 = isApex
+      ? crownStartY + crownH * (0.76 + r() * 0.14)
+      : isLow
+      ? crownStartY + crownH * (0.24 + r() * 0.18)
+      : crownStartY + crownH * (0.44 + r() * 0.26);
+    const cz2 = z + Math.sin(a) * dist;
+    const cw = crownRadius * (isApex ? 0.85 + r() * 0.28 : 0.90 + r() * 0.34);
+    const ch = cw * (species === 'birch' ? 1.12 : 0.86 + r() * 0.20);
+    addVolumetricFoliageCluster(
       leavesAcc,
-      x,
-      crownStartY + crownHeight * 0.72,
-      z,
-      crownWidth,
-      baseYaw + 0.5,
-      quadrant,
-      r() > 0.5
+      cx2, cy2, cz2,
+      cw, ch,
+      a + (r() - 0.5) * 0.9, (r() - 0.5) * 0.88, (r() - 0.5) * 0.55,
+      quadrant, r() > 0.5, false,
+      x, crownCy, z, maxR, minY, isApex ? 0.55 : 0.38
     );
   }
 }
 
 /**
- * Natural Woodland Undergrowth Bush / Forest Podrost (3 crossed CC0 planes sunk -0.30 m into terrain).
- * Every vertex is strictly within horizontal radius <= width * 0.5 of (x, z).
+ * Natural Organic Woodland Bush / Forest Podrost (5 angled cupped fine-detail shrub clusters sunk -0.28 m into terrain).
  */
 function addUndergrowthBush(
   leavesAcc: MeshAccumulator,
@@ -1740,29 +1845,26 @@ function addUndergrowthBush(
     s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
     return s / 4294967296;
   };
-  const baseY = y - 0.30;
+  const baseY = y - 0.28;
   const crownCenterY = y + height * 0.36;
-  const baseYaw = r() * Math.PI * 2;
   const mainQuad = Math.floor(r() * 4);
+  const maxR = width * 0.50;
 
-  for (let p = 0; p < 3; p++) {
-    const yaw = baseYaw + (p / 3) * Math.PI + (r() - 0.5) * 0.18;
-    const pw = width * (0.90 + r() * 0.10);
-    const ph = height * (0.90 + r() * 0.18);
-    const q = p === 0 ? mainQuad : ((mainQuad + p) & 3);
-    addCrossedCrownPlane(
+  for (let k = 0; k < 5; k++) {
+    const isCore = k < 2;
+    const ang = seed * 2.1 + (isCore ? k * Math.PI * 0.55 : ((k - 2) / 3) * Math.PI * 2 + (r() - 0.5) * 0.55);
+    const radOff = isCore ? width * 0.05 : width * (0.18 + r() * 0.12);
+    const cw = width * (isCore ? 0.76 + r() * 0.16 : 0.66 + r() * 0.20);
+    const ch = height * (isCore ? 0.92 + r() * 0.16 : 0.76 + r() * 0.20);
+    const pitch = isCore ? (r() - 0.5) * 0.25 : 0.28 + r() * 0.30;
+    const q = r() < 0.7 ? mainQuad : ((mainQuad + k) & 3);
+    addVolumetricFoliageCluster(
       leavesAcc,
-      x,
-      baseY,
-      z,
-      pw,
-      ph,
-      yaw,
-      q,
-      (p & 1) === 1,
-      crownCenterY,
-      0.08,
-      0.55
+      x + Math.cos(ang) * radOff, baseY, z + Math.sin(ang) * radOff,
+      cw, ch,
+      ang + (isCore ? 0 : Math.PI * 0.5 + (r() - 0.5) * 0.4), pitch, (r() - 0.5) * 0.20,
+      q, r() > 0.5, true,
+      x, crownCenterY, z, maxR, baseY, 0.55
     );
   }
 }
@@ -3248,6 +3350,8 @@ export function buildTrackGeometry(
 
   const trunkAcc = new MeshAccumulator();
   const birchTrunkAcc = new MeshAccumulator();
+  const branchAcc = new MeshAccumulator();
+  const birchBranchAcc = new MeshAccumulator();
   const decidAcc = new MeshAccumulator();
   const decidDarkAcc = new MeshAccumulator();
   const pineAcc = new MeshAccumulator();
@@ -3311,7 +3415,7 @@ export function buildTrackGeometry(
       const res = resamplePolyline(run.pts, 5.0, false);
       if (res.length < 2) continue;
       const pts3D = smoothRoadElevationProfile(
-        res.map((p) => ({ x: p.x, y: sampleY(p.x, p.z) - 0.14, z: p.z })),
+        res.map((p) => ({ x: p.x, y: sampleY(p.x, p.z) - 0.42, z: p.z })),
         5.0,
         false,
         14.0
@@ -3332,15 +3436,16 @@ export function buildTrackGeometry(
     }
   }
 
-  const isOverWaterway = (x: number, z: number): boolean => {
+  const isOverWideRiver = (x: number, z: number): boolean => {
     for (let i = 0; i < waterwayZones.length; i++) {
       const wz = waterwayZones[i];
+      if (wz.halfWidth < 4.0) continue; // Only genuine wide rivers (>= 8m) trigger auto-bridge on OSRM route!
       if (pointToSegDist2D(x, z, wz.ax, wz.az, wz.bx, wz.bz).dist <= wz.halfWidth + 2.5) return true;
     }
     return false;
   };
 
-  // For OSRM mainRoute (which lacks OSM tags): require matching heading with OSM bridge OR genuine waterway crossing!
+  // For OSRM mainRoute: ONLY explicit OSM bridge=yes with matching heading OR wide river >= 8m (NEVER small village streams!)
   const isMainRouteBridgeAt = (x: number, z: number, dirX: number, dirZ: number): boolean => {
     for (let i = 0; i < bridgeZones.length; i++) {
       const bz = bridgeZones[i];
@@ -3349,7 +3454,7 @@ export function buildTrackGeometry(
         if (align > 0.65) return true;
       }
     }
-    return isOverWaterway(x, z);
+    return isOverWideRiver(x, z);
   };
 
   const isInsideArea = (x: number, z: number): boolean => {
@@ -3437,12 +3542,6 @@ export function buildTrackGeometry(
       let len = 0;
       for (let i = 1; i < res.length; i++) len += Math.hypot(res[i].x - res[i - 1].x, res[i].z - res[i - 1].z);
       if (len < 3.0) continue;
-      const midPt = res[Math.floor(res.length * 0.5)];
-      const villageStreet =
-        !isGravel &&
-        !road.isBridge &&
-        (road.highway === 'residential' || road.highway === 'living_street' || road.highway === 'tertiary' || road.highway === 'secondary') &&
-        isPointInVillage(midPt.x, midPt.z);
       preparedRuns.push({
         road,
         pts: res,
@@ -3454,7 +3553,7 @@ export function buildTrackGeometry(
         isGravel,
         useAged,
         hasMarkings,
-        hasSidewalk: road.hasSidewalk || villageStreet,
+        hasSidewalk: false, // Never emit floating flat sidewalk strips along village roads!
       });
     }
   }
@@ -3598,11 +3697,11 @@ export function buildTrackGeometry(
       routeAcc,
       asphaltEdgeAcc,
       markingAcc,
-      gravelAcc,
+      null, // Flush grass-embedded asphalt via ROAD_EDGE_DECAL + flush terrain (NO floating brown ramps!)
       req.mode === 'circuit' ? kerbAcc : null,
       mainRoute3D,
       mainRouteWidth,
-      0.16,
+      0.04,
       req.mode === 'circuit',
       mainRouteHasMarkings,
       spatialGrid,
@@ -3612,7 +3711,7 @@ export function buildTrackGeometry(
       bridgeDeckAcc,
       bridgeParapetAcc,
       sampleY,
-      shoulderOuterVertIndices,
+      undefined,
       bridgeSupportSites,
       isInJunctionZone,
       0
@@ -3620,7 +3719,7 @@ export function buildTrackGeometry(
     const mainPts2D = isClosedCircuit && smoothed2D.length >= 3 ? [...smoothed2D, smoothed2D[0]] : smoothed2D;
     roads2D.push({ points: mainPts2D, width: mainRouteWidth, isMainRoute: true });
     roads3D.push({
-      points: mainRoute3D.map((p) => ({ x: p.x, y: p.y + 0.16, z: p.z })),
+      points: mainRoute3D.map((p) => ({ x: p.x, y: p.y + 0.04, z: p.z })),
       width: mainRouteWidth,
       isMainRoute: true,
       isBridgeFlags: mainBridgeFlags,
@@ -3631,7 +3730,7 @@ export function buildTrackGeometry(
     for (const j of junctions) {
       const nearM = spatialGrid.queryNearest(j.cx, j.cz, true);
       if (nearM && nearM.dist < nearM.halfWidth + j.radius + 2.0) {
-        j.y = nearM.roadY - 0.16;
+        j.y = nearM.roadY - 0.04;
         j.touchesMain = true;
       }
     }
@@ -3720,7 +3819,7 @@ export function buildTrackGeometry(
       if (currentRun.length >= 2) subSegments.push({ pts: currentRun, cs: curCs, ce: run.clippedEnd });
       if (subSegments.length === 0) continue;
 
-      const yOff = Math.max(0.095, 0.135 - prio * 0.006);
+      const yOff = Math.max(0.022, 0.034 - prio * 0.002);
 
       for (const segObj of subSegments) {
         const segPts = segObj.pts;
@@ -3750,8 +3849,8 @@ export function buildTrackGeometry(
           const j = layer === 0 ? findNearestJunction(p.x, p.z, 2.0) : null;
           return { x: p.x, y: j ? j.y : sampleY(p.x, p.z), z: p.z };
         });
-        // Strict bridge rule: ONLY road.isBridge OR non-tunnel layer>=0 crossing a real waterway!
-        const explicitBridge = pts3D.map((p) => !road.isTunnel && (road.isBridge || (layer >= 0 && isOverWaterway(p.x, p.z))));
+        // Strict bridge rule: ONLY explicit OSM bridge=yes (NEVER spawn concrete bridge walls next to village streams!)
+        const explicitBridge = pts3D.map(() => !road.isTunnel && road.isBridge);
         const bridgeFlags = applyBridgeElevation(pts3D, explicitBridge, false);
         const bridgeSaved = pts3D.map((p) => p.y);
         const smoothed3D = smoothRoadElevationProfile(pts3D, 3.0, false, 13.0);
@@ -3759,13 +3858,13 @@ export function buildTrackGeometry(
           if (bridgeFlags[k]) smoothed3D[k].y = Math.max(smoothed3D[k].y, bridgeSaved[k]);
         }
 
-        // Seamless flush height locking to junctions, 1ROAD_MAIN & same-layer side roads (step < 3 cm!)
+        // Seamless flush height locking to junctions, 1ROAD_MAIN & same-layer side roads (step < 2 cm!)
         for (const p of smoothed3D) {
           if (layer !== 0) continue;
           const nearMain = spatialGrid.queryNearest(p.x, p.z, true);
           if (nearMain && nearMain.dist < nearMain.halfWidth + 14) {
             const blend = 1 - smoothstep(nearMain.halfWidth + 0.60, nearMain.halfWidth + 14, nearMain.dist);
-            const targetY = nearMain.roadY - yOff - 0.012;
+            const targetY = nearMain.roadY - yOff - 0.008;
             p.y = p.y * (1 - blend) + targetY * blend;
             continue;
           }
@@ -3779,7 +3878,7 @@ export function buildTrackGeometry(
           const nearAny = spatialGrid.queryNearest(p.x, p.z, false);
           if (nearAny && !nearAny.seg.isMainRoute && (nearAny.seg.layer ?? 0) === layer && nearAny.dist < nearAny.halfWidth + 10) {
             const blend = 1 - smoothstep(nearAny.halfWidth + 0.50, nearAny.halfWidth + 10, nearAny.dist);
-            const targetY = nearAny.roadY - yOff - 0.010;
+            const targetY = nearAny.roadY - yOff - 0.008;
             p.y = p.y * (1 - blend) + targetY * blend;
           }
         }
@@ -3788,12 +3887,12 @@ export function buildTrackGeometry(
           isGravel ? gravelAcc : useAged ? roadAgedAcc : roadCleanAcc,
           isGravel ? null : asphaltEdgeAcc,
           markingAcc,
-          isGravel ? null : gravelAcc,
-          runHasSidewalk ? kerbAcc : null,
+          null,
+          null,
           smoothed3D,
           w,
           yOff,
-          runHasSidewalk,
+          false,
           hasMarkings,
           spatialGrid,
           false,
@@ -3802,7 +3901,7 @@ export function buildTrackGeometry(
           bridgeDeckAcc,
           bridgeParapetAcc,
           sampleY,
-          isGravel ? undefined : shoulderOuterVertIndices,
+          undefined,
           bridgeSupportSites,
           isInJunctionZone,
           layer
@@ -3810,8 +3909,6 @@ export function buildTrackGeometry(
         totalRoadLength += len;
         roads2D.push({ points: segPts, width: w, isMainRoute: false });
         roads3D.push({ points: smoothed3D.map((p) => ({ x: p.x, y: p.y + yOff, z: p.z })), width: w, isMainRoute: false, isBridgeFlags: bridgeFlags, layer });
-        if (segObj.cs) recordBoundaryClosure(smoothed3D.map((p) => ({ x: p.x, y: p.y + yOff, z: p.z })), true);
-        if (segObj.ce) recordBoundaryClosure(smoothed3D.map((p) => ({ x: p.x, y: p.y + yOff, z: p.z })), false);
       }
       roadCount++;
     } else {
@@ -3820,7 +3917,7 @@ export function buildTrackGeometry(
         const j = layer === 0 ? findNearestJunction(p.x, p.z, 2.0) : null;
         return { x: p.x, y: j ? j.y : sampleY(p.x, p.z), z: p.z };
       });
-      const explicitBridge = pts3D.map((p) => !road.isTunnel && (road.isBridge || (layer >= 0 && isOverWaterway(p.x, p.z))));
+      const explicitBridge = pts3D.map(() => !road.isTunnel && road.isBridge);
       const bridgeFlags = applyBridgeElevation(pts3D, explicitBridge, false);
       const bridgeSaved = pts3D.map((p) => p.y);
       const smoothed3D = smoothRoadElevationProfile(pts3D, 3.0, false, 14.0);
@@ -3828,7 +3925,7 @@ export function buildTrackGeometry(
         if (bridgeFlags[k]) smoothed3D[k].y = Math.max(smoothed3D[k].y, bridgeSaved[k]);
       }
 
-      const yOff = Math.max(0.10, 0.145 - prio * 0.008);
+      const yOff = Math.max(0.024, 0.038 - prio * 0.002);
       for (const p of smoothed3D) {
         if (layer !== 0) continue;
         const j = findNearestJunction(p.x, p.z, 12.0);
@@ -3842,7 +3939,7 @@ export function buildTrackGeometry(
           const near = spatialGrid.queryNearest(p.x, p.z, false);
           if (near && (near.seg.layer ?? 0) === layer && near.dist < near.halfWidth + 12) {
             const blend = 1 - smoothstep(near.halfWidth + 0.50, near.halfWidth + 12, near.dist);
-            p.y = p.y * (1 - blend) + (near.roadY - yOff - 0.010) * blend;
+            p.y = p.y * (1 - blend) + (near.roadY - yOff - 0.008) * blend;
           }
         }
       }
@@ -3851,12 +3948,12 @@ export function buildTrackGeometry(
         isGravel ? gravelAcc : useAged ? roadAgedAcc : roadCleanAcc,
         isGravel ? null : asphaltEdgeAcc,
         markingAcc,
-        isGravel ? null : gravelAcc,
-        runHasSidewalk ? kerbAcc : null,
+        null,
+        null,
         smoothed3D,
         w,
         yOff,
-        runHasSidewalk,
+        false,
         hasMarkings,
         spatialGrid,
         false,
@@ -3865,7 +3962,7 @@ export function buildTrackGeometry(
         bridgeDeckAcc,
         bridgeParapetAcc,
         sampleY,
-        isGravel ? undefined : shoulderOuterVertIndices,
+        undefined,
         bridgeSupportSites,
         isInJunctionZone,
         layer
@@ -3876,36 +3973,11 @@ export function buildTrackGeometry(
       roads2D.push({ points: resampled, width: w, isMainRoute: false });
       const placed3D = smoothed3D.map((p) => ({ x: p.x, y: p.y + yOff, z: p.z }));
       roads3D.push({ points: placed3D, width: w, isMainRoute: false, isBridgeFlags: bridgeFlags, layer });
-      if (run.clippedStart) recordBoundaryClosure(placed3D, true);
-      if (run.clippedEnd) recordBoundaryClosure(placed3D, false);
       if (len > longestRoadLen && !isGravel) {
         longestRoadLen = len;
         longestRoad3D = smoothed3D;
       }
     }
-  }
-
-  // Emit smooth shared rounded asphalt aprons for all multi-arm (T, X, Y) junctions!
-  for (const j of junctions) {
-    if (j.isRoundabout || j.arms.length < 3 || j.touchesMain) continue;
-    const targetAcc = j.useAged ? roadAgedAcc : roadCleanAcc;
-    addJunctionApron(targetAcc, j.cx, j.y + 0.135, j.cz, j.radius, j.arms);
-  }
-
-  // Close clipped road ends strictly at map boundary so cars in Freeroam cannot drive off the world edge!
-  for (const rc of roadEndClosures) {
-    addBox(
-      roadEndAcc,
-      rc.x + rc.fx * 0.4,
-      rc.y + 0.46,
-      rc.z + rc.fz * 0.4,
-      rc.width * 0.52,
-      0.46,
-      0.20,
-      rc.fx,
-      rc.fz,
-      Math.max(1, rc.width * 0.45)
-    );
   }
 
   if (mainRoute3D.length === 0 && longestRoad3D.length === 0) {
@@ -4002,25 +4074,25 @@ export function buildTrackGeometry(
     }
   }
 
-  // 6. Mathematically Zero-Clipping Carved Terrain Mesh (200 m safety margin around playable bounds!)
-  onLog?.('Vytvářím 3D terénní síť s 200m přesahem (čisté vozovky, říční koryta i údolí pod mosty)...');
-  const spacingByRes = { low: 10.5, medium: 6.5, high: 4.5 };
-  const targetSpacing = spacingByRes[req.options.terrainResolution] ?? 6.5;
-  const padTerrain = 200;
+  // 6. MAXIMUM-DETAIL FLUSH GRASS-EMBEDDED TERRAIN MESH (3.5 m adaptive grid + 180 m safety margin!)
+  //    Terrain meets EVERY asphalt edge DEAD FLUSH (-0.035 m) so roads sit naturally IN the grass (ZERO floating roads/trenches!)
+  onLog?.('Vytvářím vysoce detailní 3D terén (3,5 m krok, silnice zapuštěné přímo do trávy)...');
+  const targetSpacing = 3.5;
+  const padTerrain = 180;
   const tMinX = bMeters.minX - padTerrain, tMaxX = bMeters.maxX + padTerrain;
   const tMinZ = bMeters.minZ - padTerrain, tMaxZ = bMeters.maxZ + padTerrain;
   const tWidth = tMaxX - tMinX, tHeight = tMaxZ - tMinZ;
 
-  // Adaptive terrain cap up to 420x420 -> MeshAccumulator automatically splits every node <=48k verts (< 65,535 AC limit!)
-  const segX = Math.max(32, Math.min(420, Math.round(tWidth / targetSpacing)));
-  const segZ = Math.max(32, Math.min(420, Math.round(tHeight / targetSpacing)));
+  // Adaptive high-res terrain up to 460x460 -> MeshAccumulator auto-splits every node <= 48k verts (< 65,535 AC limit!)
+  const segX = Math.max(48, Math.min(460, Math.round(tWidth / targetSpacing)));
+  const segZ = Math.max(48, Math.min(460, Math.round(tHeight / targetSpacing)));
   const cols = segX + 1, rows = segZ + 1;
   const dxStep = tWidth / segX, dzStep = tHeight / segZ;
   const cellDiag = Math.hypot(dxStep, dzStep);
 
-  // Pass 1: Roadbed carving (skipping bridges so valleys/rivers stay untouched!) + gentle riverbed carving
-  const flatShelfMargin = Math.max(3.6, cellDiag * 0.65);
-  const blendBand = 16.0;
+  // Pass 1: Flush grass-embedded roadbed carving + recessed natural creek beds
+  const vergeWidth = Math.max(2.2, cellDiag * 0.65);
+  const blendBand = 11.0;
   const heightGrid = new Float32Array(cols * rows);
   const posXGrid = new Float32Array(cols);
   const posZGrid = new Float32Array(rows);
@@ -4033,7 +4105,6 @@ export function buildTrackGeometry(
       const x = posXGrid[ix];
       let y = sampleY(x, z);
 
-      // Gentle riverbed / pond depression so water never has grass poking through
       for (let w = 0; w < waterPolysLocal.length; w++) {
         if (pointInPolygon(x, z, waterPolysLocal[w].poly)) {
           y = Math.min(y, waterPolysLocal[w].waterY - 0.75);
@@ -4043,32 +4114,33 @@ export function buildTrackGeometry(
       for (let w = 0; w < waterwayZones.length; w++) {
         const wz = waterwayZones[w];
         const res = pointToSegDist2D(x, z, wz.ax, wz.az, wz.bx, wz.bz);
-        if (res.dist < wz.halfWidth + 2.5) {
+        if (res.dist < wz.halfWidth + 3.0) {
           const wy = (wz.yA ?? y) + ((wz.yB ?? y) - (wz.yA ?? y)) * res.t;
-          const bankBlend = 1 - smoothstep(wz.halfWidth * 0.85, wz.halfWidth + 2.5, res.dist);
-          y = Math.min(y, y * (1 - bankBlend) + (wy - 0.70) * bankBlend);
+          const bankBlend = 1 - smoothstep(wz.halfWidth * 0.75, wz.halfWidth + 3.0, res.dist);
+          y = Math.min(y, y * (1 - bankBlend) + (wy - 0.55) * bankBlend);
         }
       }
 
-      // Query nearest NON-BRIDGE road segment so bridge approach embankments rise smoothly right up to bridge abutments!
+      // Query nearest NON-BRIDGE road segment:
+      // - Inside opaque asphalt (dist <= halfW - 0.25): gently -0.18 m below road so grass NEVER pokes through
+      // - Right along road edge (dist = halfW .. halfW + vergeWidth): DEAD FLUSH at roadY - 0.035 m!
+      // - Beyond vergeWidth: smoothstep blend into natural LiDAR terrain!
       const near = spatialGrid.queryNearest(x, z, false, true);
       if (near) {
-        const innerR = near.halfWidth + flatShelfMargin;
+        const innerR = near.halfWidth + vergeWidth;
         const outerR = innerR + blendBand;
         if (near.dist < outerR) {
-          // Grounded roadbed embankment + uphill cut:
-          // - If hillside is higher than road, carve cleanly down below roadbed (-0.55..-0.82m)
-          // - If downhill drops sharply right beneath the road shoulder, raise a gentle earth embankment
-          //   up to near.roadY - 0.55m so roads NEVER float over hillside voids!
-          const roadbedY = near.dist <= near.halfWidth + 1.5 ? near.roadY - 0.80 : near.roadY - 0.55;
-          const desiredY = near.dist <= near.halfWidth + 2.4
-            ? roadbedY
-            : Math.min(y, near.roadY - 0.55);
-          if (near.dist <= innerR) {
-            y = desiredY;
+          const flushVergeY = near.roadY - 0.035;
+          if (near.dist <= near.halfWidth - 0.25) {
+            y = near.roadY - 0.18;
+          } else if (near.dist <= near.halfWidth + 0.35) {
+            const tEdge = smoothstep(near.halfWidth - 0.25, near.halfWidth + 0.35, near.dist);
+            y = (near.roadY - 0.18) * (1 - tEdge) + flushVergeY * tEdge;
+          } else if (near.dist <= innerR) {
+            y = flushVergeY;
           } else {
             const t = smoothstep(innerR, outerR, near.dist);
-            y = desiredY * (1 - t) + y * t;
+            y = flushVergeY * (1 - t) + y * t;
           }
         }
       }
@@ -4076,13 +4148,12 @@ export function buildTrackGeometry(
     }
   }
 
-  // Pass 2A (EXACT PER-VERTEX ZERO-CLIP GUARANTEE!):
-  // Directly iterate over EVERY road segment and clamp each corner of overlapping terrain quads strictly
-  // below that corner's OWN local road elevation (prevents downhill segments from over-carving uphill slopes!).
-  // On bridge spans, only clamps vertices that would poke UP through the deck — deep river valleys stay intact!
+  // Pass 2A (EXACT PER-VERTEX ZERO-CLIP GUARANTEE WITHOUT DIGGING TRENCHES!):
+  // Clamps corners strictly under asphalt to localRoadY - 0.14 m, and immediate verge corners to localRoadY - 0.03 m
+  // so grass sits DEAD FLUSH right against the asphalt edge while 0 terrain triangles ever poke above the road!
   for (let si = 0; si < spatialGrid.allSegments.length; si++) {
     const s = spatialGrid.allSegments[si];
-    const pad = s.isBridge ? s.halfWidth + 0.8 : s.halfWidth + 2.0;
+    const pad = s.isBridge ? s.halfWidth + 0.6 : s.halfWidth + 1.2;
 
     const ix0 = Math.max(0, Math.floor((Math.min(s.ax, s.bx) - pad - tMinX) / dxStep));
     const ix1 = Math.min(segX - 1, Math.floor((Math.max(s.ax, s.bx) + pad - tMinX) / dxStep));
@@ -4091,9 +4162,8 @@ export function buildTrackGeometry(
 
     const vx = s.bx - s.ax, vz = s.bz - s.az;
     const len2 = vx * vx + vz * vz;
-    const maxDistFromCenter = pad + cellDiag * 0.55;
+    const maxDistFromCenter = pad + cellDiag * 0.50;
     const maxDist2 = maxDistFromCenter * maxDistFromCenter;
-    const clearanceUnderRoad = s.isBridge ? 0.85 : 0.48;
 
     for (let iz = iz0; iz <= iz1; iz++) {
       const zm = (posZGrid[iz] + posZGrid[iz + 1]) * 0.5;
@@ -4118,7 +4188,11 @@ export function buildTrackGeometry(
             const localRoadY = nearC
               ? nearC.roadY
               : s.ay + (s.by - s.ay) * (len2 > 1e-6 ? Math.max(0, Math.min(1, ((cx - s.ax) * vx + (cz - s.az) * vz) / len2)) : 0);
-            const maxAllowedY = localRoadY - clearanceUnderRoad;
+            const dC = nearC ? nearC.dist : Math.hypot(cx - (s.ax + vx * t), cz - (s.az + vz * t));
+            const hwC = nearC ? nearC.halfWidth : s.halfWidth;
+            const isBridgeCorner = nearC ? nearC.seg.isBridge : s.isBridge;
+            const drop = isBridgeCorner ? 0.85 : dC <= hwC + 0.35 ? 0.12 : 0.03;
+            const maxAllowedY = localRoadY - drop;
             if (heightGrid[cIdx] > maxAllowedY) heightGrid[cIdx] = maxAllowedY;
           }
         }
@@ -4842,7 +4916,7 @@ export function buildTrackGeometry(
           ? decidDarkAcc
           : decidAcc;
 
-      addSpeciesTree(trunkAcc, birchTrunkAcc, leavesTarget, x, y, z, metrics, seed);
+      addSpeciesTree(trunkAcc, birchTrunkAcc, branchAcc, birchBranchAcc, leavesTarget, x, y, z, metrics, seed);
       placedTrees.push({ x, z, r: metrics.crownRadius });
       tileTreeCounts.set(tk, tCur + 1);
       speciesCounts[metrics.species]++;
@@ -5004,203 +5078,6 @@ export function buildTrackGeometry(
     );
     onLog?.(
       `[Vegetace] Celkem: ${treeCount} stromů (lípa=${speciesCounts.linden}, dub=${speciesCounts.oak}, bříza=${speciesCounts.birch}, smrk=${speciesCounts.spruce}, ovocný=${speciesCounts.fruit}) + ${bushCount} keřů na ${tileTreeCounts.size} dlaždicích.`
-    );
-  }
-
-  // 8.5 REAL VILLAGE NAME SIGNS (IS 12a/12b), EUROPEAN TRAFFIC SIGNS (P2/P4/A1/50) & CLEAN OSM GARDEN FENCES/WALLS!
-  {
-    const distToBuildingsSimple = (x: number, z: number, pad = 6): number => {
-      let minD = Infinity;
-      for (let i = 0; i < buildingFootprints.length; i++) {
-        const b = buildingFootprints[i];
-        if (x < b.minX - pad || x > b.maxX + pad || z < b.minZ - pad || z > b.maxZ + pad) continue;
-        if (pointInPolygon(x, z, b.pts)) return 0;
-        for (let e = 0; e < b.pts.length; e++) {
-          const p0 = b.pts[e], p1 = b.pts[(e + 1) % b.pts.length];
-          const d = pointToSegDist2D(x, z, p0.x, p0.z, p1.x, p1.z).dist;
-          if (d < minD) minD = d;
-        }
-      }
-      return minD;
-    };
-
-    const placedSignPos: Vec2[] = [];
-    const canPlaceSignAt = (x: number, z: number, minOtherSignDist = 14): boolean => {
-      if (!isInsideArea(x, z)) return false;
-      if (isInJunctionZone(x, z)) return false;
-      if (spatialGrid.queryMinEdgeClearance(x, z) < 1.15) return false;
-      if (distToBuildingsSimple(x, z, 4) < 1.10) return false;
-      for (let i = 0; i < placedSignPos.length; i++) {
-        if (Math.hypot(x - placedSignPos[i].x, z - placedSignPos[i].z) < minOtherSignDist) return false;
-      }
-      return true;
-    };
-
-    // A) Village Entry / Exit Name Signs (IS 12a / IS 12b) using real OSM village names!
-    const villageNames = extractTrackVillageNames(osm, req);
-    const placesLocal = (osm.places ?? []).map((pl) => ({
-      ...proj.toLocal(pl.lat, pl.lon),
-      name: pl.name.trim(),
-    }));
-    const resolveVillageRow = (x: number, z: number): number => {
-      let bestName = villageNames[0];
-      let bestD = Infinity;
-      for (const pl of placesLocal) {
-        const d = Math.hypot(pl.x - x, pl.z - z);
-        if (d < bestD) { bestD = d; bestName = pl.name; }
-      }
-      const idx = villageNames.findIndex((n) => n.toUpperCase() === bestName.toUpperCase());
-      return idx >= 0 ? idx : 0;
-    };
-
-    let villageSignCount = 0;
-    let roadSignCount = 0;
-
-    for (const rd of roads3D) {
-      if (rd.points.length < 4 || rd.width < 4.5) continue;
-      const hw = rd.width * 0.5;
-      let prevInVillage = isPointInVillage(rd.points[0].x, rd.points[0].z);
-
-      for (let i = 1; i < rd.points.length - 1; i++) {
-        if (rd.isBridgeFlags[i]) continue;
-        const p = rd.points[i];
-        const nowInVillage = isPointInVillage(p.x, p.z);
-        if (nowInVillage !== prevInVillage) {
-          // Entering village (false -> true) or exiting village (true -> false)
-          const entering = !prevInVillage && nowInVillage;
-          const prev = rd.points[i - 1], next = rd.points[i + 1];
-          let fx = next.x - prev.x, fz = next.z - prev.z;
-          const fl = Math.hypot(fx, fz) || 1;
-          fx /= fl; fz /= fl;
-          // Orient so front (IS 12a) always faces traffic ENTERING the village!
-          const enterFx = entering ? fx : -fx;
-          const enterFz = entering ? fz : -fz;
-          const rx = -enterFz, rz = enterFx;
-          const sx = p.x + rx * (hw + 1.45);
-          const sz = p.z + rz * (hw + 1.45);
-          if (villageSignCount < 16 && canPlaceSignAt(sx, sz, 45)) {
-            const gY = sampleCarvedTerrainY(sx, sz);
-            addVillageNameSign(bldgMetalAcc, villageSignAcc, sx, gY, p.y, sz, enterFx, enterFz, resolveVillageRow(p.x, p.z));
-            placedSignPos.push({ x: sx, z: sz });
-            villageSignCount++;
-            // Optional "50" speed sign 14 m past village entry
-            const s50x = p.x + enterFx * 12 + rx * (hw + 1.30);
-            const s50z = p.z + enterFz * 12 + rz * (hw + 1.30);
-            if (roadSignCount < 60 && canPlaceSignAt(s50x, s50z, 10)) {
-              addRoadTrafficSign(bldgMetalAcc, roadSignAcc, s50x, sampleCarvedTerrainY(s50x, s50z), p.y, s50z, enterFx, enterFz, 3);
-              placedSignPos.push({ x: s50x, z: s50z });
-              roadSignCount++;
-            }
-          }
-        }
-        prevInVillage = nowInVillage;
-      }
-
-      // B) Junction priority (P 2) / yield (P 4) & sharp bend warning (A 1) signs on right-hand verge!
-      let distSinceCurveSign = 140;
-      for (let i = 2; i < rd.points.length - 2; i++) {
-        if (rd.isBridgeFlags[i]) continue;
-        const pPrev = rd.points[i - 2], p = rd.points[i], pNext = rd.points[i + 2];
-        const segD = Math.hypot(p.x - rd.points[i - 1].x, p.z - rd.points[i - 1].z);
-        distSinceCurveSign += segD;
-
-        const nearJ = findNearestJunction(p.x, p.z, 11.5);
-        if (nearJ && roadSignCount < 60) {
-          const dJ = Math.hypot(p.x - nearJ.cx, p.z - nearJ.cz);
-          if (dJ > nearJ.radius + 3.5 && dJ < nearJ.radius + 10.5) {
-            const toJx = nearJ.cx - p.x, toJz = nearJ.cz - p.z;
-            const tl = Math.hypot(toJx, toJz) || 1;
-            const fx = toJx / tl, fz = toJz / tl;
-            const rx = -fz, rz = fx;
-            const sx = p.x + rx * (hw + 1.30);
-            const sz = p.z + rz * (hw + 1.30);
-            if (canPlaceSignAt(sx, sz, 16)) {
-              const q: 0 | 1 = rd.isMainRoute ? 0 : 1; // P2 Priority on main road, P4 Yield on side street!
-              addRoadTrafficSign(bldgMetalAcc, roadSignAcc, sx, sampleCarvedTerrainY(sx, sz), p.y, sz, fx, fz, q);
-              placedSignPos.push({ x: sx, z: sz });
-              roadSignCount++;
-            }
-          }
-        } else if (distSinceCurveSign >= 160 && roadSignCount < 60 && !isPointInVillage(p.x, p.z)) {
-          const v1x = p.x - pPrev.x, v1z = p.z - pPrev.z;
-          const v2x = pNext.x - p.x, v2z = pNext.z - p.z;
-          const l1 = Math.hypot(v1x, v1z) || 1, l2 = Math.hypot(v2x, v2z) || 1;
-          const cosAng = (v1x * v2x + v1z * v2z) / (l1 * l2);
-          if (cosAng < 0.76) { // Sharp curve > ~40 deg!
-            const fx = v1x / l1, fz = v1z / l1;
-            const rx = -fz, rz = fx;
-            const sx = pPrev.x + rx * (hw + 1.35);
-            const sz = pPrev.z + rz * (hw + 1.35);
-            if (canPlaceSignAt(sx, sz, 35)) {
-              addRoadTrafficSign(bldgMetalAcc, roadSignAcc, sx, sampleCarvedTerrainY(sx, sz), pPrev.y, sz, fx, fz, 2);
-              placedSignPos.push({ x: sx, z: sz });
-              roadSignCount++;
-              distSinceCurveSign = 0;
-            }
-          }
-        }
-      }
-    }
-
-    // C) Explicit OSM Garden Fences, Stone Walls & Trimmed Hedges (strictly outside ALL roads & junctions!)
-    let gardenFenceSegs = 0;
-    let gardenWallSegs = 0;
-    for (const bar of osm.barriers) {
-      const localPts = bar.points.map((p) => proj.toLocal(p.lat, p.lon));
-      const clipped = clipPolylineToArea(localPts, bMeters.minX, bMeters.maxX, bMeters.minZ, bMeters.maxZ, clipPoly);
-      for (const run of clipped) {
-        const res = resamplePolyline(run.pts, 3.0, false);
-        for (let i = 0; i < res.length - 1; i++) {
-          const a = res[i], b = res[i + 1];
-          const mx = (a.x + b.x) * 0.5, mz = (a.z + b.z) * 0.5;
-          if (isInJunctionZone(mx, mz)) continue;
-          // Strictly clear of ALL road edges (+1.35 m) and never inside buildings!
-          if (
-            spatialGrid.queryMinEdgeClearance(a.x, a.z) < 1.35 ||
-            spatialGrid.queryMinEdgeClearance(b.x, b.z) < 1.35 ||
-            spatialGrid.queryMinEdgeClearance(mx, mz) < 1.35
-          ) {
-            continue;
-          }
-          if (distToBuildingsSimple(mx, mz, 2) < 0.25) continue;
-
-          const segLen = Math.hypot(b.x - a.x, b.z - a.z);
-          if (segLen < 0.5) continue;
-          const fx = (b.x - a.x) / segLen, fz = (b.z - a.z) / segLen;
-          const nx = -fz, nz = fx;
-          const ya = sampleCarvedTerrainY(a.x, a.z) - 0.15;
-          const yb = sampleCarvedTerrainY(b.x, b.z) - 0.15;
-
-          if (bar.kind === 'wall') {
-            const h = 1.32;
-            const my = (ya + yb) * 0.5;
-            addBox(gardenWallAcc, mx, my + h * 0.5, mz, segLen * 0.5, h * 0.5, 0.16, nx, nz, Math.max(1, segLen * 0.5));
-            gardenWallSegs++;
-          } else if (bar.kind === 'hedge') {
-            const my = (ya + yb) * 0.5 + 0.15;
-            addUndergrowthBush(bushAcc, mx, my, mz, Math.min(2.2, segLen * 0.85), 1.35, i * 2.3 + bar.id);
-          } else {
-            // Double-sided alpha-tested garden picket fence grounded into terrain
-            const h = 1.25;
-            const uLen = segLen / 2.2;
-            const f0 = fenceAcc.addVertex(a.x, ya, a.z, nx, 0, nz, 0, 1);
-            const f1 = fenceAcc.addVertex(b.x, yb, b.z, nx, 0, nz, uLen, 1);
-            const f2 = fenceAcc.addVertex(b.x, yb + h, b.z, nx, 0, nz, uLen, 0);
-            const f3 = fenceAcc.addVertex(a.x, ya + h, a.z, nx, 0, nz, 0, 0);
-            fenceAcc.addQuad(f0, f1, f2, f3);
-            const k0 = fenceAcc.addVertex(b.x, yb, b.z, -nx, 0, -nz, 0, 1);
-            const k1 = fenceAcc.addVertex(a.x, ya, a.z, -nx, 0, -nz, uLen, 1);
-            const k2 = fenceAcc.addVertex(a.x, ya + h, a.z, -nx, 0, -nz, uLen, 0);
-            const k3 = fenceAcc.addVertex(b.x, yb + h, b.z, -nx, 0, -nz, 0, 0);
-            fenceAcc.addQuad(k0, k1, k2, k3);
-            gardenFenceSegs++;
-          }
-        }
-      }
-    }
-
-    onLog?.(
-      `[Detail obce] Cedule obcí (${villageNames.join(', ')}): ${villageSignCount} ks, dopravní značky: ${roadSignCount} ks, ploty: ${gardenFenceSegs} úseků, zídky: ${gardenWallSegs} úseků.`
     );
   }
 
@@ -5543,10 +5420,10 @@ export function buildTrackGeometry(
     /* 15..16: Retaining Stone Wall & Alpha-Tested Garden Fence */
     makeKsMaterial('retaining', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'retaining_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'retaining_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('fence', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'fence.dds' }], [], { ambient: 0.45, diffuse: 0.45, specular: 0.12, specularExp: 16, alphaTested: true }),
-    /* 17..19: 5-Species Crossed-Plane Trees (muted ksTree lighting, zero neon glow!) */
-    makeKsMaterial('nt_bark', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.28, diffuse: 0.30, specular: 0.03, specularExp: 8 }),
-    makeKsMaterial('nt_leaves_decid', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
-    makeKsMaterial('nt_leaves_pine', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_pine.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
+    /* 17..19: WorldLaps-Calibrated 3D Botanical Trees (ksAmbient 0.34, ksDiffuse 0.16!) */
+    makeKsMaterial('nt_bark', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.30, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('nt_leaves_decid', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('nt_leaves_pine', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_pine.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }),
     /* 20..21: Verge Stones & Alpha-Tested Roadside Grass Tufts */
     makeKsMaterial('verge_stone', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'verge_stone_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'verge_stone_nm.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.04, specularExp: 8 }),
     makeKsMaterial('verge_tuft', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'verge_tuft.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
@@ -5556,20 +5433,20 @@ export function buildTrackGeometry(
     makeKsMaterial('turn_chevron', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'chevron_diff.dds' }], [], { ambient: 0.52, diffuse: 0.58, specular: 0.22, specularExp: 28 }),
     makeKsMaterial('barrier', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'barrier_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.12, specularExp: 22 }),
     makeKsMaterial('gantry', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'gantry_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.18, specularExp: 32 }),
-    makeKsMaterial('horizon', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'horizon.dds' }], [], { ambient: 0.72, diffuse: 0.30, specular: 0.0, specularExp: 4, alphaTested: true }),
+    makeKsMaterial('horizon', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'horizon.dds' }], [], { ambient: 0.44, diffuse: 0.22, specular: 0.0, specularExp: 4, alphaTested: true }),
     /* 28..36: Timber Doors, Zinc Gutters/Metal, Pastel Ochre/Sage/Peach Facades, Bridge Concrete, Water, Bush, Chimneys */
     makeKsMaterial('bldg_door', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_door_diff.dds' }], [], { ambient: 0.28, diffuse: 0.32, specular: 0.10, specularExp: 18 }),
     makeKsMaterial('bldg_metal', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_metal_diff.dds' }], [], { ambient: 0.32, diffuse: 0.34, specular: 0.38, specularExp: 36 }),
     makeKsMaterial('facade_3', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_ochre_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('facade_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('bridge_concrete', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bridge_concrete_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bridge_concrete_nm.dds' }], [], { ambient: 0.34, diffuse: 0.36, specular: 0.05, specularExp: 10 }),
-    makeKsMaterial('water', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'water_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'water_nm.dds' }], [], { ambient: 0.32, diffuse: 0.28, specular: 0.65, specularExp: 80 }),
-    makeKsMaterial('nt_leaves_bush', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_bush.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('water', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'water_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'water_nm.dds' }], [], { ambient: 0.24, diffuse: 0.22, specular: 0.24, specularExp: 42 }),
+    makeKsMaterial('nt_leaves_bush', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_bush.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }),
     makeKsMaterial('facade_5', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_peach_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('bldg_chimney', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.28, diffuse: 0.32, specular: 0.04, specularExp: 10 }),
     /* 37..40: Silver Birch Bark, Darker Broadleaf Shade, Czech Village Signs & European Traffic Signs */
     makeKsMaterial('nt_bark_birch', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark_birch.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.32, specular: 0.03, specularExp: 8 }),
-    makeKsMaterial('nt_leaves_decid_dark', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid_dark.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('nt_leaves_decid_dark', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid_dark.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }),
     makeKsMaterial('village_sign', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'village_signs.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.16, specularExp: 24 }),
     makeKsMaterial('road_sign', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'road_signs.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.18, specularExp: 26, alphaTested: true }),
   ];
@@ -5609,6 +5486,8 @@ export function buildTrackGeometry(
     ...roadSignAcc.toKn5Nodes('ROAD_SIGNS', 40, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
     ...trunkAcc.toKn5Nodes('1WALL_TRUNKS', 17, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900 }),
     ...birchTrunkAcc.toKn5Nodes('1WALL_TRUNKS_BIRCH', 37, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900 }),
+    ...branchAcc.toKn5Nodes('TREE_BRANCHES', 17, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650 }),
+    ...birchBranchAcc.toKn5Nodes('TREE_BRANCHES_BIRCH', 37, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650 }),
     ...decidAcc.toKn5Nodes('TREES_DECID', 18, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
     ...decidDarkAcc.toKn5Nodes('TREES_DECID_DARK', 38, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
     ...pineAcc.toKn5Nodes('TREES_PINE', 19, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
@@ -5674,6 +5553,8 @@ export function buildTrackGeometry(
   pushChunk(roadSignAcc.toPreviewChunk('RoadSigns', 'road_sign', '#ffffff', 'road_sign', true, false));
   pushChunk(trunkAcc.toPreviewChunk('Trunks', 'trunk', '#ffffff', 'trunk'));
   pushChunk(birchTrunkAcc.toPreviewChunk('BirchTrunks', 'trunk_birch', '#ffffff', 'trunk_birch'));
+  pushChunk(branchAcc.toPreviewChunk('Branches', 'trunk', '#ffffff', 'trunk'));
+  pushChunk(birchBranchAcc.toPreviewChunk('BirchBranches', 'trunk_birch', '#ffffff', 'trunk_birch'));
   pushChunk(decidAcc.toPreviewChunk('Deciduous', 'foliage_deciduous', '#ffffff', 'foliage_deciduous', true, true));
   pushChunk(decidDarkAcc.toPreviewChunk('DeciduousDark', 'foliage_deciduous_dark', '#ffffff', 'foliage_deciduous_dark', true, true));
   pushChunk(pineAcc.toPreviewChunk('Pine', 'foliage_pine', '#ffffff', 'foliage_pine', true, true));

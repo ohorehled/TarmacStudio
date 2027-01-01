@@ -288,11 +288,18 @@ async function runSelfTest() {
     if (!report.dummyNames.includes(d)) throw new Error(`Missing required AC dummy: ${d}`);
   }
 
-  // Verify NO legacy roadside clutter/guardrails/chevrons/tufts were generated (clean OSM garden fences/walls & signs are validated for 0 road intrusion!)
+  // Verify NO unwanted roadside clutter, signs, fences, floating sidewalks, or road-end barriers were generated!
   const forbiddenMeshPrefixes = [
     '1WALL_BARRIER',
     '1WALL_GUARDRAIL',
     '1WALL_RETAINING',
+    '1WALL_GARDEN',
+    '1WALL_ROAD_END',
+    '1KERB_NET',
+    '1GRAVEL_SHOULDER',
+    'GARDEN_FENCES',
+    'VILLAGE_SIGNS',
+    'ROAD_SIGNS',
     'ROAD_POSTS',
     'TURN_CHEVRONS',
     'VERGE_TUFTS',
@@ -310,30 +317,88 @@ async function runSelfTest() {
     throw new Error(`Expected barrierCount === 0, got ${built.stats.barrierCount}`);
   }
 
-  // Verify ZERO terrain vertices poke above road surface anywhere along the main route!
+  // Verify ZERO terrain triangles poke above the asphalt surface anywhere across ALL roads!
+  // Tests 7 points per terrain triangle (3 vertices + 3 edge midpoints + centroid) against the exact closest road projection.
   const terrainNodes = built.kn5Scene.rootNode.children.filter((n) => n.name.startsWith('1GRASS_TERRAIN') && n.mesh);
   let clippedCount = 0;
+  let worstClipSample = '';
+  const roadBBoxes = built.roads3D.map((rd) => {
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const p of rd.points) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.z < minZ) minZ = p.z;
+      if (p.z > maxZ) maxZ = p.z;
+    }
+    const pad = rd.width * 0.5 + 8;
+    return { minX: minX - pad, maxX: maxX + pad, minZ: minZ - pad, maxZ: maxZ + pad };
+  });
+  const projectOntoRoad = (px: number, pz: number): { dist: number; roadY: number; halfW: number; isBridge: boolean } | null => {
+    let bestDist = Infinity;
+    let bestY = 0;
+    let bestHw = 0;
+    let bestBridge = false;
+    for (let r = 0; r < built.roads3D.length; r++) {
+      const bb = roadBBoxes[r];
+      if (px < bb.minX || px > bb.maxX || pz < bb.minZ || pz > bb.maxZ) continue;
+      const rd = built.roads3D[r];
+      const hw = rd.width * 0.5;
+      for (let s = 0; s < rd.points.length - 1; s++) {
+        const a = rd.points[s], b = rd.points[s + 1];
+        const dx = b.x - a.x, dz = b.z - a.z;
+        const l2 = dx * dx + dz * dz;
+        const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((px - a.x) * dx + (pz - a.z) * dz) / l2)) : 0;
+        const d = Math.hypot(px - (a.x + dx * t), pz - (a.z + dz * t));
+        if (d < bestDist) {
+          bestDist = d;
+          bestY = a.y + (b.y - a.y) * t;
+          bestHw = hw;
+          bestBridge = !!(rd.isBridgeFlags[s] || rd.isBridgeFlags[s + 1]);
+        }
+      }
+    }
+    return bestDist < Infinity ? { dist: bestDist, roadY: bestY, halfW: bestHw, isBridge: bestBridge } : null;
+  };
   for (const tNode of terrainNodes) {
     const pos = tNode.mesh!.positions;
     const idx = tNode.mesh!.indices;
     for (let t = 0; t < idx.length; t += 3) {
       const ia = idx[t] * 3, ib = idx[t + 1] * 3, ic = idx[t + 2] * 3;
-      const cx = (pos[ia] + pos[ib] + pos[ic]) / 3;
-      const cz = (pos[ia + 2] + pos[ib + 2] + pos[ic + 2]) / 3;
-      const maxTriY = Math.max(pos[ia + 1], pos[ib + 1], pos[ic + 1]);
-      for (const sp of built.spine3D) {
-        const d = Math.hypot(cx - sp.x, cz - sp.z);
-        if (d < built.mainRouteHalfWidth + 1.0 && maxTriY > sp.y + 0.05) {
+      const ax = pos[ia], ay = pos[ia + 1], az = pos[ia + 2];
+      const bx = pos[ib], by = pos[ib + 1], bz = pos[ib + 2];
+      const cx = pos[ic], cy = pos[ic + 1], cz = pos[ic + 2];
+      const mx = (ax + bx + cx) / 3, mz = (az + bz + cz) / 3;
+      let nearAnyBBox = false;
+      for (let r = 0; r < roadBBoxes.length; r++) {
+        const bb = roadBBoxes[r];
+        if (mx >= bb.minX && mx <= bb.maxX && mz >= bb.minZ && mz <= bb.maxZ) { nearAnyBBox = true; break; }
+      }
+      if (!nearAnyBBox) continue;
+      const samples: Array<[number, number, number]> = [
+        [ax, ay, az],
+        [bx, by, bz],
+        [cx, cy, cz],
+        [(ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5],
+        [(bx + cx) * 0.5, (by + cy) * 0.5, (bz + cz) * 0.5],
+        [(cx + ax) * 0.5, (cy + ay) * 0.5, (cz + az) * 0.5],
+        [mx, (ay + by + cy) / 3, mz],
+      ];
+      for (const [sx, sy, sz] of samples) {
+        const projR = projectOntoRoad(sx, sz);
+        if (projR && !projR.isBridge && projR.dist < projR.halfW - 0.05 && sy > projR.roadY - 0.005) {
           clippedCount++;
+          if (!worstClipSample) {
+            worstClipSample = `at (${sx.toFixed(1)}, ${sz.toFixed(1)}): terrainY=${sy.toFixed(3)} vs roadY=${projR.roadY.toFixed(3)} (dist=${projR.dist.toFixed(2)}m < hw=${projR.halfW.toFixed(2)}m)`;
+          }
           break;
         }
       }
     }
   }
   if (clippedCount > 0) {
-    throw new Error(`Terrain clipped above road in ${clippedCount} triangles!`);
+    throw new Error(`Terrain clipped above road in ${clippedCount} triangles! First: ${worstClipSample}`);
   }
-  console.log('Verified: 0 roadside obstacles & 0 terrain-over-road clipping triangles!');
+  console.log('Verified: 0 roadside obstacles & 0 terrain-over-road clipping triangles (exact 7-point check across ALL roads)!');
 
   // Verify 3D Bridge structures, Water surfaces & Bridge Chasm Elimination!
   const nodeNames = built.kn5Scene.rootNode.children.map((n) => n.name);
@@ -386,8 +451,8 @@ async function runSelfTest() {
     `Verified v0.4.1 architecture: ${built.stats.buildingCount} houses (from 4 OSM footprints incl. 45m row split), 3D plinths, recessed windows, frames/sills, street doors, gutters & chimneys!`
   );
 
-  // Verify v0.4.3+ foliage: 5-species crossed planes, silver birch bark, residential village greenery, forest undergrowth & ZERO building/low-road overlap!
-  for (const reqTreeNode of ['1WALL_TRUNKS', 'TREES_DECID', 'TREES_PINE', 'TREES_BUSH']) {
+  // Verify v0.5.1 foliage: true 3D branching 5-species trees, silver birch bark, residential village greenery, forest undergrowth & ZERO building/low-road overlap!
+  for (const reqTreeNode of ['1WALL_TRUNKS', 'TREE_BRANCHES', 'TREES_DECID', 'TREES_PINE', 'TREES_BUSH']) {
     if (!nodeNames.some((n) => n.startsWith(reqTreeNode))) {
       throw new Error(`Expected foliage mesh node '${reqTreeNode}' to be generated!`);
     }
@@ -408,16 +473,40 @@ async function runSelfTest() {
     throw new Error('Expected greenery (trees/bushes) inside landuse=residential village zone, found 0!');
   }
   console.log(
-    `Verified village & woodland foliage: ${built.stats.treeCount} trees + undergrowth (${villageTreeVerts} trunk/bush verts inside residential village), 0 building-clipping verts, 0 low road-intruding verts!`
+    `Verified v0.5.1 3D branching foliage: ${built.stats.treeCount} trees + 3D limbs + undergrowth (${villageTreeVerts} trunk/bush verts inside residential village), 0 building-clipping verts, 0 low road-intruding verts!`
   );
 
-  // Verify v0.5.0 village realism: real Czech village name signs, traffic signs, village sidewalks & clean OSM garden fences/walls!
-  for (const reqDetailNode of ['VILLAGE_SIGNS', 'ROAD_SIGNS', '1KERB_NET', 'GARDEN_FENCES', '1WALL_GARDEN']) {
-    if (!nodeNames.some((n) => n.startsWith(reqDetailNode))) {
-      throw new Error(`Expected v0.5.0 village realism node '${reqDetailNode}' to be generated!`);
+  // Verify v0.5.1 flush grass-embedded road verges: terrain right beside main route edge sits flush (~0..-0.25m), NEVER a sunken trench!
+  let worstVergeDrop = 0;
+  let worstVergeLoc = '';
+  const bridgePts: Array<{ x: number; z: number }> = [];
+  for (const rd of built.roads3D) {
+    for (let k = 0; k < rd.points.length; k++) {
+      if (rd.isBridgeFlags[k]) bridgePts.push({ x: rd.points[k].x, z: rd.points[k].z });
     }
   }
-  console.log('Verified v0.5.0 village realism: Czech village signs (IS 12a/12b), road traffic signs (P2/P4/A1/50), village sidewalks & clean OSM garden fences/walls (0 road intrusions)!');
+  for (let i = 2; i < built.spine3D.length - 2; i += 2) {
+    const p = built.spine3D[i];
+    // Skip bridge spans & immediate river-bank abutments (~14 m around any bridge segment)
+    if (bridgePts.some((bp) => Math.hypot(p.x - bp.x, p.z - bp.z) < 14)) continue;
+    const a = built.spine3D[i - 1], b = built.spine3D[i + 1];
+    const len = Math.hypot(b.x - a.x, b.z - a.z) || 1;
+    const nx = -(b.z - a.z) / len, nz = (b.x - a.x) / len;
+    for (const side of [-1, 1]) {
+      const vx = p.x + nx * side * (built.mainRouteHalfWidth + 0.5);
+      const vz = p.z + nz * side * (built.mainRouteHalfWidth + 0.5);
+      const gy = built.sampleCarvedTerrainY(vx, vz);
+      const drop = p.y - gy;
+      if (drop > worstVergeDrop) {
+        worstVergeDrop = drop;
+        worstVergeLoc = `at (${vx.toFixed(1)}, ${vz.toFixed(1)}) i=${i}/${built.spine3D.length}`;
+      }
+    }
+  }
+  if (worstVergeDrop > 0.35) {
+    throw new Error(`Road verge sank too deep below asphalt edge (worstVergeDrop=${worstVergeDrop.toFixed(2)}m > 0.35m ${worstVergeLoc})!`);
+  }
+  console.log(`Verified v0.5.1 flush road embedding: max non-bridge verge drop = ${(worstVergeDrop * 100).toFixed(1)} cm ${worstVergeLoc} (target <= 35 cm), 0 floating sidewalks/signs/fences!`);
 
   // Verify 100% outward right-handed AC KN5 winding on EVERY single-sided solid mesh
   // (guarantees zero backface-culled walls/roofs/trunks AND 100% solid 1WALL_* crash physics!)

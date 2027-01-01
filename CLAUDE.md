@@ -17,7 +17,7 @@ Převádí libovolnou reálnou oblast nebo silniční trasu z mapy na plně hrat
 - **Výstup:** binární `.kn5` (verze 5), `ai/fast_lane.ai`, `data/surfaces.ini`, `data/lighting.ini`, `data/cameras.ini`, `extension/ext_config.ini` (Custom Shaders Patch: GrassFX, RainFX, noční svícení oken, kalibrace materiálů), `ui/ui_track.json` + `.zip` pro Content Manager a **1-Click instalace** přímo do složky Assetto Corsy.
 - **Auto-updater:** `electron-updater` přes GitHub Releases.
 - **Repozitář:** `https://github.com/ohorehled/TarmacStudio`
-- **Aktuální vydaná verze:** **`v0.5.0`**
+- **Aktuální vydaná verze:** **`v0.5.1`**
 
 ---
 
@@ -25,7 +25,7 @@ Převádí libovolnou reálnou oblast nebo silniční trasu z mapy na plně hrat
 
 1. **Upravuj vždy generátor obecně, nikdy ne jednu konkrétní mapu.**
 2. **Nerozbij fyzické meshe Assetto Corsy:**
-   - Pojízdné povrchy: `1ROAD_MAIN`, `1ROAD_NET`, `1ROAD_AGED`, `1GRAVEL_SHOULDER`, `1KERB_NET`, `1GRASS_TERRAIN`
+   - Pojízdné povrchy: `1ROAD_MAIN`, `1ROAD_NET`, `1ROAD_AGED`, `1GRASS_TERRAIN`
    - Pevné kolizní překážky: `1WALL_BRIDGE`, `1WALL_PLINTH`, `1WALL_FACADE_0`..`1WALL_FACADE_5`, `1WALL_TRUNKS`, `1WALL_TRUNKS_BIRCH`
 3. **NIKDY nedávej `KEY=WALL` do `surfaces.ini`** ([server/generator/acPackager.ts](server/generator/acPackager.ts)):
    - V Assetto Corse definice `[SURFACE_*] KEY=WALL` přepíše hardcoded crash-wall kolize na pojízdný povrch a auta pak projíždějí skrz domy i stromy. Referenční trať v `reference-worldlaps/cz_katerinice/data/surfaces.ini` `KEY=WALL` také záměrně vynechává.
@@ -36,9 +36,9 @@ Převádí libovolnou reálnou oblast nebo silniční trasu z mapy na plně hrat
    - Ověřuje to automaticky `npm run test:kn5` (`badWinding === 0`).
 5. **Terén nesmí nikde vykukovat nad asfalt:**
    - Silnice vyřezávají terénní mřížku (`heightGrid`) a všechny objekty na povrchu (krajnice, pilíře mostů, domy, stromy, keře) berou výšku z **`sampleCarvedTerrainY(x, z)`**, nikdy ze surového DEM, aby nic nelevitovalo.
-6. **Záměrně vypnuté silniční překážky (nevracet!):**
-   - Uživatel výslovně chtěl odstranit zábrany, svodidla, patníky, šipky, lampy a ploty kolem silnic, protože dělaly artefakty na trati.
-   - Test zakazuje prefixy: `1WALL_BARRIER`, `1WALL_GUARDRAIL`, `1WALL_RETAINING`, `ROAD_POSTS`, `TURN_CHEVRONS`, `VERGE_TUFTS`, `VERGE_STONES`, `GARDEN_FENCES`, `STREET_LAMPS` (`barrierCount === 0`).
+6. **Záměrně vypnuté rušivé silniční objekty (NEVRACET!):**
+   - Uživatel výslovně chtěl okamžitě odstranit všechny značky, cedule obcí, ploty, plovoucí chodníky, zábrany, svodidla, patníky, šipky, lampy a hnědé štěrkové krajnice kolem silnic — v AC vypadaly nepřirozeně a ničily čistý profil silnice v trávě.
+   - Test zakazuje prefixy: `1WALL_BARRIER`, `1WALL_GUARDRAIL`, `1WALL_RETAINING`, `1WALL_GARDEN`, `1WALL_ROAD_END`, `1KERB_NET`, `1GRAVEL_SHOULDER`, `GARDEN_FENCES`, `VILLAGE_SIGNS`, `ROAD_SIGNS`, `ROAD_POSTS`, `TURN_CHEVRONS`, `VERGE_TUFTS`, `VERGE_STONES`, `STREET_LAMPS` (`barrierCount === 0`).
 7. **Zákaz kolizí domů, stromů a silnic:**
    - Domy kontrolují všechny své rohy i středy stěn proti silnicím.
    - Stromy a keře kontrolují **celý poloměr koruny** proti přesným 2D půdorysům všech domů (`buildingFootprints`) a proti okrajům všech okolních silnic (`spatialGrid.queryMinEdgeClearance`).
@@ -109,11 +109,12 @@ Převádí libovolnou reálnou oblast nebo silniční trasu z mapy na plně hrat
   - Přesný Liang-Barsky ořez OSM silnic i vodních toků na oblast + 200 m přesah terénu + interpolace chybějících DEM dlaždic/NaN + koncové zábrany `1WALL_ROAD_END` jen na hranici mapy.
   - Graf křižovatek (`RoadJunction`, T/X/Y/kruháky), potlačení krajnic/obrubníků/zábradlí v křižovatce, sdílené zaoblené asfalty a čisté mosty (`bridge=yes`, `layer`, `tunnel=yes`, volný podjezd).
   - Nový automatický validátor geometrie (`server/generator/validator.ts`) v `pipeline.ts` i `kn5SelfTest.ts`.
-- **`v0.5.0`** — České cedule obcí, dopravní značky, chodníky v obci, čisté OSM ploty/zídky a analýza ortofota:
-  - Reálné české cedule s názvy obcí z OSM (`IS 12a / IS 12b` s plnou diakritikou) na vjezdech/výjezdech obcí (`VILLAGE_SIGNS`).
-  - Evropské dopravní značky (`ROAD_SIGNS`: `P 2` hlavní silnice, `P 4` dej přednost, `A 1` zatáčka, `B 20a` `50`) s nočním reflexem v CSP.
-  - Automatické chodníky v obcích (`1KERB_NET`) a čisté OSM zahradní ploty (`GARDEN_FENCES`), zídky (`1WALL_GARDEN`) a živé ploty striktně mimo silnice a křižovatky (`0` zásahů do vozovky).
-  - Analýza HD Ortofota pro reálné barvy střech domů a rozlišení zoraných polí v terénní masce.
+- **`v0.5.0`** — Experimentální cedule, značky, chodníky a ploty (vizuálně nevyhovující v AC → v `v0.5.1` kompletně odstraněny).
+- **`v0.5.1`** — **Velká vizuální oprava silnic, stromů, potoků a mostů:**
+  - **Silnice zapuštěné do trávy:** silnice sníženy ze `+16 cm` na `+4 cm` nad terén, terén pod krajnicí vyrovnán na `-3,5 cm` (místo `-60 cm` příkopu), odstraněny plovoucí bílé chodníky (`1KERB_NET`), hnědé štěrkové náspy (`1GRAVEL_SHOULDER`), prázdné obdélníky kolem křižovatek i všechny značky/cedule/ploty/zábrany. GrassFX roste těsně až k rozbitému okraji asfaltu (`ROAD_EDGE_DECAL`).
+  - **Plně 3D větvené stromy s jemným CC0 listím:** nahrazeny ploché „kartonové“ X-plochy a čtvercový strop koruny za skutečné 3D kmeny a 3D větve (`TREE_BRANCHES`, `TREE_BRANCHES_BIRCH`) s jemnými vzdušnými trsy listí (CC0 textury s drobnými lístky 11–26 px a prosvítajícím nebem) a kalibrovaným `ksTree` osvětlením podle WorldLaps (`ksAmbient=0.34`, `ksDiffuse=0.16`).
+  - **Čisté mosty a přirozené potoky:** 3D mostní zídky jen u explicitních `bridge=yes` nebo širokých řek (`>= 8 m`), zvětralý tmavě šedý beton místo světlé omítky, a tmavá zemitá voda potoků zapuštěná `-42 cm` do koryta místo azurové „bazénové“ vody.
+  - **Maximální detail terénu natvrdo:** odstraněn přepínač „Detail terénu“ z UI, generátor vždy používá nejvyšší adaptivní rozlišení (`3,5 m` krok, až `460 × 460` mřížka).
 
 ---
 

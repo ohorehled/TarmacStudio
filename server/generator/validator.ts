@@ -82,11 +82,16 @@ export function validateTrackGeometryIntegrity(built: BuiltTrackResult): TrackVa
         });
         continue;
       }
-      if (!rd.isBridgeFlags[i]) {
+      const nearBridge =
+        rd.isBridgeFlags[i] ||
+        rd.isBridgeFlags[Math.max(0, i - 1)] ||
+        rd.isBridgeFlags[Math.min(rd.points.length - 1, i + 1)];
+      if (!nearBridge) {
         const groundY = built.sampleCarvedTerrainY(p.x, p.z);
         const gap = p.y - groundY;
-        // Normal roadbed depression under asphalt is 0.55..0.95m; anything > 1.45m outside a bridge indicates an ungrounded road!
-        if (gap > 1.45) {
+        // Flush grass-embedded roadbeds dip only ~0.18 m beneath asphalt center (and -0.035 m at verge);
+        // anything > 0.65 m outside a bridge abutment indicates an ungrounded/floating road!
+        if (gap > 0.65) {
           roadGapCount++;
           pushIssue({
             kind: 'road_gap',
@@ -135,8 +140,17 @@ export function validateTrackGeometryIntegrity(built: BuiltTrackResult): TrackVa
     }
   }
 
-  // 4. Check foliage, roadside signs & garden fences/walls against building footprints & road carriageway!
-  const foliagePrefixes = ['1WALL_TRUNKS', '1WALL_TRUNKS_BIRCH', 'TREES_DECID', 'TREES_DECID_DARK', 'TREES_PINE', 'TREES_BUSH'];
+  // 4. Check foliage (trunks, 3D branches, crowns, bushes) against building footprints & road carriageway!
+  const foliagePrefixes = [
+    '1WALL_TRUNKS',
+    '1WALL_TRUNKS_BIRCH',
+    'TREE_BRANCHES',
+    'TREE_BRANCHES_BIRCH',
+    'TREES_DECID',
+    'TREES_DECID_DARK',
+    'TREES_PINE',
+    'TREES_BUSH',
+  ];
   const roadsidePropPrefixes = ['VILLAGE_SIGNS', 'ROAD_SIGNS', 'GARDEN_FENCES', '1WALL_GARDEN'];
   for (const node of built.kn5Scene.rootNode.children) {
     if (!node.mesh) continue;
