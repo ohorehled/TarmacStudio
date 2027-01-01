@@ -4544,12 +4544,12 @@ export function buildTrackGeometry(
   pushChunk(fenceAcc.toPreviewChunk('Fences', 'fence', '#ffffff', 'fence', true, true));
   pushChunk(trunkAcc.toPreviewChunk('Trunks', 'trunk', '#ffffff', 'trunk'));
   pushChunk(birchTrunkAcc.toPreviewChunk('BirchTrunks', 'trunk_birch', '#ffffff', 'trunk_birch'));
-  pushChunk(decidAcc.toPreviewChunk('Deciduous', 'foliage_deciduous', '#ffffff', 'foliage_deciduous', true, true));
-  pushChunk(decidDarkAcc.toPreviewChunk('DeciduousDark', 'foliage_deciduous_dark', '#ffffff', 'foliage_deciduous_dark', true, true));
-  pushChunk(pineAcc.toPreviewChunk('Pine', 'foliage_pine', '#ffffff', 'foliage_pine', true, true));
-  pushChunk(bushAcc.toPreviewChunk('Bushes', 'bush', '#ffffff', 'foliage_bush', true, true));
+  pushChunk(decidAcc.toPreviewChunk('Deciduous', 'foliage_deciduous', '#ffffff', 'foliage_deciduous', true, false)); // geometry already has both windings
+  pushChunk(decidDarkAcc.toPreviewChunk('DeciduousDark', 'foliage_deciduous_dark', '#ffffff', 'foliage_deciduous_dark', true, false)); // geometry already has both windings
+  pushChunk(pineAcc.toPreviewChunk('Pine', 'foliage_pine', '#ffffff', 'foliage_pine', true, false)); // geometry already has both windings
+  pushChunk(bushAcc.toPreviewChunk('Bushes', 'bush', '#ffffff', 'foliage_bush', true, false)); // geometry already has both windings
   pushChunk(vergeStoneAcc.toPreviewChunk('VergeStones', 'verge_stone', '#ffffff', 'verge_stone'));
-  pushChunk(vergeTuftAcc.toPreviewChunk('VergeTufts', 'verge_tuft', '#ffffff', 'verge_tuft', true, true));
+  pushChunk(vergeTuftAcc.toPreviewChunk('VergeTufts', 'verge_tuft', '#ffffff', 'verge_tuft', true, false)); // geometry already has both windings
   pushChunk(guardrailAcc.toPreviewChunk('Guardrails', 'guardrail', '#ffffff', 'guardrail'));
   pushChunk(postAcc.toPreviewChunk('Posts', 'post', '#ffffff', 'post'));
   pushChunk(chevronAcc.toPreviewChunk('Chevrons', 'chevron', '#ffffff', 'chevron'));
