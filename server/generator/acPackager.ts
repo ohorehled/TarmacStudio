@@ -415,9 +415,9 @@ function buildCspExtConfig(req: TrackGenerationRequest, built: BuiltTrackResult)
     'CONDITION=NIGHT_SMOOTH',
     '',
     '[MATERIAL_ADJUSTMENT_SIGNS_NIGHT]',
-    'MATERIALS=turn_chevron, road_post',
+    'MATERIALS=turn_chevron, road_post, village_sign, road_sign',
     'KEY_0=ksEmissive',
-    'VALUE_0=0.35, 0.35, 0.35',
+    'VALUE_0=0.28, 0.28, 0.28',
     'CONDITION=NIGHT_SMOOTH',
     '',
   ];

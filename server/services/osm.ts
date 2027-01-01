@@ -80,6 +80,21 @@ export interface OsmWater {
   polygon: LatLng[];
 }
 
+export interface OsmPlace {
+  id: number;
+  lat: number;
+  lon: number;
+  name: string;
+  kind: 'city' | 'town' | 'village' | 'hamlet' | 'suburb';
+}
+
+export interface OsmTrafficSign {
+  id: number;
+  lat: number;
+  lon: number;
+  kind: 'give_way' | 'stop' | 'crossing' | 'speed_50' | 'priority';
+}
+
 export interface OsmMapData {
   roads: OsmRoad[];
   buildings: OsmBuilding[];
@@ -89,6 +104,8 @@ export interface OsmMapData {
   barriers: OsmBarrier[];
   waters: OsmWater[];
   waterways?: OsmWaterway[];
+  places?: OsmPlace[];
+  trafficSigns?: OsmTrafficSign[];
 }
 
 interface OverpassElement {
@@ -292,7 +309,7 @@ export async function fetchOsmData(
   const bStr = `${bounds.south.toFixed(5)},${bounds.west.toFixed(5)},${bounds.north.toFixed(5)},${bounds.east.toFixed(5)}`;
   const keyHash = crypto
     .createHash('sha1')
-    .update(`${bStr}|b=${includeBuildings}|t=${includeTrees}|v4`)
+    .update(`${bStr}|b=${includeBuildings}|t=${includeTrees}|v5`)
     .digest('hex');
   const cacheFile = path.join(cacheDir, `${keyHash}.json`);
 
@@ -312,6 +329,8 @@ export async function fetchOsmData(
       `way["landuse"~"^(meadow|farmland|grass|residential|industrial|orchard|vineyard|forest)$"](${bStr});`,
       `way["barrier"~"^(fence|wall|hedge|retaining_wall)$"](${bStr});`,
       `way["waterway"~"^(river|stream|canal)$"](${bStr});`,
+      `node["place"~"^(city|town|village|hamlet|suburb)$"](${bStr});`,
+      `node["highway"~"^(give_way|stop|crossing)$"](${bStr});`,
     ];
     if (includeBuildings) {
       parts.push(`way["building"](${bStr});`);
@@ -367,12 +386,23 @@ export async function fetchOsmData(
   const barriers: OsmBarrier[] = [];
   const waters: OsmWater[] = [];
   const waterways: OsmWaterway[] = [];
+  const places: OsmPlace[] = [];
+  const trafficSigns: OsmTrafficSign[] = [];
 
   for (const el of rawJson.elements) {
     const tags = el.tags ?? {};
-    if (el.type === 'node' && tags.natural === 'tree' && el.lat !== undefined && el.lon !== undefined) {
-      const h = tags.height ? parseFloat(tags.height) : 8 + ((el.id * 17) % 8);
-      trees.push({ lat: el.lat, lon: el.lon, heightMeters: Number.isNaN(h) ? 10 : Math.max(4, Math.min(24, h)) });
+    if (el.type === 'node' && el.lat !== undefined && el.lon !== undefined) {
+      if (tags.natural === 'tree') {
+        const h = tags.height ? parseFloat(tags.height) : 8 + ((el.id * 17) % 8);
+        trees.push({ lat: el.lat, lon: el.lon, heightMeters: Number.isNaN(h) ? 10 : Math.max(4, Math.min(24, h)) });
+      } else if (tags.place && tags.name) {
+        const pk = tags.place.toLowerCase();
+        if (pk === 'city' || pk === 'town' || pk === 'village' || pk === 'hamlet' || pk === 'suburb') {
+          places.push({ id: el.id, lat: el.lat, lon: el.lon, name: tags.name.trim(), kind: pk });
+        }
+      } else if (tags.highway === 'give_way' || tags.highway === 'stop' || tags.highway === 'crossing') {
+        trafficSigns.push({ id: el.id, lat: el.lat, lon: el.lon, kind: tags.highway });
+      }
       continue;
     }
 
@@ -457,7 +487,7 @@ export async function fetchOsmData(
 
   const bridgeCount = roads.filter((r) => r.isBridge).length;
   onLog?.(
-    `OSM načteno: ${roads.length} silnic (${bridgeCount} mostů), ${buildings.length} budov, ${forests.length} lesů, ${waterways.length} vodních toků, ${waters.length} vodních ploch.`
+    `OSM načteno: ${roads.length} silnic (${bridgeCount} mostů), ${buildings.length} budov, ${forests.length} lesů, ${places.length} obcí, ${barriers.length} plotů/zídek, ${waterways.length} vodních toků.`
   );
-  return { roads, buildings, trees, forests, landuses, barriers, waters, waterways };
+  return { roads, buildings, trees, forests, landuses, barriers, waters, waterways, places, trafficSigns };
 }

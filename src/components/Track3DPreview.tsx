@@ -323,6 +323,8 @@ export const Track3DPreview: React.FC<Track3DPreviewProps> = ({
           chunk.category === 'barrier' ||
           chunk.category === 'post' ||
           chunk.category === 'chevron' ||
+          chunk.category === 'village_sign' ||
+          chunk.category === 'road_sign' ||
           chunk.category === 'verge_stone' ||
           chunk.category === 'retaining');
       scene.add(mesh);

@@ -116,6 +116,8 @@ export type PreviewCategory =
   | 'guardrail'
   | 'post'
   | 'chevron'
+  | 'village_sign'
+  | 'road_sign'
   | 'lamp'
   | 'barrier'
   | 'gantry'

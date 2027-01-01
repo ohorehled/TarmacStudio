@@ -135,28 +135,32 @@ export function validateTrackGeometryIntegrity(built: BuiltTrackResult): TrackVa
     }
   }
 
-  // 4. Check foliage vertices against building footprints & road carriageway (< 4.0 m clearance!)
+  // 4. Check foliage, roadside signs & garden fences/walls against building footprints & road carriageway!
   const foliagePrefixes = ['1WALL_TRUNKS', '1WALL_TRUNKS_BIRCH', 'TREES_DECID', 'TREES_DECID_DARK', 'TREES_PINE', 'TREES_BUSH'];
+  const roadsidePropPrefixes = ['VILLAGE_SIGNS', 'ROAD_SIGNS', 'GARDEN_FENCES', '1WALL_GARDEN'];
   for (const node of built.kn5Scene.rootNode.children) {
     if (!node.mesh) continue;
     const isFoliage = foliagePrefixes.some((p) => node.name.startsWith(p));
-    if (!isFoliage) continue;
+    const isRoadsideProp = roadsidePropPrefixes.some((p) => node.name.startsWith(p));
+    if (!isFoliage && !isRoadsideProp) continue;
     const pos = node.mesh.positions;
     for (let i = 0; i < pos.length; i += 3) {
       const vx = pos[i], vy = pos[i + 1], vz = pos[i + 2];
 
-      for (let b = 0; b < built.buildingFootprints.length; b++) {
-        const bf = built.buildingFootprints[b];
-        if (vx < bf.minX || vx > bf.maxX || vz < bf.minZ || vz > bf.maxZ) continue;
-        if (pointInPolygon(vx, vz, bf.pts)) {
-          buildingOverlapCount++;
-          pushIssue({
-            kind: 'building_overlap',
-            x: Math.round(vx * 10) / 10,
-            z: Math.round(vz * 10) / 10,
-            detail: `Foliage vertex from '${node.name}' inside building footprint`,
-          });
-          break;
+      if (isFoliage) {
+        for (let b = 0; b < built.buildingFootprints.length; b++) {
+          const bf = built.buildingFootprints[b];
+          if (vx < bf.minX || vx > bf.maxX || vz < bf.minZ || vz > bf.maxZ) continue;
+          if (pointInPolygon(vx, vz, bf.pts)) {
+            buildingOverlapCount++;
+            pushIssue({
+              kind: 'building_overlap',
+              x: Math.round(vx * 10) / 10,
+              z: Math.round(vz * 10) / 10,
+              detail: `Foliage vertex from '${node.name}' inside building footprint`,
+            });
+            break;
+          }
         }
       }
 
@@ -169,14 +173,13 @@ export function validateTrackGeometryIntegrity(built: BuiltTrackResult): TrackVa
           const res = pointToSeg2D(vx, vz, p0.x, p0.z, p1.x, p1.z);
           if (res.dist < hw + 0.15) {
             const roadY = p0.y + (p1.y - p0.y) * res.t;
-            // Below 4.0 m vertical clearance over carriageway is strictly forbidden!
             if (vy < roadY + 3.95) {
               roadIntrusionCount++;
               pushIssue({
                 kind: 'road_intrusion',
                 x: Math.round(vx * 10) / 10,
                 z: Math.round(vz * 10) / 10,
-                detail: `Foliage vertex from '${node.name}' intrudes road at +${(vy - roadY).toFixed(2)}m (< 4.0m)`,
+                detail: `${isFoliage ? 'Foliage' : 'Prop'} vertex from '${node.name}' intrudes road at +${(vy - roadY).toFixed(2)}m (< 4.0m)`,
               });
               hitRoad = true;
               break;

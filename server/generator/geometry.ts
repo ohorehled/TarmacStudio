@@ -8,6 +8,7 @@ import {
 } from '../../shared/types.js';
 import { ElevationProvider } from '../services/elevation.js';
 import { OsmMapData } from '../services/osm.js';
+import { SatelliteTexture } from '../services/satellite.js';
 import { LocalProjection, pointInPolygon } from './projection.js';
 import { BiomeProfile } from './biomes.js';
 import {
@@ -969,7 +970,7 @@ function addRoadRibbon(
   const ringCount = isLoop ? pts.length + 1 : pts.length;
   const halfW = width * 0.5;
   const edgeW = 0.45; // Ragged feathered asphalt_edge width!
-  const shoulderW = 3.4; // Wide shoulder bridging seamlessly down into terrain!
+  const shoulderW = 2.15; // Crisp 0.55m verge tapering smoothly into terrain!
   const defaultShoulderDrop = -0.82;
   let totalDist = 0;
 
@@ -1149,12 +1150,14 @@ function addRoadRibbon(
     }
 
     if (hasSidewalk && kerbAcc) {
-      const sw = isMainRoute ? 0.85 : 1.35;
-      const ky = py + (isMainRoute ? 0.035 : 0.11);
+      const sw = isMainRoute ? 0.95 : 1.30;
+      const ky = py + (isMainRoute ? 0.06 : 0.11);
+      const lOutX = lRoadX - rx * sw, lOutZ = lRoadZ - rz * sw;
+      const rOutX = rRoadX + rx * sw, rOutZ = rRoadZ + rz * sw;
       leftKerbInner.push(kerbAcc.addVertex(lRoadX, ky, lRoadZ, 0, 1, 0, 0, vCoord, rx, 0, rz));
-      leftKerbOuter.push(kerbAcc.addVertex(lRoadX - rx * sw, ky - 0.03, lRoadZ - rz * sw, 0, 1, 0, 1, vCoord, rx, 0, rz));
+      leftKerbOuter.push(kerbAcc.addVertex(lOutX, ky - 0.03, lOutZ, 0, 1, 0, 1, vCoord, rx, 0, rz));
       rightKerbInner.push(kerbAcc.addVertex(rRoadX, ky, rRoadZ, 0, 1, 0, 0, vCoord, rx, 0, rz));
-      rightKerbOuter.push(kerbAcc.addVertex(rRoadX + rx * sw, ky - 0.03, rRoadZ + rz * sw, 0, 1, 0, 1, vCoord, rx, 0, rz));
+      rightKerbOuter.push(kerbAcc.addVertex(rOutX, ky - 0.03, rOutZ, 0, 1, 0, 1, vCoord, rx, 0, rz));
     }
   }
 
@@ -2868,14 +2871,153 @@ function addHorizonRing(acc: MeshAccumulator, cx: number, baseY: number, cz: num
 }
 
 /**
+ * Extracts up to 4 real village/town names from OSM place nodes (sorted by proximity to area center)
+ * + request city fallback, so texture generation and 3D village sign placement share exact row indices!
+ */
+export function extractTrackVillageNames(osm: OsmMapData, req: TrackGenerationRequest): string[] {
+  const cLat = (req.bounds.south + req.bounds.north) * 0.5;
+  const cLon = (req.bounds.west + req.bounds.east) * 0.5;
+  const names: string[] = [];
+  const sortedPlaces = [...(osm.places ?? [])].sort((a, b) => {
+    const da = Math.hypot(a.lat - cLat, a.lon - cLon);
+    const db = Math.hypot(b.lat - cLat, b.lon - cLon);
+    return da - db;
+  });
+  for (const pl of sortedPlaces) {
+    const nm = pl.name.trim();
+    if (nm && !names.some((x) => x.toUpperCase() === nm.toUpperCase())) {
+      names.push(nm);
+    }
+    if (names.length >= 4) break;
+  }
+  if (names.length < 4 && req.options.city?.trim()) {
+    const c = req.options.city.trim();
+    if (!names.some((x) => x.toUpperCase() === c.toUpperCase())) names.push(c);
+  }
+  if (names.length === 0) names.push('OBEC');
+  return names;
+}
+
+/**
+ * Adds a realistic 2-post Czech/Central European Village Entry/Exit Name Sign (IS 12a front / IS 12b back).
+ * All faces have verified outward right-handed AC KN5 winding and left-to-right legible text!
+ */
+function addVillageNameSign(
+  poleAcc: MeshAccumulator,
+  signAcc: MeshAccumulator,
+  x: number,
+  groundY: number,
+  roadY: number,
+  z: number,
+  dirX: number,
+  dirZ: number,
+  rowIdx: number
+): void {
+  const len = Math.hypot(dirX, dirZ) || 1;
+  const fx = dirX / len, fz = dirZ / len; // Traffic direction ENTERING the village
+  const rx = -fz, rz = fx;
+  const plateW = 1.62;
+  const plateH = 0.56;
+  const halfW = plateW * 0.5;
+  const plateBotY = Math.max(groundY + 1.85, roadY + 2.00);
+  const plateTopY = plateBotY + plateH;
+  const poleBotY = groundY - 0.65;
+  const poleH = (plateBotY + 0.14) - poleBotY;
+
+  // Two slender galvanized steel support posts
+  for (const side of [-1, 1] as const) {
+    const px = x + rx * (halfW * 0.64) * side;
+    const pz = z + rz * (halfW * 0.64) * side;
+    addTaperedCylinder(poleAcc, px, poleBotY, pz, poleH, 0.042, 0.038, 6, side);
+  }
+
+  // Thin metal backing frame
+  addBox(poleAcc, x, plateBotY + plateH * 0.5, z, halfW + 0.015, plateH * 0.5 + 0.015, 0.022, fx, fz, 1);
+
+  const rClamped = Math.max(0, Math.min(3, rowIdx));
+  const vMin = rClamped * 0.25 + 0.012;
+  const vMax = (rClamped + 1) * 0.25 - 0.012;
+  const off = 0.028;
+
+  // FRONT FACE (normal = -F, facing approaching driver entering village -> IS 12a left column u: 0..0.5)
+  {
+    const u0 = 0.008, u1 = 0.492;
+    const v0 = signAcc.addVertex(x - rx * halfW - fx * off, plateBotY, z - rz * halfW - fz * off, -fx, 0, -fz, u0, vMax);
+    const v1 = signAcc.addVertex(x + rx * halfW - fx * off, plateBotY, z + rz * halfW - fz * off, -fx, 0, -fz, u1, vMax);
+    const v2 = signAcc.addVertex(x + rx * halfW - fx * off, plateTopY, z + rz * halfW - fz * off, -fx, 0, -fz, u1, vMin);
+    const v3 = signAcc.addVertex(x - rx * halfW - fx * off, plateTopY, z - rz * halfW - fz * off, -fx, 0, -fz, u0, vMin);
+    signAcc.addQuad(v0, v1, v2, v3);
+  }
+
+  // BACK FACE (normal = +F, facing driver leaving village -> IS 12b red-slashed exit column u: 0.5..1.0)
+  {
+    const u0 = 0.508, u1 = 0.992;
+    const v0 = signAcc.addVertex(x + rx * halfW + fx * off, plateBotY, z + rz * halfW + fz * off, fx, 0, fz, u0, vMax);
+    const v1 = signAcc.addVertex(x - rx * halfW + fx * off, plateBotY, z - rz * halfW + fz * off, fx, 0, fz, u1, vMax);
+    const v2 = signAcc.addVertex(x - rx * halfW + fx * off, plateTopY, z - rz * halfW + fz * off, fx, 0, fz, u1, vMin);
+    const v3 = signAcc.addVertex(x + rx * halfW + fx * off, plateTopY, z + rz * halfW + fz * off, fx, 0, fz, u0, vMin);
+    signAcc.addQuad(v0, v1, v2, v3);
+  }
+}
+
+/**
+ * Adds a crisp single-post Czech/European Traffic Sign (P 2 Priority, P 4 Yield, A 1 Curve, B 20a 50).
+ * Verified outward right-handed winding facing approaching traffic!
+ */
+function addRoadTrafficSign(
+  poleAcc: MeshAccumulator,
+  signAcc: MeshAccumulator,
+  x: number,
+  groundY: number,
+  roadY: number,
+  z: number,
+  dirX: number,
+  dirZ: number,
+  quadrant: 0 | 1 | 2 | 3
+): void {
+  const len = Math.hypot(dirX, dirZ) || 1;
+  const fx = dirX / len, fz = dirZ / len;
+  const rx = -fz, rz = fx;
+  const size = 0.78;
+  const hw = size * 0.5;
+  const botY = Math.max(groundY + 1.80, roadY + 2.00);
+  const topY = botY + size;
+  const poleBotY = groundY - 0.65;
+  addTaperedCylinder(poleAcc, x, poleBotY, z, (botY + size * 0.55) - poleBotY, 0.036, 0.032, 6, quadrant);
+
+  const qx = quadrant & 1;
+  const qy = (quadrant >> 1) & 1;
+  const pad = 0.012;
+  const u0 = qx * 0.5 + pad, u1 = (qx + 1) * 0.5 - pad;
+  const v0 = qy * 0.5 + pad, v1 = (qy + 1) * 0.5 - pad;
+  const off = 0.042;
+
+  // Front face facing approaching driver (-F)
+  const a0 = signAcc.addVertex(x - rx * hw - fx * off, botY, z - rz * hw - fz * off, -fx, 0, -fz, u0, v1);
+  const a1 = signAcc.addVertex(x + rx * hw - fx * off, botY, z + rz * hw - fz * off, -fx, 0, -fz, u1, v1);
+  const a2 = signAcc.addVertex(x + rx * hw - fx * off, topY, z + rz * hw - fz * off, -fx, 0, -fz, u1, v0);
+  const a3 = signAcc.addVertex(x - rx * hw - fx * off, topY, z - rz * hw - fz * off, -fx, 0, -fz, u0, v0);
+  signAcc.addQuad(a0, a1, a2, a3);
+
+  // Clean subtle grey aluminum backing plate behind the sign (+F)
+  const bOff = 0.020;
+  const b0 = poleAcc.addVertex(x + rx * (hw * 0.72) + fx * bOff, botY + size * 0.14, z + rz * (hw * 0.72) + fz * bOff, fx, 0, fz, 0, 1);
+  const b1 = poleAcc.addVertex(x - rx * (hw * 0.72) + fx * bOff, botY + size * 0.14, z - rz * (hw * 0.72) + fz * bOff, fx, 0, fz, 1, 1);
+  const b2 = poleAcc.addVertex(x - rx * (hw * 0.72) + fx * bOff, topY - size * 0.14, z - rz * (hw * 0.72) + fz * bOff, fx, 0, fz, 1, 0);
+  const b3 = poleAcc.addVertex(x + rx * (hw * 0.72) + fx * bOff, topY - size * 0.14, z + rz * (hw * 0.72) + fz * bOff, fx, 0, fz, 0, 0);
+  poleAcc.addQuad(b0, b1, b2, b3);
+}
+
+/**
  * Generates an RGBA terrain multilayer blend mask (R=grass, G=forest floor, B=dry soil/farmland, A=rocky slope)
- * from OSM forests/landuses and real terrain slope!
+ * from OSM forests/landuses, real terrain slope, and optional HD Ortofoto bare-soil color detection!
  */
 export function buildTerrainMultilayerMask(
   req: TrackGenerationRequest,
   osm: OsmMapData,
   elevation: ElevationProvider,
-  maskSize = 256
+  maskSize = 256,
+  satellite?: SatelliteTexture | null
 ): Uint8Array {
   const proj = LocalProjection.fromBounds(req.bounds);
   const b = proj.boundsToMeters(req.bounds);
@@ -2927,6 +3069,18 @@ export function buildTerrainMultilayerMask(
             wForest = 0.02;
             break;
           }
+        }
+      }
+
+      // Ortofoto soil/field enhancement: bare warm-brown ploughed fields get dry soil detail instead of lush grass!
+      if (satellite && wForest < 0.5) {
+        const sx = Math.min(satellite.width - 1, Math.max(0, Math.floor(u * satellite.width)));
+        const sy = Math.min(satellite.height - 1, Math.max(0, Math.floor(v * satellite.height)));
+        const si = (sy * satellite.width + sx) * 4;
+        const r = satellite.rgba[si], g = satellite.rgba[si + 1], bVal = satellite.rgba[si + 2];
+        if (r > g + 9 && g > bVal + 8 && r > 80) {
+          wDry = Math.max(wDry, 0.72);
+          wGrass = Math.min(wGrass, 0.26);
         }
       }
 
@@ -3020,12 +3174,25 @@ export function buildTrackGeometry(
   hasSatelliteTexture: boolean,
   biome: BiomeProfile,
   imagerySource: string,
-  onLog?: (msg: string) => void
+  onLog?: (msg: string) => void,
+  satellite?: SatelliteTexture | null
 ): BuiltTrackResult {
   const proj = LocalProjection.fromBounds(req.bounds);
   const bMeters = proj.boundsToMeters(req.bounds);
   const exag = req.options.elevationExaggeration ?? 1.0;
   const roadScale = req.options.roadWidthScale ?? 1.0;
+
+  // Ortofoto pixel sampler (used for real roof color classification & aerial canopy affinity!)
+  const sampleOrthoRGB = (x: number, z: number): [number, number, number] | null => {
+    if (!satellite || bMeters.width <= 0 || bMeters.height <= 0) return null;
+    const u = (x - bMeters.minX) / bMeters.width;
+    const v = (z - bMeters.minZ) / bMeters.height;
+    if (u < 0 || u >= 1 || v < 0 || v >= 1) return null;
+    const sx = Math.min(satellite.width - 1, Math.floor(u * satellite.width));
+    const sy = Math.min(satellite.height - 1, Math.floor(v * satellite.height));
+    const i = (sy * satellite.width + sx) * 4;
+    return [satellite.rgba[i], satellite.rgba[i + 1], satellite.rgba[i + 2]];
+  };
 
   const clipPoly =
     req.polygon && req.polygon.length >= 3
@@ -3074,7 +3241,10 @@ export function buildTrackGeometry(
   const bridgeParapetAcc = new MeshAccumulator();
   const waterAcc = new MeshAccumulator();
   const fenceAcc = new MeshAccumulator();
+  const gardenWallAcc = new MeshAccumulator();
   const retainingAcc = new MeshAccumulator();
+  const villageSignAcc = new MeshAccumulator();
+  const roadSignAcc = new MeshAccumulator();
 
   const trunkAcc = new MeshAccumulator();
   const birchTrunkAcc = new MeshAccumulator();
@@ -3200,6 +3370,36 @@ export function buildTrackGeometry(
   };
   const orderedRoads = [...osm.roads].sort((a, b) => roadPriority(a.highway) - roadPriority(b.highway));
 
+  const residentialPolysPre = osm.landuses
+    .filter((l) => l.kind === 'residential')
+    .map((l) => l.polygon.map((p) => proj.toLocal(p.lat, p.lon)))
+    .filter((poly) => poly.length >= 3);
+
+  const bldgCentroidsPre: Vec2[] = osm.buildings
+    .filter((b) => b.footprint.length >= 3)
+    .map((b) => {
+      const lp = b.footprint.map((p) => proj.toLocal(p.lat, p.lon));
+      return {
+        x: lp.reduce((s, p) => s + p.x, 0) / lp.length,
+        z: lp.reduce((s, p) => s + p.z, 0) / lp.length,
+      };
+    });
+
+  const isPointInVillage = (x: number, z: number): boolean => {
+    for (let i = 0; i < residentialPolysPre.length; i++) {
+      if (pointInPolygon(x, z, residentialPolysPre[i])) return true;
+    }
+    let nearCount = 0;
+    for (let i = 0; i < bldgCentroidsPre.length; i++) {
+      const dx = x - bldgCentroidsPre[i].x, dz = z - bldgCentroidsPre[i].z;
+      if (dx * dx + dz * dz <= 24 * 24) {
+        nearCount++;
+        if (nearCount >= 2) return true;
+      }
+    }
+    return false;
+  };
+
   interface PreparedOsmRun {
     road: (typeof osm.roads)[number];
     pts: Vec2[];
@@ -3211,6 +3411,7 @@ export function buildTrackGeometry(
     isGravel: boolean;
     useAged: boolean;
     hasMarkings: boolean;
+    hasSidewalk: boolean;
   }
   const preparedRuns: PreparedOsmRun[] = [];
   for (const road of orderedRoads) {
@@ -3236,6 +3437,12 @@ export function buildTrackGeometry(
       let len = 0;
       for (let i = 1; i < res.length; i++) len += Math.hypot(res[i].x - res[i - 1].x, res[i].z - res[i - 1].z);
       if (len < 3.0) continue;
+      const midPt = res[Math.floor(res.length * 0.5)];
+      const villageStreet =
+        !isGravel &&
+        !road.isBridge &&
+        (road.highway === 'residential' || road.highway === 'living_street' || road.highway === 'tertiary' || road.highway === 'secondary') &&
+        isPointInVillage(midPt.x, midPt.z);
       preparedRuns.push({
         road,
         pts: res,
@@ -3247,6 +3454,7 @@ export function buildTrackGeometry(
         isGravel,
         useAged,
         hasMarkings,
+        hasSidewalk: road.hasSidewalk || villageStreet,
       });
     }
   }
@@ -3458,7 +3666,7 @@ export function buildTrackGeometry(
   };
 
   for (const run of preparedRuns) {
-    const { road, pts: resampled, width: w, prio, layer, isGravel, useAged, hasMarkings } = run;
+    const { road, pts: resampled, width: w, prio, layer, isGravel, useAged, hasMarkings, hasSidewalk: runHasSidewalk } = run;
 
     const recordBoundaryClosure = (pts3D: Vec3[], isStart: boolean) => {
       if (pts3D.length < 2) return;
@@ -3581,11 +3789,11 @@ export function buildTrackGeometry(
           isGravel ? null : asphaltEdgeAcc,
           markingAcc,
           isGravel ? null : gravelAcc,
-          road.hasSidewalk ? kerbAcc : null,
+          runHasSidewalk ? kerbAcc : null,
           smoothed3D,
           w,
           yOff,
-          road.hasSidewalk,
+          runHasSidewalk,
           hasMarkings,
           spatialGrid,
           false,
@@ -3644,11 +3852,11 @@ export function buildTrackGeometry(
         isGravel ? null : asphaltEdgeAcc,
         markingAcc,
         isGravel ? null : gravelAcc,
-        road.hasSidewalk ? kerbAcc : null,
+        runHasSidewalk ? kerbAcc : null,
         smoothed3D,
         w,
         yOff,
-        road.hasSidewalk,
+        runHasSidewalk,
         hasMarkings,
         spatialGrid,
         false,
@@ -4234,6 +4442,25 @@ export function buildTrackGeometry(
           } else if (rCol.includes('red') || rCol.includes('brown') || rCol.includes('orange') || rCol.includes('terracotta')) {
             roofTarget = roofTileAcc;
           }
+        } else if (satellite && bldg.roofShape !== 'flat') {
+          // Real aerial Ortofoto roof color classification!
+          let sR = 0, sG = 0, sB = 0, sCnt = 0;
+          const samples: Vec2[] = [{ x: cx, z: cz }];
+          for (let vi = 0; vi < Math.min(4, pts.length); vi++) {
+            samples.push({ x: (cx + pts[vi].x) * 0.5, z: (cz + pts[vi].z) * 0.5 });
+          }
+          for (const sp of samples) {
+            const rgb = sampleOrthoRGB(sp.x, sp.z);
+            if (rgb) { sR += rgb[0]; sG += rgb[1]; sB += rgb[2]; sCnt++; }
+          }
+          if (sCnt > 0) {
+            const aR = sR / sCnt, aG = sG / sCnt, aB = sB / sCnt;
+            if (aR > aB + 15 && aR > aG + 5) {
+              roofTarget = roofTileAcc; // Reddish terracotta / clay tile visible in ortofoto!
+            } else if (aR < 135 && Math.abs(aR - aB) < 18) {
+              roofTarget = roofSlateAcc; // Dark slate / metal roof visible in ortofoto!
+            }
+          }
         }
 
         const addBalc =
@@ -4780,6 +5007,203 @@ export function buildTrackGeometry(
     );
   }
 
+  // 8.5 REAL VILLAGE NAME SIGNS (IS 12a/12b), EUROPEAN TRAFFIC SIGNS (P2/P4/A1/50) & CLEAN OSM GARDEN FENCES/WALLS!
+  {
+    const distToBuildingsSimple = (x: number, z: number, pad = 6): number => {
+      let minD = Infinity;
+      for (let i = 0; i < buildingFootprints.length; i++) {
+        const b = buildingFootprints[i];
+        if (x < b.minX - pad || x > b.maxX + pad || z < b.minZ - pad || z > b.maxZ + pad) continue;
+        if (pointInPolygon(x, z, b.pts)) return 0;
+        for (let e = 0; e < b.pts.length; e++) {
+          const p0 = b.pts[e], p1 = b.pts[(e + 1) % b.pts.length];
+          const d = pointToSegDist2D(x, z, p0.x, p0.z, p1.x, p1.z).dist;
+          if (d < minD) minD = d;
+        }
+      }
+      return minD;
+    };
+
+    const placedSignPos: Vec2[] = [];
+    const canPlaceSignAt = (x: number, z: number, minOtherSignDist = 14): boolean => {
+      if (!isInsideArea(x, z)) return false;
+      if (isInJunctionZone(x, z)) return false;
+      if (spatialGrid.queryMinEdgeClearance(x, z) < 1.15) return false;
+      if (distToBuildingsSimple(x, z, 4) < 1.10) return false;
+      for (let i = 0; i < placedSignPos.length; i++) {
+        if (Math.hypot(x - placedSignPos[i].x, z - placedSignPos[i].z) < minOtherSignDist) return false;
+      }
+      return true;
+    };
+
+    // A) Village Entry / Exit Name Signs (IS 12a / IS 12b) using real OSM village names!
+    const villageNames = extractTrackVillageNames(osm, req);
+    const placesLocal = (osm.places ?? []).map((pl) => ({
+      ...proj.toLocal(pl.lat, pl.lon),
+      name: pl.name.trim(),
+    }));
+    const resolveVillageRow = (x: number, z: number): number => {
+      let bestName = villageNames[0];
+      let bestD = Infinity;
+      for (const pl of placesLocal) {
+        const d = Math.hypot(pl.x - x, pl.z - z);
+        if (d < bestD) { bestD = d; bestName = pl.name; }
+      }
+      const idx = villageNames.findIndex((n) => n.toUpperCase() === bestName.toUpperCase());
+      return idx >= 0 ? idx : 0;
+    };
+
+    let villageSignCount = 0;
+    let roadSignCount = 0;
+
+    for (const rd of roads3D) {
+      if (rd.points.length < 4 || rd.width < 4.5) continue;
+      const hw = rd.width * 0.5;
+      let prevInVillage = isPointInVillage(rd.points[0].x, rd.points[0].z);
+
+      for (let i = 1; i < rd.points.length - 1; i++) {
+        if (rd.isBridgeFlags[i]) continue;
+        const p = rd.points[i];
+        const nowInVillage = isPointInVillage(p.x, p.z);
+        if (nowInVillage !== prevInVillage) {
+          // Entering village (false -> true) or exiting village (true -> false)
+          const entering = !prevInVillage && nowInVillage;
+          const prev = rd.points[i - 1], next = rd.points[i + 1];
+          let fx = next.x - prev.x, fz = next.z - prev.z;
+          const fl = Math.hypot(fx, fz) || 1;
+          fx /= fl; fz /= fl;
+          // Orient so front (IS 12a) always faces traffic ENTERING the village!
+          const enterFx = entering ? fx : -fx;
+          const enterFz = entering ? fz : -fz;
+          const rx = -enterFz, rz = enterFx;
+          const sx = p.x + rx * (hw + 1.45);
+          const sz = p.z + rz * (hw + 1.45);
+          if (villageSignCount < 16 && canPlaceSignAt(sx, sz, 45)) {
+            const gY = sampleCarvedTerrainY(sx, sz);
+            addVillageNameSign(bldgMetalAcc, villageSignAcc, sx, gY, p.y, sz, enterFx, enterFz, resolveVillageRow(p.x, p.z));
+            placedSignPos.push({ x: sx, z: sz });
+            villageSignCount++;
+            // Optional "50" speed sign 14 m past village entry
+            const s50x = p.x + enterFx * 12 + rx * (hw + 1.30);
+            const s50z = p.z + enterFz * 12 + rz * (hw + 1.30);
+            if (roadSignCount < 60 && canPlaceSignAt(s50x, s50z, 10)) {
+              addRoadTrafficSign(bldgMetalAcc, roadSignAcc, s50x, sampleCarvedTerrainY(s50x, s50z), p.y, s50z, enterFx, enterFz, 3);
+              placedSignPos.push({ x: s50x, z: s50z });
+              roadSignCount++;
+            }
+          }
+        }
+        prevInVillage = nowInVillage;
+      }
+
+      // B) Junction priority (P 2) / yield (P 4) & sharp bend warning (A 1) signs on right-hand verge!
+      let distSinceCurveSign = 140;
+      for (let i = 2; i < rd.points.length - 2; i++) {
+        if (rd.isBridgeFlags[i]) continue;
+        const pPrev = rd.points[i - 2], p = rd.points[i], pNext = rd.points[i + 2];
+        const segD = Math.hypot(p.x - rd.points[i - 1].x, p.z - rd.points[i - 1].z);
+        distSinceCurveSign += segD;
+
+        const nearJ = findNearestJunction(p.x, p.z, 11.5);
+        if (nearJ && roadSignCount < 60) {
+          const dJ = Math.hypot(p.x - nearJ.cx, p.z - nearJ.cz);
+          if (dJ > nearJ.radius + 3.5 && dJ < nearJ.radius + 10.5) {
+            const toJx = nearJ.cx - p.x, toJz = nearJ.cz - p.z;
+            const tl = Math.hypot(toJx, toJz) || 1;
+            const fx = toJx / tl, fz = toJz / tl;
+            const rx = -fz, rz = fx;
+            const sx = p.x + rx * (hw + 1.30);
+            const sz = p.z + rz * (hw + 1.30);
+            if (canPlaceSignAt(sx, sz, 16)) {
+              const q: 0 | 1 = rd.isMainRoute ? 0 : 1; // P2 Priority on main road, P4 Yield on side street!
+              addRoadTrafficSign(bldgMetalAcc, roadSignAcc, sx, sampleCarvedTerrainY(sx, sz), p.y, sz, fx, fz, q);
+              placedSignPos.push({ x: sx, z: sz });
+              roadSignCount++;
+            }
+          }
+        } else if (distSinceCurveSign >= 160 && roadSignCount < 60 && !isPointInVillage(p.x, p.z)) {
+          const v1x = p.x - pPrev.x, v1z = p.z - pPrev.z;
+          const v2x = pNext.x - p.x, v2z = pNext.z - p.z;
+          const l1 = Math.hypot(v1x, v1z) || 1, l2 = Math.hypot(v2x, v2z) || 1;
+          const cosAng = (v1x * v2x + v1z * v2z) / (l1 * l2);
+          if (cosAng < 0.76) { // Sharp curve > ~40 deg!
+            const fx = v1x / l1, fz = v1z / l1;
+            const rx = -fz, rz = fx;
+            const sx = pPrev.x + rx * (hw + 1.35);
+            const sz = pPrev.z + rz * (hw + 1.35);
+            if (canPlaceSignAt(sx, sz, 35)) {
+              addRoadTrafficSign(bldgMetalAcc, roadSignAcc, sx, sampleCarvedTerrainY(sx, sz), pPrev.y, sz, fx, fz, 2);
+              placedSignPos.push({ x: sx, z: sz });
+              roadSignCount++;
+              distSinceCurveSign = 0;
+            }
+          }
+        }
+      }
+    }
+
+    // C) Explicit OSM Garden Fences, Stone Walls & Trimmed Hedges (strictly outside ALL roads & junctions!)
+    let gardenFenceSegs = 0;
+    let gardenWallSegs = 0;
+    for (const bar of osm.barriers) {
+      const localPts = bar.points.map((p) => proj.toLocal(p.lat, p.lon));
+      const clipped = clipPolylineToArea(localPts, bMeters.minX, bMeters.maxX, bMeters.minZ, bMeters.maxZ, clipPoly);
+      for (const run of clipped) {
+        const res = resamplePolyline(run.pts, 3.0, false);
+        for (let i = 0; i < res.length - 1; i++) {
+          const a = res[i], b = res[i + 1];
+          const mx = (a.x + b.x) * 0.5, mz = (a.z + b.z) * 0.5;
+          if (isInJunctionZone(mx, mz)) continue;
+          // Strictly clear of ALL road edges (+1.35 m) and never inside buildings!
+          if (
+            spatialGrid.queryMinEdgeClearance(a.x, a.z) < 1.35 ||
+            spatialGrid.queryMinEdgeClearance(b.x, b.z) < 1.35 ||
+            spatialGrid.queryMinEdgeClearance(mx, mz) < 1.35
+          ) {
+            continue;
+          }
+          if (distToBuildingsSimple(mx, mz, 2) < 0.25) continue;
+
+          const segLen = Math.hypot(b.x - a.x, b.z - a.z);
+          if (segLen < 0.5) continue;
+          const fx = (b.x - a.x) / segLen, fz = (b.z - a.z) / segLen;
+          const nx = -fz, nz = fx;
+          const ya = sampleCarvedTerrainY(a.x, a.z) - 0.15;
+          const yb = sampleCarvedTerrainY(b.x, b.z) - 0.15;
+
+          if (bar.kind === 'wall') {
+            const h = 1.32;
+            const my = (ya + yb) * 0.5;
+            addBox(gardenWallAcc, mx, my + h * 0.5, mz, segLen * 0.5, h * 0.5, 0.16, nx, nz, Math.max(1, segLen * 0.5));
+            gardenWallSegs++;
+          } else if (bar.kind === 'hedge') {
+            const my = (ya + yb) * 0.5 + 0.15;
+            addUndergrowthBush(bushAcc, mx, my, mz, Math.min(2.2, segLen * 0.85), 1.35, i * 2.3 + bar.id);
+          } else {
+            // Double-sided alpha-tested garden picket fence grounded into terrain
+            const h = 1.25;
+            const uLen = segLen / 2.2;
+            const f0 = fenceAcc.addVertex(a.x, ya, a.z, nx, 0, nz, 0, 1);
+            const f1 = fenceAcc.addVertex(b.x, yb, b.z, nx, 0, nz, uLen, 1);
+            const f2 = fenceAcc.addVertex(b.x, yb + h, b.z, nx, 0, nz, uLen, 0);
+            const f3 = fenceAcc.addVertex(a.x, ya + h, a.z, nx, 0, nz, 0, 0);
+            fenceAcc.addQuad(f0, f1, f2, f3);
+            const k0 = fenceAcc.addVertex(b.x, yb, b.z, -nx, 0, -nz, 0, 1);
+            const k1 = fenceAcc.addVertex(a.x, ya, a.z, -nx, 0, -nz, uLen, 1);
+            const k2 = fenceAcc.addVertex(a.x, ya + h, a.z, -nx, 0, -nz, uLen, 0);
+            const k3 = fenceAcc.addVertex(b.x, yb + h, b.z, -nx, 0, -nz, 0, 0);
+            fenceAcc.addQuad(k0, k1, k2, k3);
+            gardenFenceSegs++;
+          }
+        }
+      }
+    }
+
+    onLog?.(
+      `[Detail obce] Cedule obcí (${villageNames.join(', ')}): ${villageSignCount} ks, dopravní značky: ${roadSignCount} ks, ploty: ${gardenFenceSegs} úseků, zídky: ${gardenWallSegs} úseků.`
+    );
+  }
+
   // 9. Elevation Profile, Spawns, Timing Gates, and Start/Finish Gantries
   let spineLength = 0;
   for (let i = 1; i < spine.length; i++) {
@@ -5143,9 +5567,11 @@ export function buildTrackGeometry(
     makeKsMaterial('nt_leaves_bush', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_bush.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
     makeKsMaterial('facade_5', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_peach_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('bldg_chimney', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.28, diffuse: 0.32, specular: 0.04, specularExp: 10 }),
-    /* 37..38: Silver Birch Bark & Darker/Warmer Broadleaf Shade Variant */
+    /* 37..40: Silver Birch Bark, Darker Broadleaf Shade, Czech Village Signs & European Traffic Signs */
     makeKsMaterial('nt_bark_birch', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark_birch.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.32, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('nt_leaves_decid_dark', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid_dark.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('village_sign', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'village_signs.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.16, specularExp: 24 }),
+    makeKsMaterial('road_sign', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'road_signs.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.18, specularExp: 26, alphaTested: true }),
   ];
 
   // 11. Assemble KN5 Scene Nodes
@@ -5177,7 +5603,10 @@ export function buildTrackGeometry(
     ...roofSlateAcc.toKn5Nodes('BLDG_ROOF_SLATE', 14, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...balconyAcc.toKn5Nodes('BLDG_BALCONIES', 22, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 500 }),
     ...retainingAcc.toKn5Nodes('1WALL_RETAINING', 15, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...gardenWallAcc.toKn5Nodes('1WALL_GARDEN', 15, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 450 }),
     ...fenceAcc.toKn5Nodes('GARDEN_FENCES', 16, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
+    ...villageSignAcc.toKn5Nodes('VILLAGE_SIGNS', 39, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 550 }),
+    ...roadSignAcc.toKn5Nodes('ROAD_SIGNS', 40, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
     ...trunkAcc.toKn5Nodes('1WALL_TRUNKS', 17, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900 }),
     ...birchTrunkAcc.toKn5Nodes('1WALL_TRUNKS_BIRCH', 37, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900 }),
     ...decidAcc.toKn5Nodes('TREES_DECID', 18, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
@@ -5239,7 +5668,10 @@ export function buildTrackGeometry(
   pushChunk(bridgeParapetAcc.toPreviewChunk('BridgeParapet', 'bridge_concrete', '#ffffff', 'bridge_concrete'));
   pushChunk(waterAcc.toPreviewChunk('Water', 'water', '#2b5f70', 'water'));
   pushChunk(retainingAcc.toPreviewChunk('Retaining', 'retaining', '#ffffff', 'retaining'));
+  pushChunk(gardenWallAcc.toPreviewChunk('GardenWalls', 'retaining', '#ffffff', 'retaining'));
   pushChunk(fenceAcc.toPreviewChunk('Fences', 'fence', '#ffffff', 'fence', true, true));
+  pushChunk(villageSignAcc.toPreviewChunk('VillageSigns', 'village_sign', '#ffffff', 'village_sign', false, false));
+  pushChunk(roadSignAcc.toPreviewChunk('RoadSigns', 'road_sign', '#ffffff', 'road_sign', true, false));
   pushChunk(trunkAcc.toPreviewChunk('Trunks', 'trunk', '#ffffff', 'trunk'));
   pushChunk(birchTrunkAcc.toPreviewChunk('BirchTrunks', 'trunk_birch', '#ffffff', 'trunk_birch'));
   pushChunk(decidAcc.toPreviewChunk('Deciduous', 'foliage_deciduous', '#ffffff', 'foliage_deciduous', true, true));

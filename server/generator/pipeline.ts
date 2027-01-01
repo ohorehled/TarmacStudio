@@ -11,7 +11,7 @@ import { fetchOsmData, reverseGeocode } from '../services/osm.js';
 import { ElevationProvider } from '../services/elevation.js';
 import { fetchSatelliteTexture, SatelliteTexture } from '../services/satellite.js';
 import { generateTrackTextures } from './textures.js';
-import { buildTerrainMultilayerMask, buildTrackGeometry } from './geometry.js';
+import { buildTerrainMultilayerMask, buildTrackGeometry, extractTrackVillageNames } from './geometry.js';
 import { validateTrackGeometryIntegrity } from './validator.js';
 import { validateKn5Buffer, writeKn5Buffer } from './kn5Writer.js';
 import { packageAssettoCorsaZip } from './acPackager.js';
@@ -119,12 +119,13 @@ export function startTrackGenerationJob(req: TrackGenerationRequest): Generation
         satellite = await fetchSatelliteTexture(req.bounds, 2048, pushLog);
       }
 
-      setStage(45, 'Vytvářím RGBA masku krajiny a CC0 PBR DDS textury...');
+      setStage(45, 'Vytvářím RGBA masku krajiny, obecní cedule, značky a CC0 PBR DDS textury...');
       const terrainMaskSize = 256;
-      const terrainMaskRgba = buildTerrainMultilayerMask(req, osm, elevation, terrainMaskSize);
-      const texSet = generateTrackTextures(satellite, terrainMaskRgba, terrainMaskSize, biome);
+      const terrainMaskRgba = buildTerrainMultilayerMask(req, osm, elevation, terrainMaskSize, satellite);
+      const villageNames = extractTrackVillageNames(osm, req);
+      const texSet = generateTrackTextures(satellite, terrainMaskRgba, terrainMaskSize, biome, villageNames);
 
-      setStage(60, 'Stavím 3D silnice, budovy s balkony/štíty a botanické stromy...');
+      setStage(60, 'Stavím 3D silnice, chodníky, domy (s ortofoto střechami), cedule, ploty a 5-druhové stromy...');
       const built = buildTrackGeometry(
         req,
         osm,
@@ -133,7 +134,8 @@ export function startTrackGenerationJob(req: TrackGenerationRequest): Generation
         satellite !== null,
         biome,
         satellite?.sourceLabel ?? 'CC0 PBR Terén',
-        pushLog
+        pushLog,
+        satellite
       );
 
       const geomReport = validateTrackGeometryIntegrity(built);

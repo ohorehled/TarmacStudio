@@ -692,6 +692,313 @@ function generateHorizonTexture(biome: BiomeProfile): RawImage {
   return { width: w, height: h, rgba };
 }
 
+const SIGN_FONT_5X7: Record<string, string[]> = {
+  A: ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
+  B: ['11110', '10001', '10001', '11110', '10001', '10001', '11110'],
+  C: ['01110', '10001', '10000', '10000', '10000', '10001', '01110'],
+  D: ['11110', '10001', '10001', '10001', '10001', '10001', '11110'],
+  E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
+  F: ['11111', '10000', '10000', '11110', '10000', '10000', '10000'],
+  G: ['01110', '10001', '10000', '10111', '10001', '10001', '01110'],
+  H: ['10001', '10001', '10001', '11111', '10001', '10001', '10001'],
+  I: ['01110', '00100', '00100', '00100', '00100', '00100', '01110'],
+  J: ['00111', '00010', '00010', '00010', '10010', '10010', '01100'],
+  K: ['10001', '10010', '10100', '11000', '10100', '10010', '10001'],
+  L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
+  M: ['10001', '11011', '10101', '10101', '10001', '10001', '10001'],
+  N: ['10001', '11001', '10101', '10011', '10001', '10001', '10001'],
+  O: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
+  P: ['11110', '10001', '10001', '11110', '10000', '10000', '10000'],
+  Q: ['01110', '10001', '10001', '10001', '10101', '10010', '01101'],
+  R: ['11110', '10001', '10001', '11110', '10100', '10010', '10001'],
+  S: ['01111', '10000', '10000', '01110', '00001', '00001', '11110'],
+  T: ['11111', '00100', '00100', '00100', '00100', '00100', '00100'],
+  U: ['10001', '10001', '10001', '10001', '10001', '10001', '01110'],
+  V: ['10001', '10001', '10001', '10001', '10001', '01010', '00100'],
+  W: ['10001', '10001', '10001', '10101', '10101', '11011', '10001'],
+  X: ['10001', '10001', '01010', '00100', '01010', '10001', '10001'],
+  Y: ['10001', '10001', '01010', '00100', '00100', '00100', '00100'],
+  Z: ['11111', '00001', '00010', '00100', '01000', '10000', '11111'],
+  '0': ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
+  '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
+  '2': ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
+  '3': ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
+  '4': ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
+  '5': ['11111', '10000', '11110', '00001', '00001', '10001', '01110'],
+  '6': ['01110', '10000', '11110', '10001', '10001', '10001', '01110'],
+  '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
+  '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
+  '9': ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
+  '-': ['00000', '00000', '00000', '11111', '00000', '00000', '00000'],
+  '.': ['00000', '00000', '00000', '00000', '00000', '01100', '01100'],
+  ' ': ['00000', '00000', '00000', '00000', '00000', '00000', '00000'],
+};
+
+const DIACRITIC_MAP: Record<string, { base: string; mark: 'acute' | 'caron' | 'ring' | 'umlaut' }> = {
+  'Á': { base: 'A', mark: 'acute' },
+  'Č': { base: 'C', mark: 'caron' },
+  'Ď': { base: 'D', mark: 'caron' },
+  'É': { base: 'E', mark: 'acute' },
+  'Ě': { base: 'E', mark: 'caron' },
+  'Í': { base: 'I', mark: 'acute' },
+  'Ň': { base: 'N', mark: 'caron' },
+  'Ó': { base: 'O', mark: 'acute' },
+  'Ř': { base: 'R', mark: 'caron' },
+  'Š': { base: 'S', mark: 'caron' },
+  'Ť': { base: 'T', mark: 'caron' },
+  'Ú': { base: 'U', mark: 'acute' },
+  'Ů': { base: 'U', mark: 'ring' },
+  'Ý': { base: 'Y', mark: 'acute' },
+  'Ž': { base: 'Z', mark: 'caron' },
+  'Ä': { base: 'A', mark: 'umlaut' },
+  'Ö': { base: 'O', mark: 'umlaut' },
+  'Ü': { base: 'U', mark: 'umlaut' },
+};
+
+function drawSignText(
+  rgba: Uint8Array,
+  w: number,
+  h: number,
+  text: string,
+  centerX: number,
+  centerY: number,
+  maxWidth: number,
+  scaleY: number,
+  rgb: [number, number, number]
+): void {
+  const upper = text.trim().toUpperCase().slice(0, 18);
+  if (!upper) return;
+  const charUnits = upper.length * 6 - 1;
+  const scaleX = Math.max(2, Math.min(scaleY, Math.floor(maxWidth / Math.max(1, charUnits))));
+  const totalW = charUnits * scaleX;
+  const startX = Math.round(centerX - totalW * 0.5);
+  const startY = Math.round(centerY - (7 * scaleY) * 0.46);
+
+  const fillRect = (rx: number, ry: number, rw: number, rh: number) => {
+    const x0 = Math.max(0, Math.floor(rx));
+    const x1 = Math.min(w - 1, Math.ceil(rx + rw));
+    const y0 = Math.max(0, Math.floor(ry));
+    const y1 = Math.min(h - 1, Math.ceil(ry + rh));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const i = (y * w + x) * 4;
+        rgba[i] = rgb[0];
+        rgba[i + 1] = rgb[1];
+        rgba[i + 2] = rgb[2];
+        rgba[i + 3] = 255;
+      }
+    }
+  };
+
+  for (let ci = 0; ci < upper.length; ci++) {
+    const ch = upper[ci];
+    const diac = DIACRITIC_MAP[ch];
+    const baseChar = diac ? diac.base : ch;
+    const glyph = SIGN_FONT_5X7[baseChar] ?? SIGN_FONT_5X7[' '];
+    const ox = startX + ci * 6 * scaleX;
+
+    // Draw bold character pixels
+    for (let gy = 0; gy < 7; gy++) {
+      const row = glyph[gy];
+      for (let gx = 0; gx < 5; gx++) {
+        if (row[gx] === '1') {
+          fillRect(ox + gx * scaleX, startY + gy * scaleY, scaleX * 1.12, scaleY * 1.08);
+        }
+      }
+    }
+
+    // Draw authentic Czech diacritics cleanly above the letter!
+    if (diac) {
+      const ay = startY - Math.round(scaleY * 2.1);
+      if (diac.mark === 'acute') {
+        for (let k = 0; k < 3; k++) {
+          fillRect(ox + (2.8 - k * 0.45) * scaleX, ay + k * scaleY * 0.52, scaleX * 0.95, scaleY * 0.65);
+        }
+      } else if (diac.mark === 'caron') {
+        fillRect(ox + 1.0 * scaleX, ay + 0.1 * scaleY, scaleX * 0.95, scaleY * 0.75);
+        fillRect(ox + 2.0 * scaleX, ay + 0.75 * scaleY, scaleX * 1.05, scaleY * 0.80);
+        fillRect(ox + 3.0 * scaleX, ay + 0.1 * scaleY, scaleX * 0.95, scaleY * 0.75);
+      } else if (diac.mark === 'ring') {
+        fillRect(ox + 1.6 * scaleX, ay + 0.0 * scaleY, scaleX * 1.8, scaleY * 0.45);
+        fillRect(ox + 1.6 * scaleX, ay + 1.05 * scaleY, scaleX * 1.8, scaleY * 0.45);
+        fillRect(ox + 1.6 * scaleX, ay + 0.0 * scaleY, scaleX * 0.5, scaleY * 1.5);
+        fillRect(ox + 2.9 * scaleX, ay + 0.0 * scaleY, scaleX * 0.5, scaleY * 1.5);
+      } else if (diac.mark === 'umlaut') {
+        fillRect(ox + 1.1 * scaleX, ay + 0.4 * scaleY, scaleX * 0.85, scaleY * 0.85);
+        fillRect(ox + 3.0 * scaleX, ay + 0.4 * scaleY, scaleX * 0.85, scaleY * 0.85);
+      }
+    }
+  }
+}
+
+/**
+ * Generates an authentic Czech/Central European Village Entry & Exit Sign Atlas (IS 12a / IS 12b, 1024x512 DXT1):
+ *   - 4 rows (up to 4 real OSM village names on the map)
+ *   - Left column (u: 0..0.5): White village entry sign with bold black border + real village name
+ *   - Right column (u: 0.5..1.0): Village exit sign with bold crimson diagonal slash!
+ */
+function generateVillageSignsTexture(villageNames: string[]): RawImage {
+  const w = 1024, h = 512;
+  const rgba = new Uint8Array(w * h * 4);
+  const slotW = 512, slotH = 128;
+
+  const cleanNames: string[] = [];
+  for (const raw of villageNames) {
+    const trimmed = raw.trim();
+    if (trimmed && !cleanNames.some((n) => n.toUpperCase() === trimmed.toUpperCase())) {
+      cleanNames.push(trimmed);
+    }
+    if (cleanNames.length >= 4) break;
+  }
+  while (cleanNames.length < 4) {
+    cleanNames.push(cleanNames[0] ?? 'OBEC');
+  }
+
+  for (let row = 0; row < 4; row++) {
+    const name = cleanNames[row];
+    for (let col = 0; col < 2; col++) {
+      const bx = col * slotW;
+      const by = row * slotH;
+      const isExit = col === 1;
+
+      // White reflective enamel background + crisp black inner border frame (authentic IS 12a/12b!)
+      for (let ly = 0; ly < slotH; ly++) {
+        for (let lx = 0; lx < slotW; lx++) {
+          const i = ((by + ly) * w + (bx + lx)) * 4;
+          const borderOuter = lx < 6 || lx >= slotW - 6 || ly < 6 || ly >= slotH - 6;
+          const blackFrame = !borderOuter && (lx < 15 || lx >= slotW - 15 || ly < 14 || ly >= slotH - 14);
+          const subtleWeather = (hash2d(lx, ly, 910 + row * 7 + col) - 0.5) * 6;
+          if (blackFrame) {
+            rgba[i] = clampByte(24 + subtleWeather);
+            rgba[i + 1] = clampByte(26 + subtleWeather);
+            rgba[i + 2] = clampByte(28 + subtleWeather);
+          } else {
+            rgba[i] = clampByte(226 + subtleWeather);
+            rgba[i + 1] = clampByte(226 + subtleWeather);
+            rgba[i + 2] = clampByte(222 + subtleWeather);
+          }
+          rgba[i + 3] = 255;
+        }
+      }
+
+      drawSignText(rgba, w, h, name, bx + slotW * 0.5, by + slotH * 0.56, slotW - 68, 8, [22, 24, 28]);
+
+      // Bold crimson diagonal exit stripe across IS 12b (bottom-left to top-right!)
+      if (isExit) {
+        for (let ly = 14; ly < slotH - 14; ly++) {
+          for (let lx = 15; lx < slotW - 15; lx++) {
+            const nx = (lx - 15) / (slotW - 30);
+            const ny = (ly - 14) / (slotH - 28);
+            const distToDiag = Math.abs(nx + ny - 1.0);
+            if (distToDiag < 0.085) {
+              const i = ((by + ly) * w + (bx + lx)) * 4;
+              rgba[i] = 198;
+              rgba[i + 1] = 28;
+              rgba[i + 2] = 26;
+              rgba[i + 3] = 255;
+            }
+          }
+        }
+      }
+    }
+  }
+  return { width: w, height: h, rgba };
+}
+
+/**
+ * Generates an authentic 2x2 Czech / Central European Roadside Traffic Sign Atlas (512x512 DXT5 alpha-tested):
+ *   Q0 (TL): P 2 — Hlavní pozemní komunikace (yellow diamond, white & black borders)
+ *   Q1 (TR): P 4 — Dej přednost v jízdě (inverted white triangle with thick red border)
+ *   Q2 (BL): A 1 — Pozor zatáčka (upright white triangle, red border, crisp black curve arrow)
+ *   Q3 (BR): B 20a — Omezení rychlosti 50 (white circle, red ring, bold black "50")
+ */
+function generateRoadSignsTexture(): RawImage {
+  const S = 512, Q = 256;
+  const rgba = new Uint8Array(S * S * 4);
+
+  const setPx = (x: number, y: number, r: number, g: number, b: number, a = 255) => {
+    if (x < 0 || x >= S || y < 0 || y >= S) return;
+    const i = (y * S + x) * 4;
+    rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = a;
+  };
+
+  // Q0: P 2 Priority Road Diamond
+  for (let ly = 0; ly < Q; ly++) {
+    const ny = (ly / Q) * 2 - 1;
+    for (let lx = 0; lx < Q; lx++) {
+      const nx = (lx / Q) * 2 - 1;
+      const manh = Math.abs(nx) + Math.abs(ny);
+      if (manh <= 0.88) {
+        if (manh > 0.82) setPx(lx, ly, 28, 30, 32, 255);
+        else if (manh > 0.62) setPx(lx, ly, 234, 234, 230, 255);
+        else if (manh > 0.57) setPx(lx, ly, 26, 28, 30, 255);
+        else setPx(lx, ly, 236, 186, 24, 255);
+      } else {
+        setPx(lx, ly, 160, 155, 140, 0);
+      }
+    }
+  }
+
+  // Q1: P 4 Give Way (inverted equilateral triangle)
+  for (let ly = 0; ly < Q; ly++) {
+    const v = (ly - 18) / (Q - 36); // 0 top .. 1 bottom tip
+    for (let lx = 0; lx < Q; lx++) {
+      const u = (lx - Q * 0.5) / (Q * 0.44);
+      const halfSpan = Math.max(0, 1 - v);
+      const inside = v >= 0 && v <= 1 && Math.abs(u) <= halfSpan;
+      if (inside) {
+        const edgeDist = Math.min(v, (halfSpan - Math.abs(u)) * 0.86);
+        if (edgeDist < 0.16) setPx(Q + lx, ly, 202, 28, 26, 255);
+        else setPx(Q + lx, ly, 234, 234, 230, 255);
+      } else {
+        setPx(Q + lx, ly, 180, 40, 38, 0);
+      }
+    }
+  }
+
+  // Q2: A 1 Danger Curve Warning (upright triangle + crisp black bend arrow)
+  for (let ly = 0; ly < Q; ly++) {
+    const v = (ly - 18) / (Q - 36); // 0 top tip .. 1 bottom
+    for (let lx = 0; lx < Q; lx++) {
+      const u = (lx - Q * 0.5) / (Q * 0.44);
+      const halfSpan = Math.max(0, v);
+      const inside = v >= 0 && v <= 1 && Math.abs(u) <= halfSpan;
+      if (inside) {
+        const edgeDist = Math.min(1 - v, (halfSpan - Math.abs(u)) * 0.86);
+        if (edgeDist < 0.16) setPx(lx, Q + ly, 202, 28, 26, 255);
+        else {
+          // Crisp curved bend symbol inside triangle
+          const isStem = v > 0.62 && v < 0.82 && Math.abs(u + 0.12) < 0.08;
+          const isBend = v >= 0.40 && v <= 0.64 && Math.abs(u - ((0.64 - v) * 0.95 - 0.12)) < 0.085;
+          const isArrowHead = v >= 0.34 && v <= 0.50 && u >= 0.02 && u <= 0.24 && (v - 0.34) + (0.24 - u) < 0.22;
+          if (isStem || isBend || isArrowHead) setPx(lx, Q + ly, 24, 26, 28, 255);
+          else setPx(lx, Q + ly, 234, 234, 230, 255);
+        }
+      } else {
+        setPx(lx, Q + ly, 180, 40, 38, 0);
+      }
+    }
+  }
+
+  // Q3: B 20a Speed Limit "50" circle
+  for (let ly = 0; ly < Q; ly++) {
+    const ny = (ly / Q) * 2 - 1;
+    for (let lx = 0; lx < Q; lx++) {
+      const nx = (lx / Q) * 2 - 1;
+      const r = Math.hypot(nx, ny);
+      if (r <= 0.88) {
+        if (r > 0.68) setPx(Q + lx, Q + ly, 202, 28, 26, 255);
+        else setPx(Q + lx, Q + ly, 234, 234, 230, 255);
+      } else {
+        setPx(Q + lx, Q + ly, 180, 40, 38, 0);
+      }
+    }
+  }
+  drawSignText(rgba, S, S, '50', Q + Q * 0.5, Q + Q * 0.5, 130, 12, [22, 24, 28]);
+
+  return { width: S, height: S, rgba };
+}
+
 export interface GeneratedTextureSet {
   textures: Map<string, Buffer>;
   previewTextures: Record<string, string>;
@@ -699,13 +1006,15 @@ export interface GeneratedTextureSet {
 
 /**
  * Generates the full WorldLaps-grade texture set combining real CC0 Poly Haven photo textures,
- * biome-calibrated shading, alpha-tested foliage & road edges, and a landuse/slope RGBA terrain mask!
+ * biome-calibrated shading, alpha-tested foliage & road edges, dynamic Czech village name signs,
+ * traffic signs, and a landuse/slope RGBA terrain mask!
  */
 export function generateTrackTextures(
   satellite: SatelliteTexture | null,
   terrainMaskRgba: Uint8Array | null,
   terrainMaskSize: number,
-  biome: BiomeProfile
+  biome: BiomeProfile,
+  villageNames: string[] = []
 ): GeneratedTextureSet {
   const textures = new Map<string, Buffer>();
   const previewTextures: Record<string, string> = {};
@@ -1110,6 +1419,14 @@ export function generateTrackTextures(
     textures.set('gantry_diff.dds', encodeDdsDXT1(rgba, w, h));
     previewTextures['gantry'] = rgbaToJpegDataUrl({ width: w, height: h, rgba }, 256, 80);
   }
+
+  const villageSigns = generateVillageSignsTexture(villageNames);
+  textures.set('village_signs.dds', encodeDdsDXT1(villageSigns.rgba, villageSigns.width, villageSigns.height));
+  previewTextures['village_sign'] = rgbaToJpegDataUrl(villageSigns, 512, 88);
+
+  const roadSigns = generateRoadSignsTexture();
+  textures.set('road_signs.dds', encodeDdsDXT5(roadSigns.rgba, roadSigns.width, roadSigns.height, 110));
+  previewTextures['road_sign'] = rgbaToPngDataUrl(roadSigns, 512);
 
   const horizon = generateHorizonTexture(biome);
   textures.set('horizon.dds', encodeDdsDXT5(horizon.rgba, horizon.width, horizon.height));

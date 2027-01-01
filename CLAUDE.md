@@ -17,7 +17,7 @@ Převádí libovolnou reálnou oblast nebo silniční trasu z mapy na plně hrat
 - **Výstup:** binární `.kn5` (verze 5), `ai/fast_lane.ai`, `data/surfaces.ini`, `data/lighting.ini`, `data/cameras.ini`, `extension/ext_config.ini` (Custom Shaders Patch: GrassFX, RainFX, noční svícení oken, kalibrace materiálů), `ui/ui_track.json` + `.zip` pro Content Manager a **1-Click instalace** přímo do složky Assetto Corsy.
 - **Auto-updater:** `electron-updater` přes GitHub Releases.
 - **Repozitář:** `https://github.com/ohorehled/TarmacStudio`
-- **Aktuální vydaná verze:** **`v0.4.4`**
+- **Aktuální vydaná verze:** **`v0.5.0`**
 
 ---
 
@@ -109,6 +109,11 @@ Převádí libovolnou reálnou oblast nebo silniční trasu z mapy na plně hrat
   - Přesný Liang-Barsky ořez OSM silnic i vodních toků na oblast + 200 m přesah terénu + interpolace chybějících DEM dlaždic/NaN + koncové zábrany `1WALL_ROAD_END` jen na hranici mapy.
   - Graf křižovatek (`RoadJunction`, T/X/Y/kruháky), potlačení krajnic/obrubníků/zábradlí v křižovatce, sdílené zaoblené asfalty a čisté mosty (`bridge=yes`, `layer`, `tunnel=yes`, volný podjezd).
   - Nový automatický validátor geometrie (`server/generator/validator.ts`) v `pipeline.ts` i `kn5SelfTest.ts`.
+- **`v0.5.0`** — České cedule obcí, dopravní značky, chodníky v obci, čisté OSM ploty/zídky a analýza ortofota:
+  - Reálné české cedule s názvy obcí z OSM (`IS 12a / IS 12b` s plnou diakritikou) na vjezdech/výjezdech obcí (`VILLAGE_SIGNS`).
+  - Evropské dopravní značky (`ROAD_SIGNS`: `P 2` hlavní silnice, `P 4` dej přednost, `A 1` zatáčka, `B 20a` `50`) s nočním reflexem v CSP.
+  - Automatické chodníky v obcích (`1KERB_NET`) a čisté OSM zahradní ploty (`GARDEN_FENCES`), zídky (`1WALL_GARDEN`) a živé ploty striktně mimo silnice a křižovatky (`0` zásahů do vozovky).
+  - Analýza HD Ortofota pro reálné barvy střech domů a rozlišení zoraných polí v terénní masce.
 
 ---
 

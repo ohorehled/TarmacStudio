@@ -4,7 +4,7 @@ import { TrackGenerationRequest } from '../../shared/types.js';
 import { OsmMapData } from '../services/osm.js';
 import { ElevationProvider } from '../services/elevation.js';
 import { generateTrackTextures } from '../generator/textures.js';
-import { buildTerrainMultilayerMask, buildTrackGeometry } from '../generator/geometry.js';
+import { buildTerrainMultilayerMask, buildTrackGeometry, extractTrackVillageNames } from '../generator/geometry.js';
 import { validateTrackGeometryIntegrity } from '../generator/validator.js';
 import { validateKn5Buffer, writeKn5Buffer } from '../generator/kn5Writer.js';
 import { packageAssettoCorsaZip } from '../generator/acPackager.js';
@@ -208,6 +208,17 @@ async function runSelfTest() {
           { lat: 49.4041, lon: 17.8949 },
         ],
       },
+      {
+        id: 301,
+        kind: 'wall',
+        points: [
+          { lat: 49.4036, lon: 17.8944 },
+          { lat: 49.4036, lon: 17.8949 },
+        ],
+      },
+    ],
+    places: [
+      { id: 500, lat: 49.4034, lon: 17.8948, name: 'Kateřinice', kind: 'village' },
     ],
     waters: [
       {
@@ -253,11 +264,12 @@ async function runSelfTest() {
 
   const biome = resolveBiomeProfile('auto', req.bounds, 420, 40, req.mode);
   const mask = buildTerrainMultilayerMask(req, osm, mockElevation, 128);
-  const texSet = generateTrackTextures(null, mask, 128, biome);
-  console.log(`Generated ${texSet.textures.size} CC0 PBR DDS textures (${biome.label}).`);
+  const villageNames = extractTrackVillageNames(osm, req);
+  const texSet = generateTrackTextures(null, mask, 128, biome, villageNames);
+  console.log(`Generated ${texSet.textures.size} CC0 PBR DDS textures (${biome.label}, villages: ${villageNames.join(', ')}).`);
 
   const built = buildTrackGeometry(req, osm, mockElevation, texSet.textures, false, biome, 'CC0 PBR', (m) => {
-    if (m.startsWith('[Vegetace]') || m.startsWith('Generuji oříznutou')) console.log('  ', m);
+    if (m.startsWith('[Vegetace]') || m.startsWith('[Detail obce]') || m.startsWith('Generuji oříznutou')) console.log('  ', m);
   });
   const kn5Buf = writeKn5Buffer(built.kn5Scene);
   const report = validateKn5Buffer(kn5Buf);
@@ -276,7 +288,7 @@ async function runSelfTest() {
     if (!report.dummyNames.includes(d)) throw new Error(`Missing required AC dummy: ${d}`);
   }
 
-  // Verify NO roadside barriers/guardrails/posts/chevrons/tufts were generated
+  // Verify NO legacy roadside clutter/guardrails/chevrons/tufts were generated (clean OSM garden fences/walls & signs are validated for 0 road intrusion!)
   const forbiddenMeshPrefixes = [
     '1WALL_BARRIER',
     '1WALL_GUARDRAIL',
@@ -285,7 +297,6 @@ async function runSelfTest() {
     'TURN_CHEVRONS',
     'VERGE_TUFTS',
     'VERGE_STONES',
-    'GARDEN_FENCES',
     'STREET_LAMPS',
   ];
   for (const node of built.kn5Scene.rootNode.children) {
@@ -399,6 +410,14 @@ async function runSelfTest() {
   console.log(
     `Verified village & woodland foliage: ${built.stats.treeCount} trees + undergrowth (${villageTreeVerts} trunk/bush verts inside residential village), 0 building-clipping verts, 0 low road-intruding verts!`
   );
+
+  // Verify v0.5.0 village realism: real Czech village name signs, traffic signs, village sidewalks & clean OSM garden fences/walls!
+  for (const reqDetailNode of ['VILLAGE_SIGNS', 'ROAD_SIGNS', '1KERB_NET', 'GARDEN_FENCES', '1WALL_GARDEN']) {
+    if (!nodeNames.some((n) => n.startsWith(reqDetailNode))) {
+      throw new Error(`Expected v0.5.0 village realism node '${reqDetailNode}' to be generated!`);
+    }
+  }
+  console.log('Verified v0.5.0 village realism: Czech village signs (IS 12a/12b), road traffic signs (P2/P4/A1/50), village sidewalks & clean OSM garden fences/walls (0 road intrusions)!');
 
   // Verify 100% outward right-handed AC KN5 winding on EVERY single-sided solid mesh
   // (guarantees zero backface-culled walls/roofs/trunks AND 100% solid 1WALL_* crash physics!)
