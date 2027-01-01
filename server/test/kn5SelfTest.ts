@@ -5,6 +5,7 @@ import { OsmMapData } from '../services/osm.js';
 import { ElevationProvider } from '../services/elevation.js';
 import { generateTrackTextures } from '../generator/textures.js';
 import { buildTerrainMultilayerMask, buildTrackGeometry } from '../generator/geometry.js';
+import { validateTrackGeometryIntegrity } from '../generator/validator.js';
 import { validateKn5Buffer, writeKn5Buffer } from '../generator/kn5Writer.js';
 import { packageAssettoCorsaZip } from '../generator/acPackager.js';
 import { resolveBiomeProfile } from '../generator/biomes.js';
@@ -62,6 +63,21 @@ async function runSelfTest() {
         points: [
           { lat: 49.403, lon: 17.893 },
           { lat: 49.4025, lon: 17.897 },
+          // Deliberate out-of-bounds extension (east > 17.900) -> MUST be clipped inside terrain in BOTH Rally & Freeroam!
+          { lat: 49.4022, lon: 17.912 },
+        ],
+      },
+      {
+        id: 4,
+        highway: 'residential',
+        widthMeters: 4.6,
+        surface: 'asphalt',
+        oneway: false,
+        isBridge: false,
+        hasSidewalk: true,
+        points: [
+          { lat: 49.4025, lon: 17.897 },
+          { lat: 49.4040, lon: 17.8965 },
         ],
       },
       {
@@ -172,6 +188,16 @@ async function runSelfTest() {
           { lat: 49.4021, lon: 17.8925 },
         ],
       },
+      {
+        id: 251,
+        kind: 'residential',
+        polygon: [
+          { lat: 49.4022, lon: 17.8934 },
+          { lat: 49.4022, lon: 17.8964 },
+          { lat: 49.4046, lon: 17.8964 },
+          { lat: 49.4046, lon: 17.8934 },
+        ],
+      },
     ],
     barriers: [
       {
@@ -230,9 +256,16 @@ async function runSelfTest() {
   const texSet = generateTrackTextures(null, mask, 128, biome);
   console.log(`Generated ${texSet.textures.size} CC0 PBR DDS textures (${biome.label}).`);
 
-  const built = buildTrackGeometry(req, osm, mockElevation, texSet.textures, false, biome, 'CC0 PBR');
+  const built = buildTrackGeometry(req, osm, mockElevation, texSet.textures, false, biome, 'CC0 PBR', (m) => {
+    if (m.startsWith('[Vegetace]') || m.startsWith('Generuji oříznutou')) console.log('  ', m);
+  });
   const kn5Buf = writeKn5Buffer(built.kn5Scene);
   const report = validateKn5Buffer(kn5Buf);
+  const rallyGeomVal = validateTrackGeometryIntegrity(built);
+  console.log('Rally Automated Geometry Validation:', JSON.stringify({ ...rallyGeomVal, issues: rallyGeomVal.issues.slice(0, 5) }));
+  if (!rallyGeomVal.ok) {
+    throw new Error(`Rally geometry validation failed: ${JSON.stringify(rallyGeomVal.issues.slice(0, 5))}`);
+  }
 
   console.log('KN5 v3.0 Validation Report:', JSON.stringify(report, null, 2));
   if (!report.valid) {
@@ -342,53 +375,29 @@ async function runSelfTest() {
     `Verified v0.4.1 architecture: ${built.stats.buildingCount} houses (from 4 OSM footprints incl. 45m row split), 3D plinths, recessed windows, frames/sills, street doors, gutters & chimneys!`
   );
 
-  // Verify v0.4.3 foliage: 5-species crossed planes, silver birch bark, forest undergrowth & ZERO building/road overlap!
+  // Verify v0.4.3+ foliage: 5-species crossed planes, silver birch bark, residential village greenery, forest undergrowth & ZERO building/low-road overlap!
   for (const reqTreeNode of ['1WALL_TRUNKS', 'TREES_DECID', 'TREES_PINE', 'TREES_BUSH']) {
     if (!nodeNames.some((n) => n.startsWith(reqTreeNode))) {
-      throw new Error(`Expected v0.4.3 foliage mesh node '${reqTreeNode}' to be generated!`);
+      throw new Error(`Expected foliage mesh node '${reqTreeNode}' to be generated!`);
     }
   }
   const proj = LocalProjection.fromBounds(req.bounds);
-  const bldgPolysLocal = osm.buildings.map((b) => b.footprint.map((p) => proj.toLocal(p.lat, p.lon)));
-  const foliagePrefixes = ['1WALL_TRUNKS', '1WALL_TRUNKS_BIRCH', 'TREES_DECID', 'TREES_DECID_DARK', 'TREES_PINE', 'TREES_BUSH'];
-  let bldgOverlapVerts = 0;
-  let roadOverlapVerts = 0;
+  const resPolyLocal = osm.landuses.find((l) => l.kind === 'residential')!.polygon.map((p) => proj.toLocal(p.lat, p.lon));
+  let villageTreeVerts = 0;
   for (const node of built.kn5Scene.rootNode.children) {
-    if (!node.mesh) continue;
-    if (!foliagePrefixes.some((p) => node.name.startsWith(p))) continue;
+    if (!node.mesh || (!node.name.startsWith('1WALL_TRUNKS') && !node.name.startsWith('TREES_BUSH'))) continue;
     const pos = node.mesh.positions;
     for (let i = 0; i < pos.length; i += 3) {
-      const vx = pos[i], vz = pos[i + 2];
-      for (const poly of bldgPolysLocal) {
-        if (pointInPolygon(vx, vz, poly)) {
-          bldgOverlapVerts++;
-          break;
-        }
-      }
-      for (const rd of built.roads2D) {
-        const hw = rd.width * 0.5;
-        for (let s = 0; s < rd.points.length - 1; s++) {
-          const a = rd.points[s], b = rd.points[s + 1];
-          const dx = b.x - a.x, dz = b.z - a.z;
-          const l2 = dx * dx + dz * dz;
-          const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((vx - a.x) * dx + (vz - a.z) * dz) / l2)) : 0;
-          const dist = Math.hypot(vx - (a.x + dx * t), vz - (a.z + dz * t));
-          if (dist < hw + 0.5) {
-            roadOverlapVerts++;
-            break;
-          }
-        }
+      if (pointInPolygon(pos[i], pos[i + 2], resPolyLocal)) {
+        villageTreeVerts++;
       }
     }
   }
-  if (bldgOverlapVerts > 0) {
-    throw new Error(`Tree/crown vertices overlapped a building footprint (${bldgOverlapVerts} verts)!`);
-  }
-  if (roadOverlapVerts > 0) {
-    throw new Error(`Tree/crown vertices intruded into road driving clearance (${roadOverlapVerts} verts)!`);
+  if (villageTreeVerts === 0) {
+    throw new Error('Expected greenery (trees/bushes) inside landuse=residential village zone, found 0!');
   }
   console.log(
-    `Verified v0.4.3 foliage: ${built.stats.treeCount} 5-species crossed-plane trees + forest undergrowth, 0 building-clipping verts, 0 road-intruding verts!`
+    `Verified village & woodland foliage: ${built.stats.treeCount} trees + undergrowth (${villageTreeVerts} trunk/bush verts inside residential village), 0 building-clipping verts, 0 low road-intruding verts!`
   );
 
   // Verify 100% outward right-handed AC KN5 winding on EVERY single-sided solid mesh
@@ -459,7 +468,7 @@ async function runSelfTest() {
   }
   console.log(`Circuit mode verified: ${circuitReport.totalTriangles} tris, ${circuitReport.dummyNames.length} dummies.`);
 
-  // Test Free Roam mode (open area + custom spawn snapped to road)
+  // Test Free Roam mode (open area + custom spawn snapped to road + clipped out-of-bounds roads + unified density!)
   const freeroamReq: TrackGenerationRequest = {
     ...req,
     name: 'Test Free Roam',
@@ -467,14 +476,29 @@ async function runSelfTest() {
     route: undefined,
     spawnPoint: { lat: 49.4035, lon: 17.8935 },
   };
-  const builtFree = buildTrackGeometry(freeroamReq, osm, mockElevation, texSet.textures, false, biome, 'CC0 PBR');
+  const builtFree = buildTrackGeometry(freeroamReq, osm, mockElevation, texSet.textures, false, biome, 'CC0 PBR', (m) => {
+    if (m.startsWith('[Vegetace]')) console.log('  [Freeroam]', m);
+  });
   const freeKn5 = writeKn5Buffer(builtFree.kn5Scene);
   const freeReport = validateKn5Buffer(freeKn5);
   if (!freeReport.valid) throw new Error(`Free Roam KN5 failed: ${freeReport.errors.join(', ')}`);
   for (const d of ['AC_START_0', 'AC_PIT_0', 'AC_HOTLAP_START_0', 'AC_TIME_0_L', 'AC_TIME_1_L']) {
     if (!freeReport.dummyNames.includes(d)) throw new Error(`Free Roam missing dummy: ${d}`);
   }
-  console.log(`Free Roam mode verified: ${freeReport.totalTriangles} tris, ${freeReport.dummyNames.length} dummies.`);
+  const freeGeomVal = validateTrackGeometryIntegrity(builtFree);
+  console.log('Freeroam Automated Geometry Validation:', JSON.stringify({ ...freeGeomVal, issues: freeGeomVal.issues.slice(0, 5) }));
+  if (!freeGeomVal.ok) {
+    throw new Error(`Freeroam geometry validation failed: ${JSON.stringify(freeGeomVal.issues.slice(0, 5))}`);
+  }
+  // Verify Free Roam has unified rich tree density comparable to Rally (never barren!)
+  if (builtFree.stats.treeCount < Math.floor(built.stats.treeCount * 0.65)) {
+    throw new Error(`Free Roam tree density too low vs Rally (${builtFree.stats.treeCount} vs ${built.stats.treeCount})!`);
+  }
+  console.log(
+    `Rally vs Freeroam Summary:\n` +
+    `  Rally    : roads=${built.stats.roadCount}, buildings=${built.stats.buildingCount}, trees=${built.stats.treeCount}, tris=${report.totalTriangles}, KN5=${(kn5Buf.length / 1024 / 1024).toFixed(2)} MB, maxVerts=${rallyGeomVal.maxVertsInMesh}\n` +
+    `  Freeroam : roads=${builtFree.stats.roadCount}, buildings=${builtFree.stats.buildingCount}, trees=${builtFree.stats.treeCount}, tris=${freeReport.totalTriangles}, KN5=${(freeKn5.length / 1024 / 1024).toFixed(2)} MB, maxVerts=${freeGeomVal.maxVertsInMesh}`
+  );
 
   console.log('ALL v3.0 SELF-TESTS PASSED (Rally + Circuit + Free Roam)!');
 }

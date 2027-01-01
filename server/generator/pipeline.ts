@@ -12,6 +12,7 @@ import { ElevationProvider } from '../services/elevation.js';
 import { fetchSatelliteTexture, SatelliteTexture } from '../services/satellite.js';
 import { generateTrackTextures } from './textures.js';
 import { buildTerrainMultilayerMask, buildTrackGeometry } from './geometry.js';
+import { validateTrackGeometryIntegrity } from './validator.js';
 import { validateKn5Buffer, writeKn5Buffer } from './kn5Writer.js';
 import { packageAssettoCorsaZip } from './acPackager.js';
 import { resolveBiomeProfile } from './biomes.js';
@@ -134,6 +135,16 @@ export function startTrackGenerationJob(req: TrackGenerationRequest): Generation
         satellite?.sourceLabel ?? 'CC0 PBR Terén',
         pushLog
       );
+
+      const geomReport = validateTrackGeometryIntegrity(built);
+      pushLog(
+        `[Validace geometrie] ${geomReport.ok ? 'OK' : 'UPOZORNĚNÍ'}: chybějící terén=${geomReport.missingTerrainCount}, mezery pod silnicí=${geomReport.roadGapCount}, zásahy do vozovky=${geomReport.roadIntrusionCount}, přesahy do domů=${geomReport.buildingOverlapCount}, skoky >5cm=${geomReport.heightJumpCount}, maxVerts=${geomReport.maxVertsInMesh}/65535.`
+      );
+      if (!geomReport.ok) {
+        for (const iss of geomReport.issues.slice(0, 6)) {
+          pushLog(`  -> [${iss.kind}] (${iss.x}, ${iss.z}): ${iss.detail}`);
+        }
+      }
 
       setStage(78, 'Kompiluji binární Assetto Corsa .kn5 soubor...');
       const kn5Buffer = writeKn5Buffer(built.kn5Scene);

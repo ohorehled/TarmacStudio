@@ -18,6 +18,7 @@ const OVERPASS_ENDPOINTS = [
 export interface OsmRoad {
   id: number;
   points: LatLng[];
+  nodeIds?: number[];
   highway: string;
   name?: string;
   lanes?: number;
@@ -25,6 +26,8 @@ export interface OsmRoad {
   surface: 'asphalt' | 'gravel' | 'cobblestone' | 'dirt';
   oneway: boolean;
   isBridge: boolean;
+  isTunnel?: boolean;
+  isRoundabout?: boolean;
   layer?: number;
   hasSidewalk: boolean;
 }
@@ -93,6 +96,7 @@ interface OverpassElement {
   id: number;
   lat?: number;
   lon?: number;
+  nodes?: number[];
   geometry?: { lat: number; lon: number }[];
   tags?: Record<string, string>;
 }
@@ -382,19 +386,26 @@ export async function fetchOsmData(
       const hasSidewalk =
         sidewalkTag === 'both' || sidewalkTag === 'left' || sidewalkTag === 'right' || sidewalkTag === 'yes';
       const bridgeTag = (tags.bridge || '').toLowerCase();
-      const isBridge = (bridgeTag.length > 0 && bridgeTag !== 'no') || tags.man_made === 'bridge';
+      const tunnelTag = (tags.tunnel || '').toLowerCase();
+      const junctionTag = (tags.junction || '').toLowerCase();
+      const isTunnel = tunnelTag.length > 0 && tunnelTag !== 'no';
+      const isBridge = !isTunnel && ((bridgeTag.length > 0 && bridgeTag !== 'no') || tags.man_made === 'bridge');
+      const isRoundabout = junctionTag === 'roundabout' || junctionTag === 'circular';
       const parsedLayer = tags.layer ? parseInt(tags.layer, 10) : 0;
 
       roads.push({
         id: el.id,
         points: geom,
+        nodeIds: el.nodes && el.nodes.length === geom.length ? el.nodes : undefined,
         highway: hw,
         name: tags.name,
         lanes: tags.lanes ? parseInt(tags.lanes, 10) : undefined,
         widthMeters: parseWidth(tags, hw),
         surface: parseSurface(tags, hw),
-        oneway: tags.oneway === 'yes' || tags.oneway === '1',
+        oneway: tags.oneway === 'yes' || tags.oneway === '1' || isRoundabout,
         isBridge,
+        isTunnel,
+        isRoundabout,
         layer: Number.isNaN(parsedLayer) ? 0 : parsedLayer,
         hasSidewalk,
       });

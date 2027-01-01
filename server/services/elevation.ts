@@ -209,16 +209,26 @@ export class ElevationProvider {
       }
     }
 
+    // Pad DEM tile bounds by ~260m so the 200m terrain safety margin has real elevation tiles!
+    const demPadLat = 0.0025;
+    const demPadLon = 0.0038;
+    const paddedBounds: BoundingBox = {
+      south: bounds.south - demPadLat,
+      north: bounds.north + demPadLat,
+      west: bounds.west - demPadLon,
+      east: bounds.east + demPadLon,
+    };
+
     let zoom = 13;
-    let tl = latLonToTileFloat(bounds.north, bounds.west, zoom);
-    let br = latLonToTileFloat(bounds.south, bounds.east, zoom);
+    let tl = latLonToTileFloat(paddedBounds.north, paddedBounds.west, zoom);
+    let br = latLonToTileFloat(paddedBounds.south, paddedBounds.east, zoom);
     const countX = Math.floor(br.tx) - Math.floor(tl.tx) + 1;
     const countY = Math.floor(br.ty) - Math.floor(tl.ty) + 1;
 
-    if (countX * countY > 16) {
+    if (countX * countY > 20) {
       zoom = 12;
-      tl = latLonToTileFloat(bounds.north, bounds.west, zoom);
-      br = latLonToTileFloat(bounds.south, bounds.east, zoom);
+      tl = latLonToTileFloat(paddedBounds.north, paddedBounds.west, zoom);
+      br = latLonToTileFloat(paddedBounds.south, paddedBounds.east, zoom);
     }
 
     const minTx = Math.floor(tl.tx);
@@ -228,7 +238,7 @@ export class ElevationProvider {
 
     const provider = new ElevationProvider(zoom, minTx, maxTx, minTy, maxTy);
     const totalTiles = (maxTx - minTx + 1) * (maxTy - minTy + 1);
-    onLog?.(`Stahuji výškopisné DEM dlaždice (zoom ${zoom}, ${totalTiles} ks)...`);
+    onLog?.(`Stahuji výškopisné DEM dlaždice (zoom ${zoom}, ${totalTiles} ks vč. 200m přesahu)...`);
 
     const tasks: Array<Promise<void>> = [];
     for (let tx = minTx; tx <= maxTx; tx++) {
@@ -237,6 +247,10 @@ export class ElevationProvider {
       }
     }
     await Promise.all(tasks);
+    const interpolatedTiles = provider.fillMissingTiles();
+    if (interpolatedTiles > 0) {
+      onLog?.(`Interpolováno ${interpolatedTiles} chybějících DEM dlaždic ze sousedních výšek (bez výškových děr).`);
+    }
 
     const centerLat = (bounds.south + bounds.north) * 0.5;
     const centerLon = (bounds.west + bounds.east) * 0.5;
@@ -249,8 +263,9 @@ export class ElevationProvider {
     bounds: BoundingBox,
     onLog?: (msg: string) => void
   ): Promise<LidarGrid | null> {
-    const padLat = (bounds.north - bounds.south) * 0.08 + 0.0006;
-    const padLon = (bounds.east - bounds.west) * 0.08 + 0.0009;
+    // Ensure at least ~240m padding around bounds so the 200m terrain margin is 100% covered by real DMR 5G LiDAR!
+    const padLat = Math.max(0.0024, (bounds.north - bounds.south) * 0.12 + 0.0006);
+    const padLon = Math.max(0.0036, (bounds.east - bounds.west) * 0.12 + 0.0009);
     const padded: BoundingBox = {
       south: bounds.south - padLat,
       north: bounds.north + padLat,
@@ -320,9 +335,39 @@ export class ElevationProvider {
     }
     if (validCount < parsed.data.length * 0.5) return null;
     const meanElev = validSum / validCount;
+    // Smooth iterative neighbor hole-filling for any NaN / out-of-range LiDAR pixels (no flat cliff artifacts!)
+    const validMask = new Uint8Array(parsed.data.length);
     for (let i = 0; i < parsed.data.length; i++) {
       const v = parsed.data[i];
-      if (!Number.isFinite(v) || v <= 5 || v >= 2500) parsed.data[i] = meanElev;
+      if (Number.isFinite(v) && v > 5 && v < 2500) validMask[i] = 1;
+    }
+    if (validCount < parsed.data.length) {
+      const w = parsed.width, h = parsed.height;
+      const nextMask = new Uint8Array(validMask);
+      for (let pass = 0; pass < 16; pass++) {
+        let filledAny = false;
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const idx = y * w + x;
+            if (validMask[idx]) continue;
+            let s = 0, c = 0;
+            if (x > 0 && validMask[idx - 1]) { s += parsed.data[idx - 1]; c++; }
+            if (x + 1 < w && validMask[idx + 1]) { s += parsed.data[idx + 1]; c++; }
+            if (y > 0 && validMask[idx - w]) { s += parsed.data[idx - w]; c++; }
+            if (y + 1 < h && validMask[idx + w]) { s += parsed.data[idx + w]; c++; }
+            if (c > 0) {
+              parsed.data[idx] = s / c;
+              nextMask[idx] = 1;
+              filledAny = true;
+            }
+          }
+        }
+        validMask.set(nextMask);
+        if (!filledAny) break;
+      }
+      for (let i = 0; i < parsed.data.length; i++) {
+        if (!validMask[i]) parsed.data[i] = meanElev;
+      }
     }
 
     // ALWAYS trust the GeoTIFF's own embedded ModelTiepointTag & ModelPixelScaleTag!
@@ -351,19 +396,24 @@ export class ElevationProvider {
       buf = await fs.readFile(cachePath);
     } catch {
       const url = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${this.zoom}/${tx}/${ty}.png`;
-      try {
-        const res = await fetch(url);
-        if (res.ok) {
-          buf = Buffer.from(await res.arrayBuffer());
-          await fs.writeFile(cachePath, buf).catch(() => {});
+      for (let attempt = 0; attempt < 2 && !buf; attempt++) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15_000);
+          const res = await fetch(url, { signal: controller.signal });
+          clearTimeout(timer);
+          if (res.ok) {
+            buf = Buffer.from(await res.arrayBuffer());
+            await fs.writeFile(cachePath, buf).catch(() => {});
+          }
+        } catch {
+          // retry once on transient failure
         }
-      } catch {
-        // fallback
       }
     }
 
     if (!buf) {
-      this.tiles.set(key, { width: 256, height: 256, elevations: new Float32Array(256 * 256) });
+      // Leave missing so fillMissingTiles() interpolates smoothly from neighboring tiles (never 0m sea-level cliff!)
       return;
     }
 
@@ -376,8 +426,57 @@ export class ElevationProvider {
       }
       this.tiles.set(key, { width, height, elevations });
     } catch {
-      this.tiles.set(key, { width: 256, height: 256, elevations: new Float32Array(256 * 256) });
+      // Leave missing for neighbor interpolation
     }
+  }
+
+  /**
+   * Fills any DEM tile that failed to download by interpolating from nearest loaded neighbor tile edges
+   * (prevents massive sea-level cliffs/holes in terrain!).
+   */
+  private fillMissingTiles(): number {
+    let filledCount = 0;
+    const missing: Array<{ tx: number; ty: number }> = [];
+    for (let tx = this.minTx; tx <= this.maxTx; tx++) {
+      for (let ty = this.minTy; ty <= this.maxTy; ty++) {
+        if (!this.tiles.has(`${this.zoom}_${tx}_${ty}`)) missing.push({ tx, ty });
+      }
+    }
+    if (missing.length === 0) return 0;
+
+    // Fallback global mean from loaded tiles
+    let globalSum = 0, globalCnt = 0;
+    for (const tile of this.tiles.values()) {
+      for (let i = 0; i < tile.elevations.length; i += 64) {
+        globalSum += tile.elevations[i];
+        globalCnt++;
+      }
+    }
+    const fallbackVal = globalCnt > 0 ? globalSum / globalCnt : 0;
+
+    for (const { tx, ty } of missing) {
+      const left = this.tiles.get(`${this.zoom}_${tx - 1}_${ty}`);
+      const right = this.tiles.get(`${this.zoom}_${tx + 1}_${ty}`);
+      const up = this.tiles.get(`${this.zoom}_${tx}_${ty - 1}`);
+      const down = this.tiles.get(`${this.zoom}_${tx}_${ty + 1}`);
+      const w = 256, h = 256;
+      const elevations = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) {
+        const fy = y / (h - 1);
+        for (let x = 0; x < w; x++) {
+          const fx = x / (w - 1);
+          let sum = 0, wSum = 0;
+          if (left) { const wt = 1 - fx + 0.05; sum += left.elevations[y * left.width + (left.width - 1)] * wt; wSum += wt; }
+          if (right) { const wt = fx + 0.05; sum += right.elevations[y * right.width] * wt; wSum += wt; }
+          if (up) { const wt = 1 - fy + 0.05; sum += up.elevations[(up.height - 1) * up.width + x] * wt; wSum += wt; }
+          if (down) { const wt = fy + 0.05; sum += down.elevations[x] * wt; wSum += wt; }
+          elevations[y * w + x] = wSum > 0 ? sum / wSum : fallbackVal;
+        }
+      }
+      this.tiles.set(`${this.zoom}_${tx}_${ty}`, { width: w, height: h, elevations });
+      filledCount++;
+    }
+    return filledCount;
   }
 
   private sampleTilePixel(tx: number, ty: number, px: number, py: number): number {
