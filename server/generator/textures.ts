@@ -523,12 +523,23 @@ function generateAsphaltDetailVariants(
 }
 
 /**
- * Generates crisp 512x512 ragged crumbled asphalt edge strip with feathered dust transition (asphalt_edge.dds, DXT5).
- * u=0 is inner asphalt anchored flush to the road, u=1 is outer grass edge; 100% seamless along v!
+ * Generates crisp 512x512 dark weathered tarmac crumbled edge strip (asphalt_edge.dds, DXT5).
+ * Calibrated strictly to dark weathered tarmac (RGB [52..76]) crumbling organically into dark dusty
+ * earth/pebbles with ragged alpha decay (255 -> 0) so it matches world-space multilayer asphalt seamlessly
+ * with ZERO bright white/grey curb-strip artifacts!
  */
 function generateAsphaltEdgeTexture(asphaltBase: RawImage, size = 512): RawImage {
   const src = resizeRgba(asphaltBase, size, size);
-  const rgba = new Uint8Array(size * size * 4);
+  // Compute source mean luminance so we preserve authentic CC0 aggregate contrast while anchoring to dark tarmac [52..76]
+  let lumSum = 0;
+  const pxCount = size * size;
+  for (let i = 0; i < pxCount; i++) {
+    const o = i * 4;
+    lumSum += (src.rgba[o] + src.rgba[o + 1] + src.rgba[o + 2]) / 3;
+  }
+  const srcMean = lumSum / Math.max(1, pxCount);
+
+  const rgba = new Uint8Array(pxCount * 4);
   for (let y = 0; y < size; y++) {
     const v = y / size;
     // Macro erosion scallops & medium crumbled tarmac chunks along the road edge (seamless in v)
@@ -539,43 +550,323 @@ function generateAsphaltEdgeTexture(asphaltBase: RawImage, size = 512): RawImage
       const teeth = fbmTileable(u, v, 40, 3, 333);
       const grit = hash2d(x, y, 334);
 
-      const edgeU = 0.20 + macro * 0.24 + chunks * 0.28 + (teeth - 0.5) * 0.14 + (grit - 0.5) * 0.05;
+      const edgeU = 0.16 + macro * 0.24 + chunks * 0.28 + (teeth - 0.5) * 0.14 + (grit - 0.5) * 0.05;
       const distPastEdge = u - edgeU;
 
-      // Crisp crumbled fracture rim (solid inner asphalt -> narrow anti-aliased fracture -> feathered dust skirt)
-      let alphaF = 1.0 - smoothstep(-0.025, 0.035, distPastEdge);
-      // Subtle feathered dust skirt extending softly past the fractured asphalt edge
-      const dustSkirt = (1.0 - smoothstep(0.01, 0.15, distPastEdge)) * (0.28 + teeth * 0.22);
-      alphaF = Math.max(alphaF, dustSkirt * 0.65);
+      // Crisp crumbled fracture rim (solid inner dark tarmac -> ragged organic decay -> dark dusty earth)
+      let alphaF = 1.0 - smoothstep(-0.025, 0.038, distPastEdge);
+      // Subtle feathered dark earth/pebble dust skirt extending softly past the fractured asphalt edge
+      const dustSkirt = (1.0 - smoothstep(0.01, 0.14, distPastEdge)) * (0.26 + teeth * 0.20);
+      alphaF = Math.max(alphaF, dustSkirt * 0.55);
 
-      // Tiny detached crumbled asphalt / gravel pebbles scattered just outside the broken rim
-      if (distPastEdge > 0.015 && distPastEdge < 0.12) {
+      // Tiny detached crumbled dark asphalt / gravel pebbles scattered just outside the broken rim
+      if (distPastEdge > 0.015 && distPastEdge < 0.11) {
         const pebble = fbmTileable(u, v, 64, 2, 335) * 0.72 + grit * 0.28;
-        if (pebble > 0.74) {
-          alphaF = Math.max(alphaF, smoothstep(0.74, 0.84, pebble) * 0.92);
+        if (pebble > 0.75) {
+          alphaF = Math.max(alphaF, smoothstep(0.75, 0.85, pebble) * 0.88);
         }
       }
-      // Guarantee clean inner lock and clean outer fade
-      if (u < 0.08) alphaF = 1.0;
-      if (u > 0.93) alphaF *= 1.0 - smoothstep(0.93, 0.99, u);
+      // Guarantee clean inner lock and clean outer fade to 0
+      if (u < 0.06) alphaF = 1.0;
+      if (u > 0.90) alphaF *= 1.0 - smoothstep(0.90, 0.98, u);
 
       const i = (y * size + x) * 4;
-      // Subtle darkened fracture lip right along the broken asphalt rim + warm dusty gravel outside
-      const fractureRim = Math.exp(-Math.pow((distPastEdge + 0.015) / 0.035, 2)) * 0.16;
-      const dustMix = smoothstep(0.08, 0.72, u) * 0.55 + smoothstep(-0.01, 0.09, distPastEdge) * 0.35;
-      const d = Math.min(0.82, dustMix);
-      const pebbleVar = (grit - 0.5) * 14 * d;
-      const baseR = src.rgba[i] * (1 - fractureRim);
-      const baseG = src.rgba[i + 1] * (1 - fractureRim);
-      const baseB = src.rgba[i + 2] * (1 - fractureRim);
+      const sr = src.rgba[i], sg = src.rgba[i + 1], sb = src.rgba[i + 2];
+      const sLum = (sr + sg + sb) / 3;
+      const microTone = (sLum - srcMean) * 0.30 + (grit - 0.5) * 7.0;
+      // Dark weathered tarmac core anchored tightly inside RGB [52..76]
+      const tarmacLum = Math.max(52, Math.min(76, 63 + microTone));
+      const fractureDark = Math.exp(-Math.pow((distPastEdge + 0.012) / 0.032, 2)) * 8.0;
+      const tarmacR = Math.max(46, Math.min(76, tarmacLum + (sr - sLum) * 0.35 - fractureDark));
+      const tarmacG = Math.max(46, Math.min(76, tarmacLum + (sg - sLum) * 0.35 - fractureDark));
+      const tarmacB = Math.max(45, Math.min(75, tarmacLum + (sb - sLum) * 0.35 - fractureDark));
 
-      rgba[i] = clampByte(baseR * (1 - d) + 112 * d + pebbleVar);
-      rgba[i + 1] = clampByte(baseG * (1 - d) + 105 * d + pebbleVar * 0.95);
-      rgba[i + 2] = clampByte(baseB * (1 - d) + 92 * d + pebbleVar * 0.90);
+      // Dark dusty earth / roadside grit pebbles (RGB ~[52..66], warm earthy — NEVER bright grey!)
+      const earthMix = Math.min(0.85, smoothstep(0.10, 0.70, u) * 0.45 + smoothstep(-0.01, 0.09, distPastEdge) * 0.48);
+      const earthGrain = (grit - 0.5) * 10 + (teeth - 0.5) * 8;
+      const earthR = Math.max(48, Math.min(70, 60 + earthGrain));
+      const earthG = Math.max(46, Math.min(66, 56 + earthGrain * 0.95));
+      const earthB = Math.max(40, Math.min(58, 49 + earthGrain * 0.88));
+
+      rgba[i] = clampByte(tarmacR * (1 - earthMix) + earthR * earthMix);
+      rgba[i + 1] = clampByte(tarmacG * (1 - earthMix) + earthG * earthMix);
+      rgba[i + 2] = clampByte(tarmacB * (1 - earthMix) + earthB * earthMix);
       rgba[i + 3] = clampByte(alphaF * 255);
     }
   }
   return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates subtle dark rubbered dual wheel-track roadwear decal (roadwear_tracks.dds, 512x512 DXT5).
+ * Centered at u ≈ 0.25 and u ≈ 0.75 (RGB [24..38], alpha [0..115]) with organic longitudinal wear breakup
+ * and asphalt-aggregate speckling — subtle & photorealistic, seamless along v!
+ */
+function generateRoadwearTracksTexture(size = 512): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    // Gentle organic longitudinal wander (±1.4% road width) so tire tracks never look ruler-straight
+    const meanderL = (fbmTileable(0.25, v, 3, 2, 851) - 0.5) * 0.028;
+    const meanderR = (fbmTileable(0.75, v, 3, 2, 852) - 0.5) * 0.028;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const dL = (u - (0.25 + meanderL)) / 0.088;
+      const dR = (u - (0.75 + meanderR)) / 0.088;
+      const trackL = Math.exp(-dL * dL);
+      const trackR = Math.exp(-dR * dR);
+      const dualBand = Math.max(trackL, trackR);
+
+      // Organic longitudinal wear breakup + subtle tire tread micro-striations + aggregate stone grain
+      const longBreakup = 0.56 + 0.44 * fbmTileable(u, v, 4, 3, 862);
+      const treadStreak = 0.76 + 0.24 * fbmTileable(u * 4, v, 16, 3, 861);
+      const stoneSpeck = 0.80 + 0.20 * hash2d(x, y, 863);
+      const edgeFade = smoothstep(0.04, 0.14, u) * (1.0 - smoothstep(0.86, 0.96, u));
+
+      const alphaNorm = Math.min(1, dualBand * longBreakup * treadStreak * stoneSpeck * edgeFade);
+      const alphaByte = Math.min(115, clampByte(alphaNorm * 115));
+
+      const tone = 24 + (0.45 + 0.55 * fbmTileable(u, v, 18, 2, 864)) * 11 + (hash2d(x, y, 865) - 0.5) * 4;
+      const idx = (y * size + x) * 4;
+      rgba[idx] = Math.max(24, Math.min(38, clampByte(tone)));
+      rgba[idx + 1] = Math.max(24, Math.min(38, clampByte(tone)));
+      rgba[idx + 2] = Math.max(24, Math.min(38, clampByte(tone + 1)));
+      rgba[idx + 3] = alphaByte;
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates subtle dark braking / corner-entry rubber skidmark decal (roadwear_skid.dds, 512x512 DXT5).
+ * Features feathered entry/exit fade along v, realistic dual-tire lockup streaks with subtle secondary
+ * trail-braking lines, RGB [18..30], alpha [0..135]!
+ */
+function generateRoadwearSkidTexture(size = 512): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const v = y / size; // 0 = braking initiation, 1 = corner entry / brake release
+    // Smooth feathered entry & exit fade so skid decals never have harsh start/end cuts
+    const fadeV = smoothstep(0.0, 0.24, v) * (1.0 - smoothstep(0.72, 1.0, v));
+    // Slight arc drift into corner entry
+    const drift = (v - 0.5) * 0.045;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      // Primary locked/scrubbing left & right wheel tracks + fainter offset secondary line
+      const pL = Math.exp(-Math.pow((u - (0.26 + drift)) / 0.042, 2));
+      const pR = Math.exp(-Math.pow((u - (0.74 + drift)) / 0.042, 2));
+      const sL = Math.exp(-Math.pow((u - (0.34 + drift * 0.8)) / 0.036, 2)) * 0.52;
+      const sR = Math.exp(-Math.pow((u - (0.66 + drift * 0.8)) / 0.036, 2)) * 0.52;
+      const streaks = Math.min(1.0, Math.max(pL, pR, sL, sR));
+
+      // Fine longitudinal rubber scrub ribs + subtle ABS/chatter pulse + aggregate micro-grain
+      const scrubRibs = 0.64 + 0.36 * fbmTileable(u * 8, v, 16, 3, 871);
+      const chatter = 0.80 + 0.20 * Math.sin(v * Math.PI * 14 + fbmTileable(u, v, 6, 2, 872) * 3.0);
+      const grit = 0.78 + 0.22 * hash2d(x, y, 873);
+      const edgeFadeU = smoothstep(0.05, 0.14, u) * (1.0 - smoothstep(0.86, 0.95, u));
+
+      const alphaNorm = Math.min(1, streaks * fadeV * scrubRibs * chatter * grit * edgeFadeU);
+      const alphaByte = Math.min(135, clampByte(alphaNorm * 135));
+
+      const tone = 18 + (0.4 + 0.6 * fbmTileable(u, v, 20, 2, 874)) * 9 + (hash2d(x, y, 875) - 0.5) * 4;
+      const idx = (y * size + x) * 4;
+      rgba[idx] = Math.max(18, Math.min(30, clampByte(tone)));
+      rgba[idx + 1] = Math.max(18, Math.min(30, clampByte(tone)));
+      rgba[idx + 2] = Math.max(18, Math.min(30, clampByte(tone + 1)));
+      rgba[idx + 3] = alphaByte;
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Re-grades pale CC0 slate photo into genuine dark anthracite charcoal slate (RGB [50..68])
+ * while preserving crisp slate tile joints, bevels, and subtle mineral nuance.
+ */
+function generateDarkAnthraciteSlate(slateRaw: RawImage, size = 512): RawImage {
+  const src = resizeRgba(slateRaw, size, size);
+  const pxCount = size * size;
+  let lumSum = 0;
+  for (let i = 0; i < pxCount; i++) {
+    const o = i * 4;
+    lumSum += (src.rgba[o] + src.rgba[o + 1] + src.rgba[o + 2]) / 3;
+  }
+  const srcMean = lumSum / Math.max(1, pxCount);
+  const out = new Uint8Array(pxCount * 4);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const o = (y * size + x) * 4;
+      const r = src.rgba[o], g = src.rgba[o + 1], b = src.rgba[o + 2];
+      const lum = (r + g + b) / 3;
+      const weather = (fbmTileable(u, v, 6, 3, 781) - 0.5) * 7.0;
+      const base = Math.max(46, Math.min(72, 58 + (lum - srcMean) * 0.28 + weather));
+      // Subtle cool charcoal tint with mild natural slate mineral variation
+      out[o] = Math.max(44, Math.min(72, clampByte(base * 0.96 + (r - lum) * 0.22)));
+      out[o + 1] = Math.max(46, Math.min(72, clampByte(base * 0.99 + (g - lum) * 0.22)));
+      out[o + 2] = Math.max(48, Math.min(74, clampByte(base * 1.04 + (b - lum) * 0.22)));
+      out[o + 3] = 255;
+    }
+  }
+  return { width: size, height: size, rgba: out };
+}
+
+/**
+ * Generates dark weathered brown-red Czech clay tiles (roof_clay_aged_diff.dds, RGB [105..135, 58..76, 44..56])
+ * derived from CC0 clay tile geometry with aged patina & subtle dark moss/soot roof weathering.
+ */
+function generateAgedClayRoof(clayRaw: RawImage, size = 512): RawImage {
+  const src = resizeRgba(clayRaw, size, size);
+  const pxCount = size * size;
+  let lumSum = 0;
+  for (let i = 0; i < pxCount; i++) {
+    const o = i * 4;
+    lumSum += (src.rgba[o] + src.rgba[o + 1] + src.rgba[o + 2]) / 3;
+  }
+  const srcMean = Math.max(1, lumSum / pxCount);
+  const out = new Uint8Array(pxCount * 4);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const o = (y * size + x) * 4;
+      const lum = (src.rgba[o] + src.rgba[o + 1] + src.rgba[o + 2]) / 3;
+      const rel = Math.max(0.62, Math.min(1.32, 1.0 + ((lum - srcMean) / srcMean) * 0.55));
+      const patina = 0.88 + 0.24 * fbmTileable(u, v, 6, 3, 782);
+      const grit = (hash2d(x, y, 783) - 0.5) * 6;
+      const m = rel * patina;
+      out[o] = Math.max(76, Math.min(142, clampByte(118 * m + grit)));
+      out[o + 1] = Math.max(42, Math.min(80, clampByte(66 * m + grit * 0.6)));
+      out[o + 2] = Math.max(32, Math.min(60, clampByte(49 * m + grit * 0.5)));
+      out[o + 3] = 255;
+    }
+  }
+  return { width: size, height: size, rgba: out };
+}
+
+/**
+ * Generates seamless 512x512 dark grey-green/charcoal standing-seam metal roof (roof_metal_dark_diff.dds,
+ * RGB [56..72, 62..76, 60..72]) — classic Central European falcovaný plech!
+ */
+function generateDarkMetalRoof(size = 512): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  const sheets = 8;
+  const sheetW = size / sheets; // 64 px per standing-seam sheet
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const sheetIdx = Math.floor(x / sheetW);
+      const lx = x - sheetIdx * sheetW;
+
+      // Subtle per-sheet coating tone variation + smooth vertical brushed patina + gentle weather mottling
+      const sheetTone = (hash2d(sheetIdx, 7, 790) - 0.5) * 5.0;
+      const patina = (fbmTileable(u, v, 6, 3, 791) - 0.5) * 8.0;
+      const verticalBrush = (fbmTileable(u * 4, v * 0.5, 16, 2, 792) - 0.5) * 4.5;
+      const fine = (hash2d(x, y, 793) - 0.5) * 3.0;
+
+      // Crisp raised standing-seam rib (falc) along lx = 0..5 with subtle sun highlight + narrow crease shadow
+      let ribDelta = 0;
+      if (lx === 0 || lx === 1) ribDelta = 10;
+      else if (lx === 2) ribDelta = 4;
+      else if (lx === 3 || lx === 4) ribDelta = -12;
+      else if (lx === 5) ribDelta = -5;
+      else if (lx === sheetW - 1) ribDelta = -4;
+
+      // Subtle gentle horizontal lock-joint seam halfway down sheet
+      const crossSeam = Math.abs(y - (size >> 1)) <= 1 ? -5 : 0;
+
+      const d = sheetTone + patina + verticalBrush + fine + ribDelta + crossSeam;
+      const o = (y * size + x) * 4;
+      rgba[o] = Math.max(46, Math.min(82, clampByte(63 + d)));
+      rgba[o + 1] = Math.max(50, Math.min(86, clampByte(68 + d)));
+      rgba[o + 2] = Math.max(48, Math.min(82, clampByte(65 + d)));
+      rgba[o + 3] = 255;
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates dark natural slate-olive creek/pond water diffuse (RGB [16..26, 26..38, 24..34]) and
+ * smooth organic multi-octave NON-GRIDDY wave normal map (512x512) for native AC ksPerPixelReflection!
+ */
+function generateWaterTextures(size = 512): { diff: RawImage; nm: RawImage } {
+  const diff = new Uint8Array(size * size * 4);
+  const nm = new Uint8Array(size * size * 4);
+  const hField = new Float32Array(size * size);
+
+  // 10 rotated non-axis-aligned integer-period wave vectors -> 100% seamless tileable with ZERO checkerboard grid!
+  const waves: Array<[number, number, number, number]> = [
+    [2, 3, 0.24, 0.4],
+    [-3, 2, 0.21, 1.7],
+    [5, -3, 0.14, 2.9],
+    [-4, -6, 0.12, 4.1],
+    [7, 5, 0.085, 0.8],
+    [-8, 6, 0.070, 3.3],
+    [11, -7, 0.048, 5.2],
+    [-9, -12, 0.042, 2.1],
+    [15, 11, 0.026, 4.6],
+    [-16, 13, 0.022, 1.1],
+  ];
+  const TWO_PI = Math.PI * 2;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      // Gentle seamless organic domain warp curves wave crests naturally like wind ripples on a creek/pond
+      const wu = u + 0.022 * Math.sin(TWO_PI * (2 * v + u) + 0.7) + 0.014 * Math.cos(TWO_PI * (3 * u - 2 * v));
+      const wv = v + 0.022 * Math.cos(TWO_PI * (2 * u - v) + 1.3) + 0.014 * Math.sin(TWO_PI * (2 * u + 3 * v));
+
+      let h = 0;
+      for (let k = 0; k < waves.length; k++) {
+        const [kx, ky, amp, phase] = waves[k];
+        h += amp * Math.sin(TWO_PI * (kx * wu + ky * wv) + phase);
+      }
+      // Subtle organic multi-octave FBM micro-swell (low weight so zero lattice bias)
+      const swell = (fbmTileable((wu % 1 + 1) % 1, (wv % 1 + 1) % 1, 6, 3, 811) - 0.5) * 0.22;
+      h += swell;
+      hField[y * size + x] = h;
+
+      // Map wave height smoothly to [0..1] for subtle slate-olive depth modulation strictly in RGB [16..26, 26..38, 24..34]
+      const t = Math.max(0, Math.min(1, h * 0.52 + 0.5));
+      const i = (y * size + x) * 4;
+      diff[i] = clampByte(16 + t * 10);
+      diff[i + 1] = clampByte(26 + t * 12);
+      diff[i + 2] = clampByte(24 + t * 10);
+      diff[i + 3] = 255;
+    }
+  }
+
+  // Smooth central-difference tangent-space normal map (gentle natural ripples for ksPerPixelReflection)
+  const slopeScale = 0.85;
+  for (let y = 0; y < size; y++) {
+    const yd = (y - 1 + size) % size;
+    const yu = (y + 1) % size;
+    for (let x = 0; x < size; x++) {
+      const xl = (x - 1 + size) % size;
+      const xr = (x + 1) % size;
+      const dx = (hField[y * size + xr] - hField[y * size + xl]) * slopeScale;
+      const dy = (hField[yu * size + x] - hField[yd * size + x]) * slopeScale;
+      const nz = 1.0;
+      const len = Math.hypot(dx, dy, nz) || 1;
+      const i = (y * size + x) * 4;
+      nm[i] = clampByte(((-dx / len) * 0.5 + 0.5) * 255);
+      nm[i + 1] = clampByte(((-dy / len) * 0.5 + 0.5) * 255);
+      nm[i + 2] = clampByte(((nz / len) * 0.5 + 0.5) * 255);
+      nm[i + 3] = 255;
+    }
+  }
+
+  return {
+    diff: { width: size, height: size, rgba: diff },
+    nm: { width: size, height: size, rgba: nm },
+  };
 }
 
 /**
@@ -1422,10 +1713,18 @@ export function generateTrackTextures(
   previewTextures['road'] = rgbaToJpegDataUrl(asphaltBase, 512, 84);
   previewTextures['road_aged'] = rgbaToJpegDataUrl(asphaltAgedBase, 512, 84);
 
-  // Crisp 512x512 ragged crumbled asphalt verge edge (DXT5 with coverage-preserved mipmaps matching ksAlphaRef=0.45!)
-  const asphaltEdge = generateAsphaltEdgeTexture(asphaltAgedBase, 512);
+  // Crisp 512x512 dark weathered tarmac crumbled edge (DXT5, RGB [52..76] -> matches dark world-space asphalt!)
+  const asphaltEdge = generateAsphaltEdgeTexture(asphaltBase, 512);
   textures.set('asphalt_edge.dds', encodeDdsDXT5(asphaltEdge.rgba, asphaltEdge.width, asphaltEdge.height, 115));
   previewTextures['asphalt_edge'] = rgbaToPngDataUrl(asphaltEdge, 256);
+
+  // Phase 2 alpha-blended roadwear wheel tracks & braking skidmark decals (512x512 DXT5)
+  const roadwearTracks = generateRoadwearTracksTexture(512);
+  const roadwearSkid = generateRoadwearSkidTexture(512);
+  textures.set('roadwear_tracks.dds', encodeDdsDXT5(roadwearTracks.rgba, 512, 512));
+  textures.set('roadwear_skid.dds', encodeDdsDXT5(roadwearSkid.rgba, 512, 512));
+  previewTextures['roadwear_tracks'] = rgbaToPngDataUrl(roadwearTracks, 256);
+  previewTextures['roadwear_skid'] = rgbaToPngDataUrl(roadwearSkid, 256);
 
   // Separate crisp lane marking texture (256x256 DXT5 with subtly chipped/weathered paint alpha edges)
   {
@@ -1536,22 +1835,27 @@ export function generateTrackTextures(
   previewTextures['building_metal'] = rgbaToJpegDataUrl(metalTex, 128, 82);
   previewTextures['building_chimney'] = rgbaToJpegDataUrl(facadeBrick, 256, 80);
 
-  // Realistic weathered dark-grey bridge concrete (NO streaky pale plaster!)
+  // Dark weathered stone/concrete bridge texture (RGB [66..90], subtle vertical rain weathering & damp mossy base!)
   {
     const concreteNm = loadOrFallback('plaster_modern_nm', 512, [128, 128, 255]);
     const out = new Uint8Array(512 * 512 * 4);
     for (let y = 0; y < 512; y++) {
       const v = y / 512;
-      const stain = Math.pow(v, 2.0) * 24 + (v < 0.06 ? 16 : 0);
+      const topShadow = v < 0.04 ? -4 : 0;
+      const dampBase = smoothstep(0.66, 0.96, v);
       for (let x = 0; x < 512; x++) {
         const u = x / 512;
-        const seam = x % 128 < 2 ? -18 : 0;
-        const mottle = (fbmTileable(u, v, 10, 4, 641) - 0.5) * 22 + (hash2d(x, y, 642) - 0.5) * 9;
-        const base = 104 + mottle + seam - stain;
+        const seam = x % 128 < 2 ? -10 : 0;
+        const mottle = (fbmTileable(u, v, 8, 4, 641) - 0.5) * 14;
+        const vertStreak = (fbmTileable(u, v * 0.25, 16, 3, 643) - 0.5) * 9;
+        const grit = (hash2d(x, y, 642) - 0.5) * 6;
+        const damp = dampBase * (0.65 + 0.35 * fbmTileable(u, v, 10, 3, 644));
+
+        const base = 79 + mottle + vertStreak + grit + seam + topShadow;
         const i = (y * 512 + x) * 4;
-        out[i] = clampByte(base + 1);
-        out[i + 1] = clampByte(base);
-        out[i + 2] = clampByte(base - 3);
+        out[i] = Math.max(58, Math.min(92, clampByte(base - damp * 9)));
+        out[i + 1] = Math.max(60, Math.min(92, clampByte(base - damp * 5)));
+        out[i + 2] = Math.max(56, Math.min(88, clampByte(base - 2 - damp * 10)));
         out[i + 3] = 255;
       }
     }
@@ -1561,61 +1865,34 @@ export function generateTrackTextures(
     previewTextures['bridge_concrete'] = rgbaToJpegDataUrl(bridgeConcrete, 256, 80);
   }
 
-  // Natural dark earthy European creek/pond water (NOT bright cyan swimming pool!)
+  // Dark natural slate-olive creek/pond water (RGB [16..26, 26..38, 24..34]) + 512x512 smooth non-griddy wave normal map
   {
-    const size = 256;
-    const diff = new Uint8Array(size * size * 4);
-    const nm = new Uint8Array(size * size * 4);
-    const hField = new Float32Array(size * size);
-    for (let y = 0; y < size; y++) {
-      const v = y / size;
-      for (let x = 0; x < size; x++) {
-        const u = x / size;
-        const wave =
-          fbmTileable(u * 2, v * 4, 8, 4, 811) * 0.65 +
-          Math.sin((u * 12 + v * 6) * Math.PI * 2) * 0.12 +
-          Math.cos((v * 18 - u * 4) * Math.PI * 2) * 0.08;
-        hField[y * size + x] = wave;
-        const i = (y * size + x) * 4;
-        diff[i] = clampByte(20 + wave * 16);
-        diff[i + 1] = clampByte(30 + wave * 20);
-        diff[i + 2] = clampByte(25 + wave * 16);
-        diff[i + 3] = 255;
-      }
-    }
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const xl = (x - 1 + size) % size;
-        const xr = (x + 1) % size;
-        const yd = (y - 1 + size) % size;
-        const yu = (y + 1) % size;
-        const dx = (hField[y * size + xr] - hField[y * size + xl]) * 2.8;
-        const dy = (hField[yu * size + x] - hField[yd * size + x]) * 2.8;
-        const nz = 1.0;
-        const len = Math.hypot(dx, dy, nz) || 1;
-        const i = (y * size + x) * 4;
-        nm[i] = clampByte((-dx / len * 0.5 + 0.5) * 255);
-        nm[i + 1] = clampByte((-dy / len * 0.5 + 0.5) * 255);
-        nm[i + 2] = clampByte((nz / len * 0.5 + 0.5) * 255);
-        nm[i + 3] = 255;
-      }
-    }
-    textures.set('water_diff.dds', encodeDdsDXT1(diff, size, size));
-    textures.set('water_nm.dds', encodeDdsRGBA8888(nm, size, size, { isNormalMap: true }));
-    previewTextures['water'] = rgbaToJpegDataUrl({ width: size, height: size, rgba: diff }, 256, 82);
+    const water = generateWaterTextures(512);
+    textures.set('water_diff.dds', encodeDdsDXT1(water.diff.rgba, 512, 512));
+    textures.set('water_nm.dds', encodeDdsRGBA8888(water.nm.rgba, 512, 512, { isNormalMap: true }));
+    previewTextures['water'] = rgbaToJpegDataUrl(water.diff, 256, 82);
   }
 
   const roofClay = loadOrFallback('roof_clay_diff', 512, [152, 76, 54]);
   const roofClayNm = loadOrFallback('roof_clay_nm', 512, [128, 128, 255]);
-  const roofSlate = loadOrFallback('roof_slate_diff', 512, [70, 74, 80]);
+  const roofSlateRaw = loadOrFallback('roof_slate_diff', 512, [70, 74, 80]);
   const roofSlateNm = loadOrFallback('roof_slate_nm', 512, [128, 128, 255]);
+
+  // Calibrated genuine dark anthracite slate + dark weathered aged clay + standing-seam dark metal roof!
+  const roofSlate = generateDarkAnthraciteSlate(roofSlateRaw, 512);
+  const roofClayAged = generateAgedClayRoof(roofClay, 512);
+  const roofMetalDark = generateDarkMetalRoof(512);
 
   textures.set('roof_tile_diff.dds', encodeDdsDXT1(roofClay.rgba, 512, 512));
   textures.set('roof_tile_nm.dds', encodeDdsRGBA8888(roofClayNm.rgba, 512, 512, { isNormalMap: true }));
   textures.set('roof_slate_diff.dds', encodeDdsDXT1(roofSlate.rgba, 512, 512));
   textures.set('roof_slate_nm.dds', encodeDdsRGBA8888(roofSlateNm.rgba, 512, 512, { isNormalMap: true }));
+  textures.set('roof_clay_aged_diff.dds', encodeDdsDXT1(roofClayAged.rgba, 512, 512));
+  textures.set('roof_metal_dark_diff.dds', encodeDdsDXT1(roofMetalDark.rgba, 512, 512));
   previewTextures['roof_tile'] = rgbaToJpegDataUrl(roofClay, 512, 80);
   previewTextures['roof_slate'] = rgbaToJpegDataUrl(roofSlate, 512, 80);
+  previewTextures['roof_clay_aged'] = rgbaToJpegDataUrl(roofClayAged, 512, 80);
+  previewTextures['roof_metal_dark'] = rgbaToJpegDataUrl(roofMetalDark, 512, 80);
 
   // 5. PHOTOREALISTIC 5-SPECIES CC0 WHOLE-CROWN TREES, SILVER BIRCH BARK & FOREST UNDERGROWTH (PODROST)
   //    Encoded with alpha-coverage-preserving DXT5 mipmaps (alphaRef = 102 ~ ksAlphaRef 0.40) and muted natural greens!

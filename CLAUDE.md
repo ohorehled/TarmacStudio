@@ -17,7 +17,7 @@ Převádí libovolnou reálnou oblast nebo silniční trasu z mapy na plně hrat
 - **Výstup:** binární `.kn5` (verze 5), `ai/fast_lane.ai`, `data/surfaces.ini`, `data/lighting.ini`, `data/cameras.ini`, `extension/ext_config.ini` (Custom Shaders Patch: GrassFX, RainFX, noční svícení oken, kalibrace materiálů), `ui/ui_track.json` + `.zip` pro Content Manager a **1-Click instalace** přímo do složky Assetto Corsy.
 - **Auto-updater:** `electron-updater` přes GitHub Releases.
 - **Repozitář:** `https://github.com/ohorehled/TarmacStudio`
-- **Aktuální vydaná verze:** **`v0.6.0`**
+- **Aktuální vydaná verze:** **`v0.7.0`**
 
 ---
 
@@ -120,6 +120,11 @@ Převádí libovolnou reálnou oblast nebo silniční trasu z mapy na plně hrat
   - **Terén, stíny a čáry:** ortofoto a `512×512` měkce rozostřená maska (`terrain_mask.dds`) pokrývají i `±180 m` přesah terénu (konec rozmazaného prstence kolem mapy); `1GRASS_TERRAIN` má `castShadows: true`; silniční značení sníženo na `+6 mm` se zvětralou DXT5 texturou a automatickou plnou čarou v ostrých zatáčkách.
   - **Domy & noční světla:** zklidněné polední fasády (`ksAmbient=0.21, ksDiffuse=0.25`), 2×2 atlas oken se záclonami/žaluziemi, zrcadlová okna (`ksPerPixelReflection`), realistické rozdělení `BLDG_WINDOWS` (~45 % svítí v noci) vs `BLDG_WINDOWS_DARK` (~55 % tma) a noční pouliční světla `[LIGHT_*]` jen v obcích (0 světel v lese).
   - **CSP & fyzika (`acPackager.ts`):** živá zvlněná voda `[Material_Water]`, vítr na stromech `[WIND]`, `DOUBLESIDED_SHADOWS = 1`, funkční `SEASON_AUTUMN` / `SEASON_WINTER`, opravené `lighting.ini` (`SUN_PITCH_ANGLE` / `SUN_HEADING_ANGLE`), TV kamery mířící na trať (`cameras.ini`), vyladěný `[GRASS_FX]` + `[RAIN_FX]` a `surfaces.ini` s `WAV_PITCH=extended-0`, `KEY=ROAD_AGED` a `_EXT_SURFACE_TYPE=GRAVEL` (stále bez `KEY=WALL`).
+- **`v0.7.0`** — **Opravy ze screenshotů v0.6.0 + Fáze 2 (VAO stíny, 3D DEM horizont, 2×2 HD terén, klopené silnice):**
+  - **Opravy silnic, mostů, vody, střech a oken:** ztmaveno `asphalt_edge.dds` na barvu zvětralého asfaltu (`0,42 m`) a potlačeno uvnitř křižovatek + přidány zaoblené rohy křižovatek (`3–4,5 m`); 3D mosty jen na skutečných kříženích (`>= 12 m` / řeka `>= 6 m` / spád `>= 1,2 m`) s nízkými tmavými zídkami (`62 cm`) bez bílých křídel a bez mezery/trávy přes cestu; odstraněno rozbité `[Material_Water]` (i `[WIND]` a sezóny) a nahrazeno nativním `ksPerPixelReflection` v hlubším U-korytě (bez drobných strouh `< 2,5 m`); břidlice ztmavena na antracit + nové `roof_clay_aged` a `roof_metal_dark` + 3D hřebenáče; opravena CSP syntaxe zrcadlových oken (`PROP_0..PROP_7`).
+  - **Nativní `.vao-patch` baker (`server/generator/vaoBaker.ts`):** čistě TypeScriptové zapékání kontaktních ambient occlusion stínů pod stromy, uvnitř korun, kolem domů, pod okapy a pod mosty (`<slug>.vao-patch` v ZIPu i 1-klik instalaci).
+  - **Skutečný 3D DEM horský horizont (`server/generator/distantTerrain.ts`):** plochý válec `HORIZON_RING` kompletně nahrazen 3D prstencem okolních kopců `DISTANT_TERRAIN` (`5,5 km`, reálný DEM + atmosférický opar).
+  - **2×2 dlaždicovaný HD terén + prostorové dělení meshů + 5-sloupcové klopené silnice:** 4× ostřejší dlaždice `1GRASS_TERRAIN_0_0..1_1`, 250m prostorové buňky pro stromy/domy, jemné venkovské příkopy, 5-sloupcový asfalt s 2% korunou, klopením zatáček a jemnými FFB mikro-nerovnostmi + alpha dekaly `ROAD_WEAR` a `ROAD_SKIDS`.
 
 ---
 

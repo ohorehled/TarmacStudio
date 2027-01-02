@@ -71,7 +71,7 @@ export async function fetchSatelliteTexture(
   let br = latLonToTileFloat(fetchBounds.south, fetchBounds.east, zoom);
   while (
     zoom > 12 &&
-    (Math.floor(br.tx) - Math.floor(tl.tx) + 1) * (Math.floor(br.ty) - Math.floor(tl.ty) + 1) > 49
+    (Math.floor(br.tx) - Math.floor(tl.tx) + 1) * (Math.floor(br.ty) - Math.floor(tl.ty) + 1) > 64
   ) {
     zoom--;
     tl = latLonToTileFloat(fetchBounds.north, fetchBounds.west, zoom);
