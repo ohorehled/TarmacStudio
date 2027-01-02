@@ -1,13 +1,12 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import crypto from 'node:crypto';
 import { TrackGenerationRequest } from '../../shared/types.js';
 import { OsmMapData } from '../services/osm.js';
 import { ElevationProvider } from '../services/elevation.js';
 import { generateTrackTextures } from '../generator/textures.js';
 import { buildTerrainMultilayerMask, buildTrackGeometry, extractTrackVillageNames } from '../generator/geometry.js';
 import { validateTrackGeometryIntegrity } from '../generator/validator.js';
-import { Kn5BlendMode, validateKn5Buffer, writeKn5Buffer } from '../generator/kn5Writer.js';
+import { validateKn5Buffer, writeKn5Buffer } from '../generator/kn5Writer.js';
 import { packageAssettoCorsaZip } from '../generator/acPackager.js';
 import { resolveBiomeProfile } from '../generator/biomes.js';
 import { LocalProjection, pointInPolygon } from '../generator/projection.js';
@@ -538,17 +537,13 @@ async function runSelfTest() {
   console.log('Verified: 100% outward AC KN5 triangle winding across ALL roads, terrain, walls, roofs, bridges, trunks & horizon!');
 
   // =========================================================================
-  // Verify Phase 1 (v0.6.0) + Hotfixes + Phase 2 (v0.7.0) Upgrades!
+  // Verify Phase 1 (v0.6.0) Photorealism, DDS, Shader, Shadow & CSP Upgrades!
   // =========================================================================
   const materialByName = new Map(built.kn5Scene.materials.map((m) => [m.name, m]));
   const textureByName = new Map(built.kn5Scene.textures.map((t) => [t.name, t]));
-  const meshNodeByName = new Map(
-    built.kn5Scene.rootNode.children.filter((n) => n.mesh).map((n) => [n.name, n])
-  );
 
-  // 1. detailNMMult.valueB non-zero on asphalt, asphalt_aged, and 2x2 tiled terrain_main_0_0..1_1
-  const terrainTileMatNames = ['terrain_main_0_0', 'terrain_main_0_1', 'terrain_main_1_0', 'terrain_main_1_1'] as const;
-  for (const matName of ['asphalt', 'asphalt_aged', ...terrainTileMatNames] as const) {
+  // 1. detailNMMult.valueB non-zero on asphalt, asphalt_aged, and terrain_main (+ 4 distinct asphalt detail channels)
+  for (const matName of ['asphalt', 'asphalt_aged', 'terrain_main'] as const) {
     const mat = materialByName.get(matName);
     if (!mat) throw new Error(`Missing required material '${matName}' in KN5!`);
     const nmProp = mat.shaderProperties.find((p) => p.name === 'detailNMMult');
@@ -581,15 +576,7 @@ async function runSelfTest() {
   }
 
   // 2. DXT5 FourCC header verification ("DXT5" at bytes 84..87, NOT DXT1!) + 512x512 mask + normal-map mip renormalization
-  for (const dxt5Name of [
-    'asphalt_mask.dds',
-    'asphalt_base.dds',
-    'asphalt_aged.dds',
-    'asphalt_edge.dds',
-    'marking.dds',
-    'roadwear_tracks.dds',
-    'roadwear_skid.dds',
-  ] as const) {
+  for (const dxt5Name of ['asphalt_mask.dds', 'asphalt_base.dds', 'asphalt_aged.dds', 'asphalt_edge.dds', 'marking.dds'] as const) {
     const tex = textureByName.get(dxt5Name);
     if (!tex) throw new Error(`Missing required texture '${dxt5Name}' in kn5Scene.textures!`);
     if (tex.data.length < 128) throw new Error(`Texture '${dxt5Name}' buffer too small (${tex.data.length} bytes)!`);
@@ -606,7 +593,7 @@ async function runSelfTest() {
       throw new Error(`asphalt_mask.dds must be 512x512, got ${maskW}x${maskH}!`);
     }
   }
-  for (const nmName of ['asphalt_nm.dds', 'asphalt_aged_nm.dds', 'gl_terrain_nm.dds', 'water_nm.dds'] as const) {
+  for (const nmName of ['asphalt_nm.dds', 'asphalt_aged_nm.dds', 'gl_terrain_nm.dds'] as const) {
     const tex = textureByName.get(nmName);
     if (!tex || tex.data.length < 128) throw new Error(`Missing normal map texture '${nmName}'!`);
     const h = tex.data.readUInt32LE(12);
@@ -632,73 +619,17 @@ async function runSelfTest() {
     }
   }
 
-  // 3. 2x2 tiled 1GRASS_TERRAIN_0_0..1_1 nodes with castShadows === true
-  if (terrainNodes.length < 4) {
-    throw new Error(`Expected 2x2 tiled 1GRASS_TERRAIN* mesh nodes (>= 4), found ${terrainNodes.length}!`);
+  // 3. 1GRASS_TERRAIN* nodes castShadows === true
+  if (terrainNodes.length === 0) {
+    throw new Error('Expected at least one 1GRASS_TERRAIN* mesh node!');
   }
-  const terrainTileMatSet = new Set<string>(terrainTileMatNames);
-  const seenTerrainMats = new Set<string>();
   for (const tNode of terrainNodes) {
     if (tNode.mesh!.castShadows !== true) {
       throw new Error(`Terrain node '${tNode.name}' must have castShadows === true!`);
     }
-    const mName = built.kn5Scene.materials[tNode.mesh!.materialId]?.name;
-    if (!mName || !terrainTileMatSet.has(mName)) {
-      throw new Error(`Terrain node '${tNode.name}' must use 2x2 tiled material terrain_main_0_0..1_1, got '${mName}'!`);
-    }
-    seenTerrainMats.add(mName);
-  }
-  for (const reqTileMat of terrainTileMatNames) {
-    if (!seenTerrainMats.has(reqTileMat)) {
-      throw new Error(`2x2 terrain tile material '${reqTileMat}' was not bound by any 1GRASS_TERRAIN* node!`);
-    }
   }
 
-  // 4. DISTANT_TERRAIN exists (already verified 100% outward winding above!) AND legacy HORIZON_RING is GONE!
-  const distantTerrainNodes = built.kn5Scene.rootNode.children.filter(
-    (n) => n.mesh && (n.name === 'DISTANT_TERRAIN' || n.name.startsWith('DISTANT_TERRAIN_'))
-  );
-  if (distantTerrainNodes.length === 0) {
-    throw new Error('Expected 3D DISTANT_TERRAIN mesh node to replace legacy HORIZON_RING!');
-  }
-  if (nodeNames.some((n) => n.startsWith('HORIZON_RING'))) {
-    throw new Error('Legacy HORIZON_RING billboard must be completely removed in v0.7.0!');
-  }
-  if (!textureByName.has('distant_terrain_diff.dds') || !materialByName.has('distant_terrain')) {
-    throw new Error('Missing distant_terrain material or distant_terrain_diff.dds texture!');
-  }
-
-  // 5. ROAD_WEAR exists with alpha-blended roadwear_tracks.dds (DXT5)
-  const roadWearNodes = built.kn5Scene.rootNode.children.filter(
-    (n) => n.mesh && (n.name === 'ROAD_WEAR' || n.name.startsWith('ROAD_WEAR_'))
-  );
-  if (roadWearNodes.length === 0) {
-    throw new Error('Expected ROAD_WEAR decal mesh node to be generated along main route!');
-  }
-  for (const rwNode of roadWearNodes) {
-    if (!rwNode.mesh!.isTransparent || rwNode.mesh!.castShadows) {
-      throw new Error(`ROAD_WEAR node '${rwNode.name}' must be transparent and castShadows === false!`);
-    }
-    const rwMat = built.kn5Scene.materials[rwNode.mesh!.materialId];
-    if (!rwMat || rwMat.blendMode !== Kn5BlendMode.AlphaBlend) {
-      throw new Error(`ROAD_WEAR node '${rwNode.name}' material must use Kn5BlendMode.AlphaBlend!`);
-    }
-    if (!rwMat.textureMappings.some((tm) => tm.texture === 'roadwear_tracks.dds')) {
-      throw new Error(`ROAD_WEAR material '${rwMat.name}' must bind 'roadwear_tracks.dds'!`);
-    }
-  }
-
-  // 6. water uses native AC ksPerPixelReflection + asphalt_edge uses ksPerPixelAT_NM + new roof variants present
-  {
-    const waterMat = materialByName.get('water');
-    if (!waterMat) throw new Error("Missing 'water' material in KN5!");
-    if (waterMat.shaderName !== 'ksPerPixelReflection') {
-      throw new Error(`Material 'water' expected shader 'ksPerPixelReflection', got '${waterMat.shaderName}'!`);
-    }
-    if (!waterMat.textureMappings.some((tm) => tm.name === 'txNormal' && tm.texture === 'water_nm.dds')) {
-      throw new Error("Material 'water' must bind txNormal -> 'water_nm.dds'!");
-    }
-  }
+  // 4. asphalt_edge material uses ksPerPixelAT_NM with a normal map texture
   {
     const edgeMat = materialByName.get('asphalt_edge');
     if (!edgeMat) throw new Error("Missing 'asphalt_edge' material in KN5!");
@@ -715,13 +646,8 @@ async function runSelfTest() {
       );
     }
   }
-  for (const roofMat of ['roof_tile', 'roof_slate', 'roof_clay_aged', 'roof_metal_dark'] as const) {
-    if (!materialByName.has(roofMat)) {
-      throw new Error(`Missing calibrated roof material '${roofMat}' in KN5!`);
-    }
-  }
 
-  // 7. World-space planar UVs (x/24, z/24) on asphalt road meshes
+  // 5. World-space planar UVs (x/24, z/24) on asphalt road meshes
   for (const node of built.kn5Scene.rootNode.children) {
     if (!node.mesh) continue;
     if (!node.name.startsWith('1ROAD_MAIN') && !node.name.startsWith('1ROAD_NET') && !node.name.startsWith('1ROAD_AGED')) continue;
@@ -739,7 +665,7 @@ async function runSelfTest() {
     }
   }
 
-  // 8. Both BLDG_WINDOWS (lit) AND BLDG_WINDOWS_DARK (unlit) nodes are generated + midday facade calibration + village lights
+  // 6. Both BLDG_WINDOWS (lit) AND BLDG_WINDOWS_DARK (unlit) nodes are generated + midday facade calibration + village lights
   const litWinNodes = built.kn5Scene.rootNode.children.filter(
     (n) => n.mesh && (n.name === 'BLDG_WINDOWS' || /^BLDG_WINDOWS_\d+$/.test(n.name))
   );
@@ -779,7 +705,7 @@ async function runSelfTest() {
     );
   }
   console.log(
-    `Verified v0.7.0 KN5/DDS/Shaders: 2x2 tiled terrain (${terrainNodes.length} nodes, shadows ON, detailNMMult.valueB), 3D DISTANT_TERRAIN (0 HORIZON_RING), ROAD_WEAR (${roadWearNodes.length} DXT5), ksPerPixelReflection water, ksPerPixelAT_NM asphalt_edge, DXT5 asphalt/roadwear textures, planar road UVs, BLDG_WINDOWS (${litWinNodes.length}) + BLDG_WINDOWS_DARK (${darkWinNodes.length}), ${built.villageLightPositions.length} village-only lights!`
+    `Verified v0.6.0 KN5/DDS/Shaders: detailNMMult.valueB active, DXT5 asphalt_mask/base/aged/edge/marking, renormalized NM mips, terrain shadows ON, ksPerPixelAT_NM asphalt_edge, planar road UVs, BLDG_WINDOWS (${litWinNodes.length}) + BLDG_WINDOWS_DARK (${darkWinNodes.length}) split, ${built.villageLightPositions.length} village-only lights!`
   );
 
   const outZip = path.resolve(process.cwd(), 'output', '_selftest_v3.zip');
@@ -818,31 +744,23 @@ async function runSelfTest() {
     throw new Error('surfaces.ini must contain _EXT_SURFACE_TYPE=GRAVEL!');
   }
 
-  // Verify extension/ext_config.ini: v0.7.0 clean CSP config (NO [Material_Water], [WIND], SEASON_AUTUMN/WINTER; proper reflective windows & 2x2 GrassFX!)
+  // Verify extension/ext_config.ini: Water, Double-Sided Shadows, Wind, Seasons, Window Reflections, clean RainFX & GrassFX
   const extEntry = z.getEntry('content/tracks/selftest_v3/extension/ext_config.ini');
   if (!extEntry) throw new Error('extension/ext_config.ini missing from ZIP!');
   const extText = extEntry.getData().toString('utf8');
   for (const requiredSnippet of [
+    '[Material_Water]',
     'DOUBLESIDED_SHADOWS = 1',
+    '[WIND]',
+    'SEASON_AUTUMN',
+    'SEASON_WINTER',
     'ksPerPixelReflection',
     'MASK_MAIN_THRESHOLD=0.03',
-    'terrain_main*',
-    'roof_clay_aged',
-    'roof_metal_dark',
+    'COLOR_SHIFT_MATERIALS=terrain_main',
   ]) {
     if (!extText.includes(requiredSnippet)) {
-      throw new Error(`extension/ext_config.ini missing required v0.7.0 entry: '${requiredSnippet}'!`);
+      throw new Error(`extension/ext_config.ini missing required v0.6.0 entry: '${requiredSnippet}'!`);
     }
-  }
-  for (const forbiddenSnippet of ['[Material_Water]', '[WIND]', 'SEASON_AUTUMN', 'SEASON_WINTER']) {
-    if (extText.includes(forbiddenSnippet)) {
-      throw new Error(`extension/ext_config.ini MUST NOT contain removed block '${forbiddenSnippet}'!`);
-    }
-  }
-  const winShaderMatch = extText.match(/\[SHADER_REPLACEMENT_WINDOWS\]([\s\S]*?)(?=\r?\n\[|$)/);
-  if (!winShaderMatch) throw new Error('extension/ext_config.ini missing [SHADER_REPLACEMENT_WINDOWS] section!');
-  if (!/PROP_0\s*=\s*fresnelC\b/.test(winShaderMatch[1]) || !/PROP_1\s*=\s*fresnelMaxLevel\b/.test(winShaderMatch[1])) {
-    throw new Error('extension/ext_config.ini [SHADER_REPLACEMENT_WINDOWS] must contain PROP_0 = fresnelC and PROP_1 = fresnelMaxLevel!');
   }
   const rainFxMatch = extText.match(/\[RAIN_FX\]([\s\S]*?)(?=\r?\n\[|$)/);
   if (!rainFxMatch) throw new Error('extension/ext_config.ini missing [RAIN_FX] section!');
@@ -863,97 +781,6 @@ async function runSelfTest() {
   const winNightMatch = extText.match(/\[MATERIAL_ADJUSTMENT_WINDOWS_NIGHT\]([\s\S]*?)(?=\r?\n\[|$)/);
   if (!winNightMatch || !winNightMatch[1].includes('bldg_window_glass') || winNightMatch[1].includes('bldg_window_glass_dark')) {
     throw new Error('extension/ext_config.ini [MATERIAL_ADJUSTMENT_WINDOWS_NIGHT] must apply ONLY to bldg_window_glass (NOT bldg_window_glass_dark)!');
-  }
-
-  // Verify native CSP .vao-patch inside ZIP: Manifest.json (exact SHA-1), Config.ini, and full Patch.data binary parse to EOF!
-  const vaoEntry = z.getEntry('content/tracks/selftest_v3/selftest_v3.vao-patch');
-  if (!vaoEntry) throw new Error('content/tracks/selftest_v3/selftest_v3.vao-patch missing from ZIP!');
-  const vaoZip = new AdmZip(vaoEntry.getData());
-  const manifestEntry = vaoZip.getEntry('Manifest.json');
-  const configEntry = vaoZip.getEntry('Config.ini');
-  const patchEntry = vaoZip.getEntry('Patch.data');
-  if (!manifestEntry || !configEntry || !patchEntry) {
-    throw new Error('selftest_v3.vao-patch must contain Manifest.json, Config.ini, and Patch.data!');
-  }
-  const manifestJson = JSON.parse(manifestEntry.getData().toString('utf8')) as { name?: string; checksum?: string };
-  const expectedKn5Sha1 = crypto.createHash('sha1').update(kn5Buf).digest('hex');
-  if (manifestJson.name !== 'selftest_v3.kn5' || manifestJson.checksum !== expectedKn5Sha1) {
-    throw new Error(
-      `VAO Manifest.json mismatch: got ${JSON.stringify(manifestJson)}, expected name='selftest_v3.kn5' checksum='${expectedKn5Sha1}'!`
-    );
-  }
-  const configText = configEntry.getData().toString('utf8');
-  if (!configText.includes('[LIGHTING]') || !/OPACITY\s*=/i.test(configText)) {
-    throw new Error('VAO Config.ini missing [LIGHTING] / OPACITY!');
-  }
-  const float16ToFloat32 = (h: number): number => {
-    const sign = (h & 0x8000) ? -1 : 1;
-    const exp = (h >> 10) & 0x1f;
-    const frac = h & 0x03ff;
-    if (exp === 0) return sign * Math.pow(2, -14) * (frac / 1024);
-    if (exp === 31) return frac === 0 ? sign * Infinity : NaN;
-    return sign * Math.pow(2, exp - 15) * (1 + frac / 1024);
-  };
-  const patchBuf = patchEntry.getData();
-  let pOff = 0;
-  let vaoNodeRecords = 0;
-  let vaoTotalVerts = 0;
-  let vaoMinAo = Infinity;
-  let vaoMaxAo = -Infinity;
-  while (pOff < patchBuf.length) {
-    if (pOff + 4 > patchBuf.length) throw new Error(`VAO Patch.data truncated at offset ${pOff} reading nameLen!`);
-    const nameLen = patchBuf.readInt32LE(pOff);
-    pOff += 4;
-    if (nameLen <= 0 || pOff + nameLen + 20 > patchBuf.length) {
-      throw new Error(`VAO Patch.data invalid record header (nameLen=${nameLen}) at offset ${pOff}!`);
-    }
-    const recName = patchBuf.toString('utf8', pOff, pOff + nameLen);
-    pOff += nameLen;
-    const entryType = patchBuf.readInt32LE(pOff);
-    pOff += 4;
-    if (entryType !== 1) {
-      throw new Error(`VAO Patch.data record '${recName}' expected entryType === 1 (TangentLength), got ${entryType}!`);
-    }
-    const v0x = patchBuf.readFloatLE(pOff);
-    const v0y = patchBuf.readFloatLE(pOff + 4);
-    const v0z = patchBuf.readFloatLE(pOff + 8);
-    pOff += 12;
-    const vCount = patchBuf.readInt32LE(pOff);
-    pOff += 4;
-    if (vCount <= 0 || pOff + vCount * 2 > patchBuf.length) {
-      throw new Error(`VAO Patch.data record '${recName}' invalid vertexCount=${vCount} at offset ${pOff}!`);
-    }
-    if (recName.startsWith('DISTANT_TERRAIN') || recName.startsWith('HORIZON_RING')) {
-      throw new Error(`VAO Patch.data should skip distant horizon node '${recName}'!`);
-    }
-    const targetNode = meshNodeByName.get(recName);
-    if (!targetNode || !targetNode.mesh) {
-      throw new Error(`VAO Patch.data references unknown KN5 mesh node '${recName}'!`);
-    }
-    const expectedVerts = targetNode.mesh.positions.length / 3;
-    if (vCount !== expectedVerts) {
-      throw new Error(`VAO Patch.data '${recName}' vertexCount=${vCount} != KN5 mesh verts=${expectedVerts}!`);
-    }
-    const mp = targetNode.mesh.positions;
-    if (Math.abs(v0x - mp[0]) > 1e-4 || Math.abs(v0y - mp[1]) > 1e-4 || Math.abs(v0z - mp[2]) > 1e-4) {
-      throw new Error(
-        `VAO Patch.data '${recName}' v0=(${v0x},${v0y},${v0z}) != KN5 v0=(${mp[0]},${mp[1]},${mp[2]})!`
-      );
-    }
-    for (let vi = 0; vi < vCount; vi++) {
-      const ao = float16ToFloat32(patchBuf.readUInt16LE(pOff + vi * 2));
-      if (!Number.isFinite(ao) || ao < 0.2 || ao > 1.0) {
-        throw new Error(`VAO Patch.data '${recName}' vertex ${vi} AO out of [0.2, 1.0]: ${ao}!`);
-      }
-      if (ao < vaoMinAo) vaoMinAo = ao;
-      if (ao > vaoMaxAo) vaoMaxAo = ao;
-    }
-    pOff += vCount * 2;
-    vaoNodeRecords++;
-    vaoTotalVerts += vCount;
-  }
-  if (pOff !== patchBuf.length || vaoNodeRecords < 10) {
-    throw new Error(`VAO Patch.data parse mismatch: read ${pOff}/${patchBuf.length} bytes, records=${vaoNodeRecords}!`);
   }
 
   // Verify data/cameras.ini: track-aimed TV cameras (not all hardcoded FORWARD=0,0,1) + WorldLaps clip/shadow/exposure settings
@@ -985,7 +812,7 @@ async function runSelfTest() {
   }
 
   console.log(
-    `Verified v0.7.0 ZIP configs & VAO: lighting.ini, surfaces.ini (extended-0 + ROAD_AGED + GRAVEL, 0 KEY=WALL), ext_config.ini (reflective windows PROP_0/1, 2x2 GrassFX, clean RainFX, 0 Water/Wind/Seasons bloat), cameras.ini (${forwardMatches.length} aimed), selftest_v3.vao-patch (${vaoNodeRecords} meshes, ${vaoTotalVerts} verts, AO [${vaoMinAo.toFixed(2)}..${vaoMaxAo.toFixed(2)}], exact SHA-1)!`
+    `Verified v0.6.0 ZIP configs: lighting.ini (SUN_PITCH/HEADING), surfaces.ini (extended-0 + ROAD_AGED + GRAVEL, 0 KEY=WALL), ext_config.ini (Water/Shadows/Wind/Seasons/Reflections, clean RainFX/GrassFX), cameras.ini (${forwardMatches.length} aimed cameras)!`
   );
   console.log(`ZIP package created successfully: ${outZip} (${(zipBytes / 1024).toFixed(1)} KB)`);
   fs.unlinkSync(outZip);

@@ -17,7 +17,6 @@ import {
   extractTrackVillageNames,
   TERRAIN_PAD_METERS,
 } from './geometry.js';
-import { fetchDistantElevationGrid } from './distantTerrain.js';
 import { validateTrackGeometryIntegrity } from './validator.js';
 import { validateKn5Buffer, writeKn5Buffer } from './kn5Writer.js';
 import { packageAssettoCorsaZip } from './acPackager.js';
@@ -120,21 +119,14 @@ export function startTrackGenerationJob(req: TrackGenerationRequest): Generation
       pushLog(`Zvolený biom & charakter tratě: ${biome.label}`);
 
       const paddedTerrainBounds = expandBoundsByMeters(req.bounds, TERRAIN_PAD_METERS);
-      setStage(30, 'Stahuji HD ortofoto terénu (ČÚZK ČR / Esri) a 3D vzdálený horizont...');
-      const [satellite, distantElev] = await Promise.all([
-        req.options.includeSatelliteTexture
-          ? fetchSatelliteTexture(paddedTerrainBounds, 2048, pushLog)
-          : Promise.resolve<SatelliteTexture | null>(null),
-        fetchDistantElevationGrid(
-          req.bounds,
-          proj,
-          elevation.getBaseElevation(),
-          req.options.elevationExaggeration ?? 1.0
-        ).catch(() => null),
-      ]);
+      let satellite: SatelliteTexture | null = null;
+      if (req.options.includeSatelliteTexture) {
+        setStage(30, 'Stahuji HD ortofoto terénu (ČÚZK ČR / Esri)...');
+        satellite = await fetchSatelliteTexture(paddedTerrainBounds, 2048, pushLog);
+      }
 
-      setStage(45, 'Vytvářím RGBA masku krajiny (2×2 dlaždice 512×512), obecní cedule a CC0 PBR DDS textury...');
-      const terrainMaskSize = satellite ? 256 : 512;
+      setStage(45, 'Vytvářím 512×512 RGBA masku krajiny, obecní cedule, značky a CC0 PBR DDS textury...');
+      const terrainMaskSize = 512;
       const terrainMaskRgba = buildTerrainMultilayerMask(
         req,
         osm,
@@ -146,7 +138,7 @@ export function startTrackGenerationJob(req: TrackGenerationRequest): Generation
       const villageNames = extractTrackVillageNames(osm, req);
       const texSet = generateTrackTextures(satellite, terrainMaskRgba, terrainMaskSize, biome, villageNames);
 
-      setStage(60, 'Stavím 3D silnice s klopením, 2×2 terén, vzdálené hory, domy a 5-druhové stromy...');
+      setStage(60, 'Stavím 3D silnice, chodníky, domy (s ortofoto střechami), cedule, ploty a 5-druhové stromy...');
       const built = buildTrackGeometry(
         req,
         osm,
@@ -156,8 +148,7 @@ export function startTrackGenerationJob(req: TrackGenerationRequest): Generation
         biome,
         satellite?.sourceLabel ?? 'CC0 PBR Terén',
         pushLog,
-        satellite,
-        distantElev
+        satellite
       );
 
       const geomReport = validateTrackGeometryIntegrity(built);

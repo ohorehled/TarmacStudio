@@ -11,9 +11,6 @@ import { OsmMapData } from '../services/osm.js';
 import { SatelliteTexture } from '../services/satellite.js';
 import { LocalProjection, pointInPolygon } from './projection.js';
 import { BiomeProfile } from './biomes.js';
-import { encodeDdsDXT1, encodeDdsDXT5 } from './ddsEncoder.js';
-import type { VaoBridgeDeck, VaoBuildingBox, VaoSceneContext, VaoTreeInstance } from './vaoBaker.js';
-import { buildDistantTerrainMeshAndTexture, type DistantElevationGrid } from './distantTerrain.js';
 import {
   identityMat4,
   Kn5BlendMode,
@@ -54,31 +51,6 @@ interface RoadSegment2D {
   hasShoulder: boolean;
   isBridge?: boolean;
   layer?: number;
-  roadId?: number;
-  maxEdgeDrop?: number;
-}
-
-interface PendingEdgeQuad {
-  ownRoadId: number;
-  v0: [number, number, number, number, number, number, number, number, number, number];
-  v1: [number, number, number, number, number, number, number, number, number, number];
-  v2: [number, number, number, number, number, number, number, number, number, number];
-  v3: [number, number, number, number, number, number, number, number, number, number];
-  outerMidX: number;
-  outerMidZ: number;
-  innerMidX: number;
-  innerMidZ: number;
-  outerAX: number;
-  outerAZ: number;
-  outerBX: number;
-  outerBZ: number;
-}
-
-interface FilletKeepClearZone {
-  x: number;
-  z: number;
-  radius: number;
-  y: number;
 }
 
 interface CorridorSeg2D {
@@ -303,125 +275,6 @@ function addJunctionApron(
   }
 }
 
-/**
- * Emits smooth curved asphalt corner fillet wedges (3.0–4.5 m radius) rounding sharp T/X intersection corners
- * with world-space planar UVs (x/24, z/24), world +X tangent, and 100% upward +Y winding!
- */
-function addJunctionCornerFillets(
-  acc: MeshAccumulator,
-  j: RoadJunction,
-  spatialGrid: RoadSpatialGrid,
-  keepClearZones: FilletKeepClearZone[]
-): void {
-  if (j.arms.length < 2) return;
-  const sortedRaw = [...j.arms].sort((a, b) => a.angle - b.angle);
-  const arms: Array<{ angle: number; halfW: number }> = [];
-  for (const arm of sortedRaw) {
-    const prev = arms[arms.length - 1];
-    if (prev && Math.abs(arm.angle - prev.angle) < 0.30) {
-      prev.halfW = Math.max(prev.halfW, arm.halfW);
-    } else {
-      arms.push({ angle: arm.angle, halfW: arm.halfW });
-    }
-  }
-  if (arms.length >= 2) {
-    const wrapDiff = arms[0].angle + Math.PI * 2 - arms[arms.length - 1].angle;
-    if (wrapDiff < 0.30) {
-      arms[0].halfW = Math.max(arms[0].halfW, arms[arms.length - 1].halfW);
-      arms.pop();
-    }
-  }
-  if (arms.length < 2) return;
-
-  for (let i = 0; i < arms.length; i++) {
-    const armA = arms[i];
-    const armB = arms[(i + 1) % arms.length];
-    let dAng = armB.angle - armA.angle;
-    if (dAng <= 0) dAng += Math.PI * 2;
-    if (dAng < 0.48 || dAng > 2.40) continue;
-
-    const uAx = Math.cos(armA.angle), uAz = Math.sin(armA.angle);
-    const uBx = Math.cos(armB.angle), uBz = Math.sin(armB.angle);
-    // Perpendiculars pointing INTO the wedge quadrant between armA and armB
-    const nAx = -uAz, nAz = uAx;
-    const nBx = uBz, nBz = -uBx;
-
-    const det = uAz * uBx - uAx * uBz; // = -sin(dAng)
-    if (Math.abs(det) < 0.25) continue;
-
-    const rhsX = nBx * armB.halfW - nAx * armA.halfW;
-    const rhsZ = nBz * armB.halfW - nAz * armA.halfW;
-    const t0 = (rhsX * -uBz - rhsZ * -uBx) / det;
-    const vCornerX = j.cx + nAx * armA.halfW + t0 * uAx;
-    const vCornerZ = j.cz + nAz * armA.halfW + t0 * uAz;
-
-    const radius = Math.max(3.0, Math.min(4.5, Math.min(armA.halfW, armB.halfW) * 1.15));
-    const tanHalf = Math.tan(dAng * 0.5);
-    const dTan = Math.max(1.8, Math.min(6.2, radius / Math.max(0.25, tanHalf)));
-    const rEff = dTan * tanHalf;
-
-    const pTanAx = vCornerX + uAx * dTan;
-    const pTanAz = vCornerZ + uAz * dTan;
-    const pTanBx = vCornerX + uBx * dTan;
-    const pTanBz = vCornerZ + uBz * dTan;
-
-    const oFx = pTanAx + nAx * rEff;
-    const oFz = pTanAz + nAz * rEff;
-
-    // Sample 5 points along the shortest circular arc from pTanA to pTanB
-    const aStart = Math.atan2(pTanAz - oFz, pTanAx - oFx);
-    let aEnd = Math.atan2(pTanBz - oFz, pTanBx - oFx);
-    let aDiff = aEnd - aStart;
-    while (aDiff > Math.PI) aDiff -= Math.PI * 2;
-    while (aDiff < -Math.PI) aDiff += Math.PI * 2;
-
-    const arcPts: Vec2[] = [];
-    const steps = 4;
-    for (let s = 0; s <= steps; s++) {
-      const ang = aStart + (s / steps) * aDiff;
-      arcPts.push({ x: oFx + Math.cos(ang) * rEff, z: oFz + Math.sin(ang) * rEff });
-    }
-
-    // Pivot sits tucked cleanly inside the road intersection edge so the fillet blends without poking out
-    let bisX = nAx + nBx;
-    let bisZ = nAz + nBz;
-    const bisL = Math.hypot(bisX, bisZ) || 1;
-    bisX /= bisL;
-    bisZ /= bisL;
-    const pivX = vCornerX - bisX * 0.65;
-    const pivZ = vCornerZ - bisZ * 0.65;
-
-    const near = spatialGrid.queryNearest(vCornerX, vCornerZ, false);
-    const filletY = near ? near.roadY - 0.006 : j.y + 0.032;
-
-    const pivIdx = acc.addVertex(pivX, filletY, pivZ, 0, 1, 0, pivX / 24.0, pivZ / 24.0, 1, 0, 0);
-    const arcIdx = arcPts.map((p) =>
-      acc.addVertex(p.x, filletY, p.z, 0, 1, 0, p.x / 24.0, p.z / 24.0, 1, 0, 0)
-    );
-
-    for (let s = 0; s < arcPts.length - 1; s++) {
-      const p1 = arcPts[s];
-      const p2 = arcPts[s + 1];
-      const e1x = p1.x - pivX, e1z = p1.z - pivZ;
-      const e2x = p2.x - pivX, e2z = p2.z - pivZ;
-      const ny = e1z * e2x - e1x * e2z;
-      if (ny > 1e-4) {
-        acc.addTriangle(pivIdx, arcIdx[s], arcIdx[s + 1]);
-      } else if (ny < -1e-4) {
-        acc.addTriangle(pivIdx, arcIdx[s + 1], arcIdx[s]);
-      }
-    }
-
-    const midArc = arcPts[Math.floor(arcPts.length / 2)];
-    keepClearZones.push({
-      x: (pivX + midArc.x) * 0.5,
-      z: (pivZ + midArc.z) * 0.5,
-      radius: Math.max(1.8, Math.hypot(pTanAx - pTanBx, pTanAz - pTanBz) * 0.45 + 0.8),
-      y: filletY,
-    });
-  }
-}
-
 function pointToSegDist2D(
   px: number,
   pz: number,
@@ -510,14 +363,7 @@ class MeshAccumulator {
   toKn5Nodes(
     baseName: string,
     materialId: number,
-    opts: {
-      castShadows: boolean;
-      isVisible: boolean;
-      isTransparent: boolean;
-      isRenderable: boolean;
-      lodOut?: number;
-      spatialCellSize?: number;
-    }
+    opts: { castShadows: boolean; isVisible: boolean; isTransparent: boolean; isRenderable: boolean; lodOut?: number }
   ): Kn5Node[] {
     const totalTris = this.indices.length / 3;
     if (totalTris === 0) return [];
@@ -525,107 +371,68 @@ class MeshAccumulator {
     const nodes: Kn5Node[] = [];
     let chunkIndex = 0;
 
-    const emitTriangleList = (triIndices: number[] | null) => {
-      let curPos: number[] = [];
-      let curNorm: number[] = [];
-      let curUv: number[] = [];
-      let curTan: number[] = [];
-      let curIdx: number[] = [];
-      let remap = new Map<number, number>();
+    let curPos: number[] = [];
+    let curNorm: number[] = [];
+    let curUv: number[] = [];
+    let curTan: number[] = [];
+    let curIdx: number[] = [];
+    let remap = new Map<number, number>();
 
-      const flush = () => {
-        if (curIdx.length === 0) return;
-        const mesh: Kn5MeshData = {
-          positions: new Float32Array(curPos),
-          normals: new Float32Array(curNorm),
-          uvs: new Float32Array(curUv),
-          tangents: new Float32Array(curTan),
-          indices: new Uint16Array(curIdx),
-          materialId,
-          castShadows: opts.castShadows,
-          isVisible: opts.isVisible,
-          isTransparent: opts.isTransparent,
-          isRenderable: opts.isRenderable,
-          lodIn: 0,
-          lodOut: opts.lodOut ?? 0,
-        };
-        nodes.push({
-          nodeClass: Kn5NodeClass.Mesh,
-          name: chunkIndex === 0 ? baseName : `${baseName}_${chunkIndex}`,
-          active: true,
-          children: [],
-          mesh,
-        });
-        chunkIndex++;
-        curPos = [];
-        curNorm = [];
-        curUv = [];
-        curTan = [];
-        curIdx = [];
-        remap = new Map<number, number>();
+    const flush = () => {
+      if (curIdx.length === 0) return;
+      const mesh: Kn5MeshData = {
+        positions: new Float32Array(curPos),
+        normals: new Float32Array(curNorm),
+        uvs: new Float32Array(curUv),
+        tangents: new Float32Array(curTan),
+        indices: new Uint16Array(curIdx),
+        materialId,
+        castShadows: opts.castShadows,
+        isVisible: opts.isVisible,
+        isTransparent: opts.isTransparent,
+        isRenderable: opts.isRenderable,
+        lodIn: 0,
+        lodOut: opts.lodOut ?? 0,
       };
-
-      const getMapped = (origIdx: number): number => {
-        const existing = remap.get(origIdx);
-        if (existing !== undefined) return existing;
-        const next = curPos.length / 3;
-        const p = origIdx * 3;
-        const uv = origIdx * 2;
-        curPos.push(this.positions[p], this.positions[p + 1], this.positions[p + 2]);
-        curNorm.push(this.normals[p], this.normals[p + 1], this.normals[p + 2]);
-        curUv.push(this.uvs[uv], this.uvs[uv + 1]);
-        curTan.push(this.tangents[p], this.tangents[p + 1], this.tangents[p + 2]);
-        remap.set(origIdx, next);
-        return next;
-      };
-
-      if (triIndices === null) {
-        for (let t = 0; t < totalTris; t++) {
-          if (remap.size >= MAX_VERTS_PER_KN5_MESH - 3) flush();
-          const a = getMapped(this.indices[t * 3]);
-          const b = getMapped(this.indices[t * 3 + 1]);
-          const c = getMapped(this.indices[t * 3 + 2]);
-          curIdx.push(a, b, c);
-        }
-      } else {
-        for (let k = 0; k < triIndices.length; k++) {
-          if (remap.size >= MAX_VERTS_PER_KN5_MESH - 3) flush();
-          const t = triIndices[k];
-          const a = getMapped(this.indices[t * 3]);
-          const b = getMapped(this.indices[t * 3 + 1]);
-          const c = getMapped(this.indices[t * 3 + 2]);
-          curIdx.push(a, b, c);
-        }
-      }
-      flush();
+      nodes.push({
+        nodeClass: Kn5NodeClass.Mesh,
+        name: chunkIndex === 0 ? baseName : `${baseName}_${chunkIndex}`,
+        active: true,
+        children: [],
+        mesh,
+      });
+      chunkIndex++;
+      curPos = [];
+      curNorm = [];
+      curUv = [];
+      curTan = [];
+      curIdx = [];
+      remap = new Map<number, number>();
     };
 
-    const cellSize = opts.spatialCellSize;
-    if (cellSize && cellSize > 0) {
-      const buckets = new Map<string, number[]>();
-      const pos = this.positions;
-      for (let t = 0; t < totalTris; t++) {
-        const ia = this.indices[t * 3] * 3;
-        const ib = this.indices[t * 3 + 1] * 3;
-        const ic = this.indices[t * 3 + 2] * 3;
-        const cx = Math.floor(((pos[ia] + pos[ib] + pos[ic]) / 3) / cellSize);
-        const cz = Math.floor(((pos[ia + 2] + pos[ib + 2] + pos[ic + 2]) / 3) / cellSize);
-        const key = `${cx},${cz}`;
-        let list = buckets.get(key);
-        if (!list) {
-          list = [];
-          buckets.set(key, list);
-        }
-        list.push(t);
-      }
-      const sortedKeys = Array.from(buckets.keys()).sort();
-      for (const k of sortedKeys) {
-        emitTriangleList(buckets.get(k)!);
-      }
-      return nodes;
-    }
+    const getMapped = (origIdx: number): number => {
+      const existing = remap.get(origIdx);
+      if (existing !== undefined) return existing;
+      const next = curPos.length / 3;
+      const p = origIdx * 3;
+      const uv = origIdx * 2;
+      curPos.push(this.positions[p], this.positions[p + 1], this.positions[p + 2]);
+      curNorm.push(this.normals[p], this.normals[p + 1], this.normals[p + 2]);
+      curUv.push(this.uvs[uv], this.uvs[uv + 1]);
+      curTan.push(this.tangents[p], this.tangents[p + 1], this.tangents[p + 2]);
+      remap.set(origIdx, next);
+      return next;
+    };
 
-    emitTriangleList(null);
+    for (let t = 0; t < totalTris; t++) {
+      if (remap.size >= MAX_VERTS_PER_KN5_MESH - 3) flush();
+      const a = getMapped(this.indices[t * 3]);
+      const b = getMapped(this.indices[t * 3 + 1]);
+      const c = getMapped(this.indices[t * 3 + 2]);
+      curIdx.push(a, b, c);
+    }
+    flush();
+
     return nodes;
   }
 
@@ -758,85 +565,6 @@ class RoadSpatialGrid {
       }
     }
     return minClear;
-  }
-
-  /**
-   * Returns true if world point (x, z) falls inside ANY crossing road other than `ownRoadId`.
-   * Used to cleanly suppress `ROAD_EDGE_DECAL` strips from cutting straight across T/X intersections!
-   */
-  isInsideOtherRoad(x: number, z: number, ownRoadId: number, pad = 0.35): boolean {
-    const cx = Math.floor(x / this.cellSize);
-    const cz = Math.floor(z / this.cellSize);
-    for (let ox = -1; ox <= 1; ox++) {
-      for (let oz = -1; oz <= 1; oz++) {
-        const bucket = this.cells.get(this.cellKey(cx + ox, cz + oz));
-        if (!bucket) continue;
-        for (let i = 0; i < bucket.length; i++) {
-          const s = bucket[i];
-          if (s.roadId === ownRoadId) continue;
-          const vx = s.bx - s.ax;
-          const vz = s.bz - s.az;
-          const len2 = vx * vx + vz * vz;
-          const t = len2 > 1e-6 ? Math.max(0, Math.min(1, ((x - s.ax) * vx + (z - s.az) * vz) / len2)) : 0;
-          const dx = x - (s.ax + vx * t);
-          const dz = z - (s.az + vz * t);
-          const limit = s.halfWidth + pad;
-          if (dx * dx + dz * dz <= limit * limit) return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Finds nearest non-bridge road segment whose heading is roughly aligned with `(dirX, dirZ)` (`|dot| > minAlign`),
-   * used to snap/extend OSM bridge endpoints seamlessly into connecting approach roads!
-   */
-  queryNearestAlignedRoad(
-    x: number,
-    z: number,
-    dirX: number,
-    dirZ: number,
-    maxDist = 14.0,
-    minAlign = 0.50
-  ): { dist: number; roadY: number; px: number; pz: number; seg: RoadSegment2D } | null {
-    const cx = Math.floor(x / this.cellSize);
-    const cz = Math.floor(z / this.cellSize);
-    let bestDist2 = maxDist * maxDist;
-    let bestY = 0;
-    let bestPx = x;
-    let bestPz = z;
-    let bestSeg: RoadSegment2D | null = null;
-
-    for (let ox = -1; ox <= 1; ox++) {
-      for (let oz = -1; oz <= 1; oz++) {
-        const bucket = this.cells.get(this.cellKey(cx + ox, cz + oz));
-        if (!bucket) continue;
-        for (let i = 0; i < bucket.length; i++) {
-          const s = bucket[i];
-          if (s.isBridge) continue;
-          const vx = s.bx - s.ax;
-          const vz = s.bz - s.az;
-          const len = Math.hypot(vx, vz);
-          if (len < 1e-4) continue;
-          const align = Math.abs((vx / len) * dirX + (vz / len) * dirZ);
-          if (align < minAlign) continue;
-          const t = Math.max(0, Math.min(1, ((x - s.ax) * vx + (z - s.az) * vz) / (len * len)));
-          const px = s.ax + vx * t;
-          const pz = s.az + vz * t;
-          const d2 = (x - px) * (x - px) + (z - pz) * (z - pz);
-          if (d2 < bestDist2) {
-            bestDist2 = d2;
-            bestY = s.ay + (s.by - s.ay) * t;
-            bestPx = px;
-            bestPz = pz;
-            bestSeg = s;
-          }
-        }
-      }
-    }
-    if (!bestSeg) return null;
-    return { dist: Math.sqrt(bestDist2), roadY: bestY, px: bestPx, pz: bestPz, seg: bestSeg };
   }
 
   queryNearestGlobal(
@@ -1212,22 +940,8 @@ interface BridgeSupportSite {
   kind: 'pier' | 'abutment';
 }
 
-interface RoadRibbonExtras {
-  roadId: number;
-  pendingEdgeQuads?: PendingEdgeQuad[];
-  wearAcc?: MeshAccumulator | null;
-  skidAcc?: MeshAccumulator | null;
-  emitWear?: boolean;
-  emitSkids?: boolean;
-  isWideRiverAt?: (x: number, z: number) => boolean;
-  vaoBridgeDecks?: VaoBridgeDeck[];
-  outStructureBridgeFlags?: boolean[];
-}
-
 /**
- * Generates a 5-column cambered road ribbon (real 2.0% parabolic crown + smooth curve banking +
- * subtle C1-smooth FFB micro-undulations) + ragged 0.42m asphalt_edge + optional markings,
- * alpha-blended roadwear/skidmarks, and genuine-crossing-only sleek dark 3D bridges!
+ * Generates a realistic road ribbon + feathered alpha-tested asphalt_edge skirt + gravel verge + optional lane markings!
  */
 function addRoadRibbon(
   acc: MeshAccumulator,
@@ -1251,190 +965,26 @@ function addRoadRibbon(
   bridgeSupportSites?: BridgeSupportSite[],
   isInJunction?: (x: number, z: number) => boolean,
   roadLayer = 0,
-  useWorldPlanarUv = true,
-  extras?: RoadRibbonExtras
+  useWorldPlanarUv = true
 ): number {
   if (pts.length < 2) return 0;
 
   const isLoop = closed && pts.length >= 3;
   const ringCount = isLoop ? pts.length + 1 : pts.length;
   const halfW = width * 0.5;
-  const edgeW = 0.42; // Narrow ragged weathered asphalt_edge blending into flush grass!
-  const shoulderW = 0.65;
+  const edgeW = 0.62; // Ragged normal-mapped feathered asphalt_edge blending straight into flush grass!
+  const shoulderW = 0.65; // Subtle flush earth verge only where needed (zero wide brown ramps!)
   const defaultShoulderDrop = -0.14;
-  const ownRoadId = extras?.roadId ?? 0;
-
-  // Pre-pass 1: compute arc distance, tangents, local half-width & signed horizontal curvature per ring
-  const ringDist = new Float32Array(ringCount);
-  const ringRx = new Float32Array(ringCount);
-  const ringRz = new Float32Array(ringCount);
-  const ringHalfW = new Float32Array(ringCount);
-  const ringShoulderW = new Float32Array(ringCount);
-  const rawSignedCurv = new Float32Array(ringCount);
-
   let totalDist = 0;
-  for (let r = 0; r < ringCount; r++) {
-    const i = r % pts.length;
-    const p = pts[i];
-    if (r > 0) {
-      const prevSeg = pts[(r - 1) % pts.length];
-      totalDist += Math.hypot(p.x - prevSeg.x, p.z - prevSeg.z);
-    }
-    ringDist[r] = totalDist;
 
-    const prev = isLoop ? pts[(i - 1 + pts.length) % pts.length] : pts[Math.max(0, i - 1)];
-    const next = isLoop ? pts[(i + 1) % pts.length] : pts[Math.min(pts.length - 1, i + 1)];
-    let tx = next.x - prev.x;
-    let tz = next.z - prev.z;
-    const tlen = Math.hypot(tx, tz) || 1;
-    tx /= tlen;
-    tz /= tlen;
-    ringRx[r] = -tz;
-    ringRz[r] = tx;
+  const leftRoadIdx: number[] = [];
+  const centerRoadIdx: number[] = [];
+  const rightRoadIdx: number[] = [];
 
-    let localHalfW = halfW;
-    let localShoulderW = shoulderW;
-    if (isLoop || (i > 0 && i < pts.length - 1)) {
-      const v1x = p.x - prev.x, v1z = p.z - prev.z;
-      const v2x = next.x - p.x, v2z = next.z - p.z;
-      const l1 = Math.hypot(v1x, v1z) || 1;
-      const l2 = Math.hypot(v2x, v2z) || 1;
-      const dot = Math.max(-1, Math.min(1, (v1x * v2x + v1z * v2z) / (l1 * l2)));
-      if (dot < 0.72) {
-        localHalfW = Math.max(halfW * 0.78, Math.min(halfW, Math.min(l1, l2) * 1.15));
-      }
-      if (dot < 0.88) {
-        localShoulderW = Math.max(1.3, Math.min(shoulderW, Math.min(l1, l2) * 0.9));
-      }
-      const ds = (l1 + l2) * 0.5;
-      if (l1 > 0.1 && l2 > 0.1 && ds > 0.2) {
-        const angle = Math.acos(dot);
-        const crossY = v1x * v2z - v1z * v2x;
-        rawSignedCurv[r] = (crossY >= 0 ? 1 : -1) * (angle / ds);
-      }
-    }
-    ringHalfW[r] = localHalfW;
-    ringShoulderW[r] = localShoulderW;
-  }
-
-  // Smooth signed curvature (5-point moving average ~12 m clothoid ease) + unsigned curve peak for markings/skids
-  const smoothSignedCurv = new Float32Array(ringCount);
-  const smoothAbsCurv = new Float32Array(ringCount);
-  for (let r = 0; r < ringCount; r++) {
-    let sSum = 0;
-    let wSum = 0;
-    for (let k = -2; k <= 2; k++) {
-      let idx = r + k;
-      if (isLoop) idx = ((idx % pts.length) + pts.length) % pts.length;
-      else idx = Math.max(0, Math.min(ringCount - 1, idx));
-      const w = k === 0 ? 3 : Math.abs(k) === 1 ? 2 : 1;
-      sSum += rawSignedCurv[idx] * w;
-      wSum += w;
-    }
-    smoothSignedCurv[r] = sSum / wSum;
-    const cPrev = Math.abs(rawSignedCurv[Math.max(0, r - 1)]);
-    const cCurr = Math.abs(rawSignedCurv[r]);
-    const cNext = Math.abs(rawSignedCurv[Math.min(ringCount - 1, r + 1)]);
-    smoothAbsCurv[r] = Math.max(cCurr, (cPrev + cCurr + cNext) / 3);
-  }
-
-  // Pre-pass 2: Genuine 3D bridge crossing filter (eliminates ugly walls on tiny flat <12 m village culverts!)
-  // ONLY emit 3D bridge deck + sleek dark parapets when spanLen >= 12 m OR wide river >= 6 m OR bare-earth drop >= 1.2 m!
-  const structureBridgeFlags = new Array<boolean>(pts.length).fill(false);
-  if (bridgeFlags && bridgeFlags.length === pts.length) {
-    let idx = 0;
-    while (idx < pts.length) {
-      if (!bridgeFlags[idx]) {
-        idx++;
-        continue;
-      }
-      const spanStart = idx;
-      while (idx < pts.length && bridgeFlags[idx]) idx++;
-      const spanEnd = idx - 1;
-
-      const spanLen = ringDist[spanEnd] - ringDist[spanStart];
-      let maxDrop = 0;
-      let crossesWideRiver = false;
-      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-      let sumDeckY = 0;
-      const cnt = spanEnd - spanStart + 1;
-
-      for (let k = spanStart; k <= spanEnd; k++) {
-        const pk = pts[k];
-        const deckY = pk.y + yOffset;
-        sumDeckY += deckY;
-        const hwK = ringHalfW[k] + 0.64;
-        if (pk.x - hwK < minX) minX = pk.x - hwK;
-        if (pk.x + hwK > maxX) maxX = pk.x + hwK;
-        if (pk.z - hwK < minZ) minZ = pk.z - hwK;
-        if (pk.z + hwK > maxZ) maxZ = pk.z + hwK;
-        if (sampleGroundY) {
-          const drop = deckY - sampleGroundY(pk.x, pk.z);
-          if (drop > maxDrop) maxDrop = drop;
-        }
-        if (extras?.isWideRiverAt?.(pk.x, pk.z)) {
-          crossesWideRiver = true;
-        }
-      }
-
-      const isGenuineBridge = spanLen >= 12.0 || crossesWideRiver || maxDrop >= 1.2;
-      if (isGenuineBridge) {
-        for (let k = spanStart; k <= spanEnd; k++) structureBridgeFlags[k] = true;
-        if (extras?.vaoBridgeDecks && cnt > 0) {
-          extras.vaoBridgeDecks.push({ minX, maxX, minZ, maxZ, deckY: sumDeckY / cnt });
-        }
-      }
-    }
-  }
-  if (extras?.outStructureBridgeFlags) {
-    extras.outStructureBridgeFlags.length = 0;
-    for (let k = 0; k < structureBridgeFlags.length; k++) extras.outStructureBridgeFlags.push(structureBridgeFlags[k]);
-  }
-
-  // Compute smooth curve banking (superelevation ±1.5–3.0%), eased smoothly to 0% inside junctions & bridges!
-  const ringInJunc = new Uint8Array(ringCount);
-  const ringNearBridge = new Uint8Array(ringCount);
-  const rawBankSlope = new Float32Array(ringCount);
-  for (let r = 0; r < ringCount; r++) {
-    const i = r % pts.length;
-    const p = pts[i];
-    const inJ = Boolean(isInJunction && isInJunction(p.x, p.z));
-    const nearB =
-      structureBridgeFlags[i] ||
-      structureBridgeFlags[Math.max(0, i - 1)] ||
-      structureBridgeFlags[Math.min(pts.length - 1, i + 1)];
-    ringInJunc[r] = inJ ? 1 : 0;
-    ringNearBridge[r] = nearB ? 1 : 0;
-    if (!inJ && !nearB) {
-      const absK = Math.abs(smoothSignedCurv[r]);
-      if (absK > 0.004) {
-        const bankMag = Math.min(0.030, (absK - 0.004) * 1.35 + 0.012 * smoothstep(0.004, 0.012, absK));
-        const maxBankByDrop = 0.085 / Math.max(1.5, ringHalfW[r]);
-        rawBankSlope[r] = Math.sign(smoothSignedCurv[r]) * Math.min(bankMag, maxBankByDrop);
-      }
-    }
-  }
-  const ringBankSlope = new Float32Array(ringCount);
-  for (let r = 0; r < ringCount; r++) {
-    if (ringInJunc[r] || ringNearBridge[r]) {
-      ringBankSlope[r] = 0;
-      continue;
-    }
-    const bPrev = rawBankSlope[Math.max(0, r - 1)];
-    const bCurr = rawBankSlope[r];
-    const bNext = rawBankSlope[Math.min(ringCount - 1, r + 1)];
-    ringBankSlope[r] = bPrev * 0.25 + bCurr * 0.50 + bNext * 0.25;
-  }
-
-  // 5-column road vertex index arrays: [-halfW, -0.5*halfW, 0, +0.5*halfW, +halfW]
-  const colLL: number[] = [];
-  const colML: number[] = [];
-  const colC: number[] = [];
-  const colMR: number[] = [];
-  const colRR: number[] = [];
-
-  const leftEdgePos: Array<{ ix: number; iy: number; iz: number; ox: number; oy: number; oz: number; vUv: number }> = [];
-  const rightEdgePos: Array<{ ix: number; iy: number; iz: number; ox: number; oy: number; oz: number; vUv: number }> = [];
+  const leftEdgeIn: number[] = [];
+  const leftEdgeOut: number[] = [];
+  const rightEdgeIn: number[] = [];
+  const rightEdgeOut: number[] = [];
 
   const leftShIn: number[] = [];
   const leftShOut: number[] = [];
@@ -1446,58 +996,27 @@ function addRoadRibbon(
   const rightKerbInner: number[] = [];
   const rightKerbOuter: number[] = [];
 
-  interface SegMeta {
+  const segMeta: Array<{
     p: Vec3;
     rx: number;
     rz: number;
     py: number;
     basePy: number;
     crown: number;
-    bankSlope: number;
-    undulEase: number;
     dist: number;
     isBridge: boolean;
     localHalfW: number;
-  }
-  const segMeta: SegMeta[] = [];
-
-  const evalSurfaceY = (m: SegMeta, s: number): number => {
-    const crownTerm = m.crown * (1 - s * s);
-    const bankTerm = -m.bankSlope * (s * m.localHalfW);
-    const phaseLR = s * 0.65;
-    const microY =
-      m.undulEase *
-      (Math.sin(m.dist * 1.3962634 + phaseLR) * 0.0014 +
-        Math.sin(m.dist * 0.6613879 + phaseLR * 0.8 + 1.3) * 0.0018 +
-        Math.sin(m.dist * 0.3695991 + phaseLR * 0.5 + 2.7) * 0.0013);
-    return m.basePy + crownTerm + bankTerm + microY;
-  };
+  }> = [];
 
   for (let r = 0; r < ringCount; r++) {
     const i = r % pts.length;
     const p = pts[i];
-    const ptIsBridge = structureBridgeFlags[i];
-    const rx = ringRx[r];
-    const rz = ringRz[r];
-    const localHalfW = ringHalfW[r];
-    const localShoulderW = ringShoulderW[r];
-    const dist = ringDist[r];
-    const vCoord = dist / 9.0;
-    const py = p.y + yOffset;
-    const inJuncR = ringInJunc[r] === 1;
-    // Authentic 2.0% parabolic road crown (~5-7 cm on 6 m road), easing softly to 1.2 cm inside junctions
-    const crown = inJuncR ? 0.012 : Math.min(0.075, Math.max(0.035, 0.02 * localHalfW));
-    const bankSlope = ringBankSlope[r];
-    const undulEase = inJuncR || ringNearBridge[r] === 1 ? 0.0 : 1.0;
-
+    const ptIsBridge = Boolean(bridgeFlags?.[i]);
     if (r > 0) {
       const prevIdx = (r - 1) % pts.length;
       const prevSeg = pts[prevIdx];
-      const segIsBridge = Boolean(structureBridgeFlags[prevIdx] || ptIsBridge);
-      const maxEdgeDrop = Math.max(
-        Math.abs(ringBankSlope[r - 1] * ringHalfW[r - 1]),
-        Math.abs(bankSlope * localHalfW)
-      );
+      const segIsBridge = Boolean(bridgeFlags?.[prevIdx] || ptIsBridge);
+      totalDist += Math.hypot(p.x - prevSeg.x, p.z - prevSeg.z);
       spatialGrid.addSegment({
         ax: prevSeg.x,
         az: prevSeg.z,
@@ -1510,32 +1029,49 @@ function addRoadRibbon(
         hasShoulder: shoulderAcc !== null && !segIsBridge,
         isBridge: segIsBridge,
         layer: roadLayer,
-        roadId: ownRoadId,
-        maxEdgeDrop,
       });
     }
 
-    const meta: SegMeta = {
-      p,
-      rx,
-      rz,
-      py: py + crown,
-      basePy: py,
-      crown,
-      bankSlope,
-      undulEase,
-      dist,
-      isBridge: ptIsBridge,
-      localHalfW,
-    };
-    segMeta.push(meta);
+    const prev = isLoop ? pts[(i - 1 + pts.length) % pts.length] : pts[Math.max(0, i - 1)];
+    const next = isLoop ? pts[(i + 1) % pts.length] : pts[Math.min(pts.length - 1, i + 1)];
+    let tx = next.x - prev.x;
+    let tz = next.z - prev.z;
+    const tlen = Math.hypot(tx, tz) || 1;
+    tx /= tlen;
+    tz /= tlen;
+    const rx = -tz;
+    const rz = tx;
+
+    const vCoord = totalDist / 9.0;
+    const py = p.y + yOffset;
+    const crown = isMainRoute ? 0.015 : 0.010;
+
+    // Anti-fold protection on tight hairpins: shrink local half-width & shoulder so edges never fold across the opposite lane
+    let localHalfW = halfW;
+    let localShoulderW = shoulderW;
+    if (isLoop || (i > 0 && i < pts.length - 1)) {
+      const a = prev, c = next;
+      const v1x = p.x - a.x, v1z = p.z - a.z;
+      const v2x = c.x - p.x, v2z = c.z - p.z;
+      const l1 = Math.hypot(v1x, v1z) || 1;
+      const l2 = Math.hypot(v2x, v2z) || 1;
+      const dot = Math.max(-1, Math.min(1, (v1x * v2x + v1z * v2z) / (l1 * l2)));
+      if (dot < 0.72) {
+        localHalfW = Math.max(halfW * 0.78, Math.min(halfW, Math.min(l1, l2) * 1.15));
+      }
+      if (dot < 0.88) {
+        localShoulderW = Math.max(1.3, Math.min(shoulderW, Math.min(l1, l2) * 0.9));
+      }
+    }
+
+    segMeta.push({ p, rx, rz, py: py + crown, basePy: py, crown, dist: totalDist, isBridge: ptIsBridge, localHalfW });
 
     let lRoadX = p.x - rx * localHalfW;
     let lRoadZ = p.z - rz * localHalfW;
     let rRoadX = p.x + rx * localHalfW;
     let rRoadZ = p.z + rz * localHalfW;
 
-    // Anti-fold guard on tight hairpins: ensure outer/inner edges NEVER cross behind previous ring!
+    // Anti-fold guard on tight hairpins: ensure inner edge NEVER crosses behind previous ring!
     if (r > 0) {
       const prevMeta = segMeta[r - 1];
       const fdx = p.x - prevMeta.p.x;
@@ -1543,15 +1079,19 @@ function addRoadRibbon(
       const fLen = Math.hypot(fdx, fdz) || 1;
       const fx = fdx / fLen;
       const fz = fdz / fLen;
-      const pLIdx = colLL[r - 1] * 3;
-      const progL = (lRoadX - acc.positions[pLIdx]) * fx + (lRoadZ - acc.positions[pLIdx + 2]) * fz;
+      const pLIdx = leftRoadIdx[r - 1] * 3;
+      const pLX = acc.positions[pLIdx];
+      const pLZ = acc.positions[pLIdx + 2];
+      const progL = (lRoadX - pLX) * fx + (lRoadZ - pLZ) * fz;
       if (progL < 0.08) {
         const push = 0.08 - progL;
         lRoadX += fx * push;
         lRoadZ += fz * push;
       }
-      const pRIdx = colRR[r - 1] * 3;
-      const progR = (rRoadX - acc.positions[pRIdx]) * fx + (rRoadZ - acc.positions[pRIdx + 2]) * fz;
+      const pRIdx = rightRoadIdx[r - 1] * 3;
+      const pRX = acc.positions[pRIdx];
+      const pRZ = acc.positions[pRIdx + 2];
+      const progR = (rRoadX - pRX) * fx + (rRoadZ - pRZ) * fz;
       if (progR < 0.08) {
         const push = 0.08 - progR;
         rRoadX += fx * push;
@@ -1559,72 +1099,39 @@ function addRoadRibbon(
       }
     }
 
-    const mlX = (lRoadX + p.x) * 0.5;
-    const mlZ = (lRoadZ + p.z) * 0.5;
-    const mrX = (p.x + rRoadX) * 0.5;
-    const mrZ = (p.z + rRoadZ) * 0.5;
+    if (useWorldPlanarUv) {
+      // World-space planar UVs (x/24, z/24) + world +X tangent eliminate ALL junction UV seams & hairpin stretching!
+      leftRoadIdx.push(acc.addVertex(lRoadX, py, lRoadZ, -rx * 0.012, 0.9999, -rz * 0.012, lRoadX / 24.0, lRoadZ / 24.0, 1, 0, 0));
+      centerRoadIdx.push(acc.addVertex(p.x, py + crown, p.z, 0, 1, 0, p.x / 24.0, p.z / 24.0, 1, 0, 0));
+      rightRoadIdx.push(acc.addVertex(rRoadX, py, rRoadZ, rx * 0.012, 0.9999, rz * 0.012, rRoadX / 24.0, rRoadZ / 24.0, 1, 0, 0));
+    } else {
+      leftRoadIdx.push(acc.addVertex(lRoadX, py, lRoadZ, -rx * 0.012, 0.9999, -rz * 0.012, 0.0, vCoord, rx, 0, rz));
+      centerRoadIdx.push(acc.addVertex(p.x, py + crown, p.z, 0, 1, 0, 0.5, vCoord, rx, 0, rz));
+      rightRoadIdx.push(acc.addVertex(rRoadX, py, rRoadZ, rx * 0.012, 0.9999, rz * 0.012, 1.0, vCoord, rx, 0, rz));
+    }
 
-    const addRoadColVertex = (vx: number, vz: number, s: number, uRibbon: number): number => {
-      const vy = evalSurfaceY(meta, s);
-      // Analytical cross-section slope dy/dl = -2*crown*s/halfW - bankSlope -> outward +Y normal
-      const slopeLat = (-2 * crown * s) / Math.max(0.5, localHalfW) - bankSlope;
-      let nx = -rx * slopeLat;
-      let ny = 1.0;
-      let nz = -rz * slopeLat;
-      const nLen = Math.hypot(nx, ny, nz) || 1;
-      nx /= nLen;
-      ny /= nLen;
-      nz /= nLen;
-      if (useWorldPlanarUv) {
-        return acc.addVertex(vx, vy, vz, nx, ny, nz, vx / 24.0, vz / 24.0, 1, 0, 0);
-      }
-      return acc.addVertex(vx, vy, vz, nx, ny, nz, uRibbon, vCoord, rx, 0, rz);
-    };
-
-    colLL.push(addRoadColVertex(lRoadX, lRoadZ, -1.0, 0.0));
-    colML.push(addRoadColVertex(mlX, mlZ, -0.5, 0.25));
-    colC.push(addRoadColVertex(p.x, p.z, 0.0, 0.5));
-    colMR.push(addRoadColVertex(mrX, mrZ, 0.5, 0.75));
-    colRR.push(addRoadColVertex(rRoadX, rRoadZ, 1.0, 1.0));
-
-    // Narrow 0.42 m ragged weathered asphalt edge anchored to banked edge heights (filtered against crossing roads post-pass!)
+    // Feathered alpha-tested ragged asphalt edge blending onto gravel/grass
     if (edgeAcc && !hasSidewalk) {
       let lEx = lRoadX - rx * edgeW;
       let lEz = lRoadZ - rz * edgeW;
       let rEx = rRoadX + rx * edgeW;
       let rEz = rRoadZ + rz * edgeW;
-      if (r > 0 && leftEdgePos.length > 0) {
+      if (r > 0 && leftEdgeOut.length > 0) {
         const prevMeta = segMeta[r - 1];
         const fdx = p.x - prevMeta.p.x, fdz = p.z - prevMeta.p.z;
         const fLen = Math.hypot(fdx, fdz) || 1;
         const fx = fdx / fLen, fz = fdz / fLen;
-        const prevL = leftEdgePos[r - 1];
-        const progLE = (lEx - prevL.ox) * fx + (lEz - prevL.oz) * fz;
+        const pLE = leftEdgeOut[r - 1] * 3;
+        const progLE = (lEx - edgeAcc.positions[pLE]) * fx + (lEz - edgeAcc.positions[pLE + 2]) * fz;
         if (progLE < 0.06) { lEx += fx * (0.06 - progLE); lEz += fz * (0.06 - progLE); }
-        const prevR = rightEdgePos[r - 1];
-        const progRE = (rEx - prevR.ox) * fx + (rEz - prevR.oz) * fz;
+        const pRE = rightEdgeOut[r - 1] * 3;
+        const progRE = (rEx - edgeAcc.positions[pRE]) * fx + (rEz - edgeAcc.positions[pRE + 2]) * fz;
         if (progRE < 0.06) { rEx += fx * (0.06 - progRE); rEz += fz * (0.06 - progRE); }
       }
-      const lEdgeY = evalSurfaceY(meta, -1.0);
-      const rEdgeY = evalSurfaceY(meta, 1.0);
-      leftEdgePos.push({
-        ix: lRoadX + rx * 0.04,
-        iy: lEdgeY + 0.006,
-        iz: lRoadZ + rz * 0.04,
-        ox: lEx,
-        oy: lEdgeY - 0.042,
-        oz: lEz,
-        vUv: vCoord * 1.4,
-      });
-      rightEdgePos.push({
-        ix: rRoadX - rx * 0.04,
-        iy: rEdgeY + 0.006,
-        iz: rRoadZ - rz * 0.04,
-        ox: rEx,
-        oy: rEdgeY - 0.042,
-        oz: rEz,
-        vUv: vCoord * 1.4,
-      });
+      leftEdgeIn.push(edgeAcc.addVertex(lRoadX + rx * 0.05, py + 0.008, lRoadZ + rz * 0.05, 0, 1, 0, 0.0, vCoord * 1.4, rx, 0, rz));
+      leftEdgeOut.push(edgeAcc.addVertex(lEx, py - 0.042, lEz, -rx * 0.08, 0.996, -rz * 0.08, 1.0, vCoord * 1.4, rx, 0, rz));
+      rightEdgeIn.push(edgeAcc.addVertex(rRoadX - rx * 0.05, py + 0.008, rRoadZ - rz * 0.05, 0, 1, 0, 0.0, vCoord * 1.4, rx, 0, rz));
+      rightEdgeOut.push(edgeAcc.addVertex(rEx, py - 0.042, rEz, rx * 0.08, 0.996, rz * 0.08, 1.0, vCoord * 1.4, rx, 0, rz));
     }
 
     if (shoulderAcc) {
@@ -1644,6 +1151,7 @@ function addRoadRibbon(
         const progRS = (rOutX - shoulderAcc.positions[pRS]) * fx + (rOutZ - shoulderAcc.positions[pRS + 2]) * fz;
         if (progRS < 0.08) { rOutX += fx * (0.08 - progRS); rOutZ += fz * (0.08 - progRS); }
       }
+      // Deep grounded shoulder skirt: follows downhill slopes down to -4.2m so road edges NEVER float above hillsides!
       const lOutY = sampleGroundY
         ? Math.max(py - 4.2, Math.min(py - 0.24, sampleGroundY(lOutX, lOutZ) - 0.42))
         : py + defaultShoulderDrop;
@@ -1676,67 +1184,19 @@ function addRoadRibbon(
   let distSincePier = 999;
 
   for (let i = 0; i < ringCount - 1; i++) {
-    // 4 upward-wound quads across the 5-column cambered carriageway
-    acc.addUpwardQuad(colLL[i], colML[i], colML[i + 1], colLL[i + 1]);
-    acc.addUpwardQuad(colML[i], colC[i], colC[i + 1], colML[i + 1]);
-    acc.addUpwardQuad(colC[i], colMR[i], colMR[i + 1], colC[i + 1]);
-    acc.addUpwardQuad(colMR[i], colRR[i], colRR[i + 1], colMR[i + 1]);
+    acc.addUpwardQuad(leftRoadIdx[i], centerRoadIdx[i], centerRoadIdx[i + 1], leftRoadIdx[i + 1]);
+    acc.addUpwardQuad(centerRoadIdx[i], rightRoadIdx[i], rightRoadIdx[i + 1], centerRoadIdx[i + 1]);
 
     const m0 = segMeta[i];
     const m1 = segMeta[i + 1];
     const segIsBridge = m0.isBridge || m1.isBridge;
     const midX = (m0.p.x + m1.p.x) * 0.5;
     const midZ = (m0.p.z + m1.p.z) * 0.5;
-    const inJunc = Boolean(
-      isInJunction && (isInJunction(midX, midZ) || isInJunction(m0.p.x, m0.p.z) || isInJunction(m1.p.x, m1.p.z))
-    );
+    const inJunc = Boolean(isInJunction && (isInJunction(midX, midZ) || isInJunction(m0.p.x, m0.p.z) || isInJunction(m1.p.x, m1.p.z)));
 
     if (edgeAcc && !hasSidewalk && !segIsBridge) {
-      const l0 = leftEdgePos[i], l1 = leftEdgePos[i + 1];
-      const r0 = rightEdgePos[i], r1 = rightEdgePos[i + 1];
-      if (extras?.pendingEdgeQuads) {
-        extras.pendingEdgeQuads.push({
-          ownRoadId,
-          v0: [l0.ox, l0.oy, l0.oz, -m0.rx * 0.08, 0.996, -m0.rz * 0.08, 1.0, l0.vUv, m0.rx, m0.rz],
-          v1: [l0.ix, l0.iy, l0.iz, 0, 1, 0, 0.0, l0.vUv, m0.rx, m0.rz],
-          v2: [l1.ix, l1.iy, l1.iz, 0, 1, 0, 0.0, l1.vUv, m1.rx, m1.rz],
-          v3: [l1.ox, l1.oy, l1.oz, -m1.rx * 0.08, 0.996, -m1.rz * 0.08, 1.0, l1.vUv, m1.rx, m1.rz],
-          outerMidX: (l0.ox + l1.ox) * 0.5,
-          outerMidZ: (l0.oz + l1.oz) * 0.5,
-          innerMidX: (l0.ix + l1.ix) * 0.5,
-          innerMidZ: (l0.iz + l1.iz) * 0.5,
-          outerAX: l0.ox,
-          outerAZ: l0.oz,
-          outerBX: l1.ox,
-          outerBZ: l1.oz,
-        });
-        extras.pendingEdgeQuads.push({
-          ownRoadId,
-          v0: [r0.ix, r0.iy, r0.iz, 0, 1, 0, 0.0, r0.vUv, m0.rx, m0.rz],
-          v1: [r0.ox, r0.oy, r0.oz, m0.rx * 0.08, 0.996, m0.rz * 0.08, 1.0, r0.vUv, m0.rx, m0.rz],
-          v2: [r1.ox, r1.oy, r1.oz, m1.rx * 0.08, 0.996, m1.rz * 0.08, 1.0, r1.vUv, m1.rx, m1.rz],
-          v3: [r1.ix, r1.iy, r1.iz, 0, 1, 0, 0.0, r1.vUv, m1.rx, m1.rz],
-          outerMidX: (r0.ox + r1.ox) * 0.5,
-          outerMidZ: (r0.oz + r1.oz) * 0.5,
-          innerMidX: (r0.ix + r1.ix) * 0.5,
-          innerMidZ: (r0.iz + r1.iz) * 0.5,
-          outerAX: r0.ox,
-          outerAZ: r0.oz,
-          outerBX: r1.ox,
-          outerBZ: r1.oz,
-        });
-      } else {
-        const la = edgeAcc.addVertex(l0.ox, l0.oy, l0.oz, -m0.rx * 0.08, 0.996, -m0.rz * 0.08, 1.0, l0.vUv, m0.rx, 0, m0.rz);
-        const lb = edgeAcc.addVertex(l0.ix, l0.iy, l0.iz, 0, 1, 0, 0.0, l0.vUv, m0.rx, 0, m0.rz);
-        const lc = edgeAcc.addVertex(l1.ix, l1.iy, l1.iz, 0, 1, 0, 0.0, l1.vUv, m1.rx, 0, m1.rz);
-        const ld = edgeAcc.addVertex(l1.ox, l1.oy, l1.oz, -m1.rx * 0.08, 0.996, -m1.rz * 0.08, 1.0, l1.vUv, m1.rx, 0, m1.rz);
-        edgeAcc.addUpwardQuad(la, lb, lc, ld);
-        const ra = edgeAcc.addVertex(r0.ix, r0.iy, r0.iz, 0, 1, 0, 0.0, r0.vUv, m0.rx, 0, m0.rz);
-        const rb = edgeAcc.addVertex(r0.ox, r0.oy, r0.oz, m0.rx * 0.08, 0.996, m0.rz * 0.08, 1.0, r0.vUv, m0.rx, 0, m0.rz);
-        const rc = edgeAcc.addVertex(r1.ox, r1.oy, r1.oz, m1.rx * 0.08, 0.996, m1.rz * 0.08, 1.0, r1.vUv, m1.rx, 0, m1.rz);
-        const rd = edgeAcc.addVertex(r1.ix, r1.iy, r1.iz, 0, 1, 0, 0.0, r1.vUv, m1.rx, 0, m1.rz);
-        edgeAcc.addUpwardQuad(ra, rb, rc, rd);
-      }
+      edgeAcc.addUpwardQuad(leftEdgeOut[i], leftEdgeIn[i], leftEdgeIn[i + 1], leftEdgeOut[i + 1]);
+      edgeAcc.addUpwardQuad(rightEdgeIn[i], rightEdgeOut[i], rightEdgeOut[i + 1], rightEdgeIn[i + 1]);
     }
     if (shoulderAcc && !segIsBridge) {
       shoulderAcc.addUpwardQuad(leftShOut[i], leftShIn[i], leftShIn[i + 1], leftShOut[i + 1]);
@@ -1747,105 +1207,51 @@ function addRoadRibbon(
       kerbAcc.addUpwardQuad(rightKerbInner[i], rightKerbOuter[i], rightKerbOuter[i + 1], rightKerbInner[i + 1]);
     }
 
-    // 3D Concrete Bridge Structure (ONLY on genuine crossings >= 12 m / wide river >= 6 m / drop >= 1.2 m!)
-    // Sleek solid low dark concrete/stone parapet (h=0.62 m, thick=0.36 m, flush with deck, grounded -1.5 m end walls!)
+    // 3D Concrete Bridge Structure: solid deck slab fascia, outside safety parapets & river piers!
     if (segIsBridge && bridgeDeckAcc && bridgeParapetAcc) {
       const segLen = Math.hypot(m1.p.x - m0.p.x, m1.p.z - m0.p.z);
       if (segLen > 0.2) {
         const fx = (m1.p.x - m0.p.x) / segLen;
         const fz = (m1.p.z - m0.p.z) / segLen;
-        const pIn = Math.max(m0.localHalfW, m1.localHalfW) + 0.28;
-        const pThick = 0.36;
-        const pOut = pIn + pThick; // Flush with outer deck fascia (NO razor-thin overhang wings!)
-        const deckHalfW = pOut;
-        const deckThick = 0.68;
-        const pH = 0.62;
+        const deckHalfW = Math.max(m0.localHalfW, m1.localHalfW) + 0.56;
+        const deckThick = 0.70;
         const u0 = m0.dist / 4.0;
         const u1 = m1.dist / 4.0;
 
+        // Left & right deck side fascia beams + bottom soffit slab
         const l0x = m0.p.x - m0.rx * deckHalfW, l0z = m0.p.z - m0.rz * deckHalfW;
         const l1x = m1.p.x - m1.rx * deckHalfW, l1z = m1.p.z - m1.rz * deckHalfW;
         const r0x = m0.p.x + m0.rx * deckHalfW, r0z = m0.p.z + m0.rz * deckHalfW;
         const r1x = m1.p.x + m1.rx * deckHalfW, r1z = m1.p.z + m1.rz * deckHalfW;
-        const y0Top = m0.basePy - 0.02, y1Top = m1.basePy - 0.02;
+        const y0Top = m0.py - 0.02, y1Top = m1.py - 0.02;
         const y0Bot = y0Top - deckThick, y1Bot = y1Top - deckThick;
 
-        // Helper: emits a quad with exact geometric outward face normal & per-triangle verified winding (badWinding === 0!)
-        const emitOrientedQuad = (
-          targetAcc: MeshAccumulator,
-          p0: [number, number, number],
-          p1: [number, number, number],
-          p2: [number, number, number],
-          p3: [number, number, number],
-          uv0: [number, number],
-          uv1: [number, number],
-          uv2: [number, number],
-          uv3: [number, number],
-          refNx: number,
-          refNy: number,
-          refNz: number
-        ) => {
-          const e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
-          const e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
-          let fnx = e1y * e2z - e1z * e2y;
-          let fny = e1z * e2x - e1x * e2z;
-          let fnz = e1x * e2y - e1y * e2x;
-          const fl = Math.hypot(fnx, fny, fnz);
-          if (fl < 1e-5) return;
-          fnx /= fl; fny /= fl; fnz /= fl;
-          if (fnx * refNx + fny * refNy + fnz * refNz < 0) {
-            fnx = -fnx; fny = -fny; fnz = -fnz;
-          }
-          const v0 = targetAcc.addVertex(p0[0], p0[1], p0[2], fnx, fny, fnz, uv0[0], uv0[1]);
-          const v1 = targetAcc.addVertex(p1[0], p1[1], p1[2], fnx, fny, fnz, uv1[0], uv1[1]);
-          const v2 = targetAcc.addVertex(p2[0], p2[1], p2[2], fnx, fny, fnz, uv2[0], uv2[1]);
-          const v3 = targetAcc.addVertex(p3[0], p3[1], p3[2], fnx, fny, fnz, uv3[0], uv3[1]);
-          const emitTri = (
-            ia: number, ib: number, ic: number,
-            pa: [number, number, number], pb: [number, number, number], pc: [number, number, number]
-          ) => {
-            const ax = pb[0] - pa[0], ay = pb[1] - pa[1], az = pb[2] - pa[2];
-            const bx = pc[0] - pa[0], by = pc[1] - pa[1], bz = pc[2] - pa[2];
-            const cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
-            const d = cx * fnx + cy * fny + cz * fnz;
-            if (d > 1e-6) targetAcc.addTriangle(ia, ib, ic);
-            else if (d < -1e-6) targetAcc.addTriangle(ia, ic, ib);
-          };
-          emitTri(v0, v1, v2, p0, p1, p2);
-          emitTri(v0, v2, v3, p0, p2, p3);
-        };
+        // Left side beam
+        const ls0 = bridgeDeckAcc.addVertex(l1x, y1Bot, l1z, -m1.rx, 0, -m1.rz, u1, 1);
+        const ls1 = bridgeDeckAcc.addVertex(l0x, y0Bot, l0z, -m0.rx, 0, -m0.rz, u0, 1);
+        const ls2 = bridgeDeckAcc.addVertex(l0x, y0Top, l0z, -m0.rx, 0, -m0.rz, u0, 0);
+        const ls3 = bridgeDeckAcc.addVertex(l1x, y1Top, l1z, -m1.rx, 0, -m1.rz, u1, 0);
+        bridgeDeckAcc.addQuad(ls0, ls1, ls2, ls3);
 
-        const progLeft = (l1x - l0x) * fx + (l1z - l0z) * fz;
-        const progRight = (r1x - r0x) * fx + (r1z - r0z) * fz;
-        if (progLeft > 0.05) {
-          emitOrientedQuad(
-            bridgeDeckAcc,
-            [l1x, y1Bot, l1z], [l0x, y0Bot, l0z], [l0x, y0Top, l0z], [l1x, y1Top, l1z],
-            [u1, 1], [u0, 1], [u0, 0], [u1, 0],
-            -m0.rx, 0, -m0.rz
-          );
-        }
-        if (progRight > 0.05) {
-          emitOrientedQuad(
-            bridgeDeckAcc,
-            [r0x, y0Bot, r0z], [r1x, y1Bot, r1z], [r1x, y1Top, r1z], [r0x, y0Top, r0z],
-            [u0, 1], [u1, 1], [u1, 0], [u0, 0],
-            m0.rx, 0, m0.rz
-          );
-        }
-        if (progLeft > 0.05 && progRight > 0.05) {
-          emitOrientedQuad(
-            bridgeDeckAcc,
-            [l0x, y0Bot, l0z], [l1x, y1Bot, l1z], [r1x, y1Bot, r1z], [r0x, y0Bot, r0z],
-            [0, u0], [0, u1], [1, u1], [1, u0],
-            0, -1, 0
-          );
-        }
+        // Right side beam
+        const rs0 = bridgeDeckAcc.addVertex(r0x, y0Bot, r0z, m0.rx, 0, m0.rz, u0, 1);
+        const rs1 = bridgeDeckAcc.addVertex(r1x, y1Bot, r1z, m1.rx, 0, m1.rz, u1, 1);
+        const rs2 = bridgeDeckAcc.addVertex(r1x, y1Top, r1z, m1.rx, 0, m1.rz, u1, 0);
+        const rs3 = bridgeDeckAcc.addVertex(r0x, y0Top, r0z, m0.rx, 0, m0.rz, u0, 0);
+        bridgeDeckAcc.addQuad(rs0, rs1, rs2, rs3);
 
-        const prevWasBridge = i > 0 && (segMeta[i - 1].isBridge || segMeta[i].isBridge) && structureBridgeFlags[i - 1];
-        const nextIsBridge =
-          i + 2 < ringCount && (structureBridgeFlags[(i + 1) % pts.length] || structureBridgeFlags[(i + 2) % pts.length]);
+        // Bottom deck underside (visible from valley/river below)
+        const b0 = bridgeDeckAcc.addVertex(l0x, y0Bot, l0z, 0, -1, 0, 0, u0);
+        const b1 = bridgeDeckAcc.addVertex(r0x, y0Bot, r0z, 0, -1, 0, 1, u0);
+        const b2 = bridgeDeckAcc.addVertex(r1x, y1Bot, r1z, 0, -1, 0, 1, u1);
+        const b3 = bridgeDeckAcc.addVertex(l1x, y1Bot, l1z, 0, -1, 0, 0, u1);
+        bridgeDeckAcc.addQuad(b0, b3, b2, b1);
 
+        // Concrete bridge parapets strictly OUTSIDE the driving width AND interrupted at junctions (NEVER across roads!)
+        // Verified outward right-handed winding: cross(F, Up) = +R, cross(-F, Up) = -R!
+        const pIn = Math.max(m0.localHalfW, m1.localHalfW) + 0.32;
+        const pOut = pIn + 0.24;
+        const pH = 0.86;
         if (!inJunc) {
           for (const side of [-1, 1] as const) {
             const i0x = m0.p.x + m0.rx * pIn * side, i0z = m0.p.z + m0.rz * pIn * side;
@@ -1853,49 +1259,38 @@ function addRoadRibbon(
             const o0x = m0.p.x + m0.rx * pOut * side, o0z = m0.p.z + m0.rz * pOut * side;
             const o1x = m1.p.x + m1.rx * pOut * side, o1z = m1.p.z + m1.rz * pOut * side;
 
-            if (isInJunction && isInJunction((o0x + o1x) * 0.5, (o0z + o1z) * 0.5)) continue;
-            if ((i1x - i0x) * fx + (i1z - i0z) * fz <= 0.05 || (o1x - o0x) * fx + (o1z - o0z) * fz <= 0.05) continue;
+            // Skip parapet side if a junction lies immediately adjacent on that side
+            if (isInJunction && (isInJunction((o0x + o1x) * 0.5, (o0z + o1z) * 0.5))) continue;
 
-            // Inner parapet wall face (-R for side=+1, +R for side=-1)
-            emitOrientedQuad(
-              bridgeParapetAcc,
-              [i0x, y0Top - 0.08, i0z], [i1x, y1Top - 0.08, i1z], [i1x, y1Top + pH, i1z], [i0x, y0Top + pH, i0z],
-              [u0, 1], [u1, 1], [u1, 0], [u0, 0],
-              -m0.rx * side, 0, -m0.rz * side
-            );
+            // Inner face (facing road: -R for side=+1, +R for side=-1)
+            const a0 = bridgeParapetAcc.addVertex(i0x, y0Top - 0.05, i0z, -m0.rx * side, 0, -m0.rz * side, u0, 1);
+            const a1 = bridgeParapetAcc.addVertex(i1x, y1Top - 0.05, i1z, -m1.rx * side, 0, -m1.rz * side, u1, 1);
+            const a2 = bridgeParapetAcc.addVertex(i1x, y1Top + pH, i1z, -m1.rx * side, 0, -m1.rz * side, u1, 0);
+            const a3 = bridgeParapetAcc.addVertex(i0x, y0Top + pH, i0z, -m0.rx * side, 0, -m0.rz * side, u0, 0);
+            if (side === 1) bridgeParapetAcc.addQuad(a1, a0, a3, a2);
+            else bridgeParapetAcc.addQuad(a0, a1, a2, a3);
 
-            // Outer parapet wall face (flush with deck slab!)
-            emitOrientedQuad(
-              bridgeParapetAcc,
-              [o0x, y0Top - 0.08, o0z], [o1x, y1Top - 0.08, o1z], [o1x, y1Top + pH, o1z], [o0x, y0Top + pH, o0z],
-              [u0, 1], [u1, 1], [u1, 0], [u0, 0],
-              m0.rx * side, 0, m0.rz * side
-            );
+            // Outer face (+R for side=+1, -R for side=-1)
+            const c0 = bridgeParapetAcc.addVertex(o0x, y0Top - 0.05, o0z, m0.rx * side, 0, m0.rz * side, u0, 1);
+            const c1 = bridgeParapetAcc.addVertex(o1x, y1Top - 0.05, o1z, m1.rx * side, 0, m1.rz * side, u1, 1);
+            const c2 = bridgeParapetAcc.addVertex(o1x, y1Top + pH, o1z, m1.rx * side, 0, m1.rz * side, u1, 0);
+            const c3 = bridgeParapetAcc.addVertex(o0x, y0Top + pH, o0z, m0.rx * side, 0, m0.rz * side, u0, 0);
+            if (side === 1) bridgeParapetAcc.addQuad(c0, c1, c2, c3);
+            else bridgeParapetAcc.addQuad(c1, c0, c3, c2);
 
             // Top parapet coping (+Up)
-            emitOrientedQuad(
-              bridgeParapetAcc,
-              [i0x, y0Top + pH, i0z], [o0x, y0Top + pH, o0z], [o1x, y1Top + pH, o1z], [i1x, y1Top + pH, i1z],
-              [0, u0], [0.36, u0], [0.36, u1], [0, u1],
-              0, 1, 0
-            );
-
-            // Grounded -1.5 m solid vertical end walls capping start & end of parapet so it NEVER floats above riverbanks!
-            const pMid = (pIn + pOut) * 0.5;
-            const endWallH = pH + 1.50;
-            if (!prevWasBridge) {
-              const ex = m0.p.x + m0.rx * pMid * side;
-              const ez = m0.p.z + m0.rz * pMid * side;
-              addBox(bridgeParapetAcc, ex, y0Top + pH - endWallH * 0.5, ez, pThick * 0.5 + 0.01, endWallH * 0.5, 0.24, fx, fz, 1);
-            }
-            if (!nextIsBridge) {
-              const ex = m1.p.x + m1.rx * pMid * side;
-              const ez = m1.p.z + m1.rz * pMid * side;
-              addBox(bridgeParapetAcc, ex, y1Top + pH - endWallH * 0.5, ez, pThick * 0.5 + 0.01, endWallH * 0.5, 0.24, fx, fz, 1);
-            }
+            const t0 = bridgeParapetAcc.addVertex(i0x, y0Top + pH, i0z, 0, 1, 0, 0, u0);
+            const t1 = bridgeParapetAcc.addVertex(o0x, y0Top + pH, o0z, 0, 1, 0, 0.3, u0);
+            const t2 = bridgeParapetAcc.addVertex(o1x, y1Top + pH, o1z, 0, 1, 0, 0.3, u1);
+            const t3 = bridgeParapetAcc.addVertex(i1x, y1Top + pH, i1z, 0, 1, 0, 0, u1);
+            if (side === 1) bridgeParapetAcc.addQuad(t0, t1, t2, t3);
+            else bridgeParapetAcc.addQuad(t1, t0, t3, t2);
           }
         }
 
+        // Record concrete abutments at span start/end & piers every ~16m (skip inside junctions!)
+        const prevWasBridge = i > 0 && (segMeta[i - 1].isBridge || segMeta[i].isBridge) && i > 0 && Boolean(bridgeFlags?.[i - 1]);
+        const nextIsBridge = i + 2 < ringCount && Boolean(bridgeFlags?.[(i + 1) % pts.length] || bridgeFlags?.[(i + 2) % pts.length]);
         if (bridgeSupportSites && !inJunc) {
           if (!prevWasBridge) {
             bridgeSupportSites.push({
@@ -1922,7 +1317,7 @@ function addRoadRibbon(
         }
       }
     } else {
-      distSincePier = 12.0;
+      distSincePier = 12.0; // reset pier spacing between separate bridges
     }
   }
 
@@ -1931,8 +1326,41 @@ function addRoadRibbon(
   if (hasMarkings && markingAcc && segMeta.length >= 2) {
     const lineHalfW = 0.065;
     const yMark = 0.006;
+    const nSeg = segMeta.length;
+    const rawCurv = new Float32Array(nSeg);
 
-    for (let i = 0; i < segMeta.length - 1; i++) {
+    for (let i = 0; i < nSeg; i++) {
+      let iPrev = i - 1;
+      let iNext = i + 1;
+      if (isLoop) {
+        const baseN = pts.length;
+        iPrev = (i - 1 + baseN) % baseN;
+        iNext = (i + 1) % baseN;
+      } else if (i === 0 || i === nSeg - 1) {
+        continue;
+      }
+      const pPrev = segMeta[iPrev].p;
+      const pCurr = segMeta[i].p;
+      const pNext = segMeta[iNext].p;
+      const v1x = pCurr.x - pPrev.x, v1z = pCurr.z - pPrev.z;
+      const v2x = pNext.x - pCurr.x, v2z = pNext.z - pCurr.z;
+      const l1 = Math.hypot(v1x, v1z);
+      const l2 = Math.hypot(v2x, v2z);
+      const ds = (l1 + l2) * 0.5;
+      if (l1 > 0.1 && l2 > 0.1 && ds > 0.2) {
+        const cosA = Math.max(-1, Math.min(1, (v1x * v2x + v1z * v2z) / (l1 * l2)));
+        rawCurv[i] = Math.acos(cosA) / ds;
+      }
+    }
+    const smoothCurv = new Float32Array(nSeg);
+    for (let i = 0; i < nSeg; i++) {
+      const cPrev = rawCurv[Math.max(0, i - 1)];
+      const cCurr = rawCurv[i];
+      const cNext = rawCurv[Math.min(nSeg - 1, i + 1)];
+      smoothCurv[i] = Math.max(cCurr, (cPrev + cCurr + cNext) / 3);
+    }
+
+    for (let i = 0; i < nSeg - 1; i++) {
       const m0 = segMeta[i];
       const m1 = segMeta[i + 1];
       if (isInJunction && isInJunction((m0.p.x + m1.p.x) * 0.5, (m0.p.z + m1.p.z) * 0.5)) continue;
@@ -1941,17 +1369,15 @@ function addRoadRibbon(
       const vUv1 = m1.dist / 2.5;
       const edgeOff0 = Math.max(0.5, m0.localHalfW - 0.22);
       const edgeOff1 = Math.max(0.5, m1.localHalfW - 0.22);
-      const edgeFrac0 = Math.min(1, edgeOff0 / Math.max(0.5, m0.localHalfW));
-      const edgeFrac1 = Math.min(1, edgeOff1 / Math.max(0.5, m1.localHalfW));
+      const edgeY0 = m0.basePy + m0.crown * Math.max(0, 1 - edgeOff0 / Math.max(0.5, m0.localHalfW)) + yMark;
+      const edgeY1 = m1.basePy + m1.crown * Math.max(0, 1 - edgeOff1 / Math.max(0.5, m1.localHalfW)) + yMark;
 
-      // Solid edge stripes sitting cleanly +0.006 m above local crowned & banked asphalt height
+      // Solid edge stripes sitting cleanly +0.006 m above local crowned asphalt height
       for (const side of [-1, 1] as const) {
         const ax = m0.p.x + m0.rx * edgeOff0 * side;
         const az = m0.p.z + m0.rz * edgeOff0 * side;
         const bx = m1.p.x + m1.rx * edgeOff1 * side;
         const bz = m1.p.z + m1.rz * edgeOff1 * side;
-        const edgeY0 = evalSurfaceY(m0, edgeFrac0 * side) + yMark;
-        const edgeY1 = evalSurfaceY(m1, edgeFrac1 * side) + yMark;
         const v0 = markingAcc.addVertex(ax - m0.rx * lineHalfW, edgeY0, az - m0.rz * lineHalfW, 0, 1, 0, 0, vUv0);
         const v1 = markingAcc.addVertex(ax + m0.rx * lineHalfW, edgeY0, az + m0.rz * lineHalfW, 0, 1, 0, 1, vUv0);
         const v2 = markingAcc.addVertex(bx + m1.rx * lineHalfW, edgeY1, bz + m1.rz * lineHalfW, 0, 1, 0, 1, vUv1);
@@ -1959,100 +1385,15 @@ function addRoadRibbon(
         markingAcc.addUpwardQuad(v0, v1, v2, v3);
       }
 
-      // Dashed centerline on straights, switching to SOLID no-overtaking line on tight curves (|curvature| > 0.012)!
-      const isTightCurve = Math.max(smoothAbsCurv[i], smoothAbsCurv[i + 1]) > 0.012;
+      // Dashed centerline on straights (3.6m dash / 4.9m gap), switching to SOLID no-overtaking line on tight curves (|curvature| > 0.012)!
+      const isTightCurve = Math.max(smoothCurv[i], smoothCurv[i + 1]) > 0.012;
       if (isTightCurve || (m0.dist % 8.5) < 3.6) {
-        const cy0 = evalSurfaceY(m0, 0) + yMark;
-        const cy1 = evalSurfaceY(m1, 0) + yMark;
-        const v0 = markingAcc.addVertex(m0.p.x - m0.rx * lineHalfW, cy0, m0.p.z - m0.rz * lineHalfW, 0, 1, 0, 0, vUv0);
-        const v1 = markingAcc.addVertex(m0.p.x + m0.rx * lineHalfW, cy0, m0.p.z + m0.rz * lineHalfW, 0, 1, 0, 1, vUv0);
-        const v2 = markingAcc.addVertex(m1.p.x + m1.rx * lineHalfW, cy1, m1.p.z + m1.rz * lineHalfW, 0, 1, 0, 1, vUv1);
-        const v3 = markingAcc.addVertex(m1.p.x - m1.rx * lineHalfW, cy1, m1.p.z - m1.rz * lineHalfW, 0, 1, 0, 0, vUv1);
+        const v0 = markingAcc.addVertex(m0.p.x - m0.rx * lineHalfW, m0.py + yMark, m0.p.z - m0.rz * lineHalfW, 0, 1, 0, 0, vUv0);
+        const v1 = markingAcc.addVertex(m0.p.x + m0.rx * lineHalfW, m0.py + yMark, m0.p.z + m0.rz * lineHalfW, 0, 1, 0, 1, vUv0);
+        const v2 = markingAcc.addVertex(m1.p.x + m1.rx * lineHalfW, m1.py + yMark, m1.p.z + m1.rz * lineHalfW, 0, 1, 0, 1, vUv1);
+        const v3 = markingAcc.addVertex(m1.p.x - m1.rx * lineHalfW, m1.py + yMark, m1.p.z - m1.rz * lineHalfW, 0, 1, 0, 0, vUv1);
         markingAcc.addUpwardQuad(v0, v1, v2, v3);
       }
-    }
-  }
-
-  // Phase 2: Alpha-blended rubbered wheel-track wear ribbon (ROAD_WEAR, +0.005 m above cambered road!)
-  if (extras?.emitWear && extras.wearAcc && segMeta.length >= 2) {
-    const wearAcc = extras.wearAcc;
-    const yWear = 0.005;
-    const sSpan = 0.78;
-    for (let i = 0; i < segMeta.length - 1; i++) {
-      const m0 = segMeta[i];
-      const m1 = segMeta[i + 1];
-      if (isInJunction && isInJunction((m0.p.x + m1.p.x) * 0.5, (m0.p.z + m1.p.z) * 0.5)) continue;
-      const v0 = m0.dist / 14.0;
-      const v1 = m1.dist / 14.0;
-      const w0 = m0.localHalfW * sSpan;
-      const w1 = m1.localHalfW * sSpan;
-
-      const l0 = wearAcc.addVertex(m0.p.x - m0.rx * w0, evalSurfaceY(m0, -sSpan) + yWear, m0.p.z - m0.rz * w0, 0, 1, 0, 0.0, v0);
-      const c0 = wearAcc.addVertex(m0.p.x, evalSurfaceY(m0, 0) + yWear, m0.p.z, 0, 1, 0, 0.5, v0);
-      const r0 = wearAcc.addVertex(m0.p.x + m0.rx * w0, evalSurfaceY(m0, sSpan) + yWear, m0.p.z + m0.rz * w0, 0, 1, 0, 1.0, v0);
-      const l1 = wearAcc.addVertex(m1.p.x - m1.rx * w1, evalSurfaceY(m1, -sSpan) + yWear, m1.p.z - m1.rz * w1, 0, 1, 0, 0.0, v1);
-      const c1 = wearAcc.addVertex(m1.p.x, evalSurfaceY(m1, 0) + yWear, m1.p.z, 0, 1, 0, 0.5, v1);
-      const r1 = wearAcc.addVertex(m1.p.x + m1.rx * w1, evalSurfaceY(m1, sSpan) + yWear, m1.p.z + m1.rz * w1, 0, 1, 0, 1.0, v1);
-
-      wearAcc.addUpwardQuad(l0, c0, c1, l1);
-      wearAcc.addUpwardQuad(c0, r0, r1, c1);
-    }
-  }
-
-  // Phase 2: Alpha-blended corner-entry braking skidmarks (ROAD_SKIDS, |curvature| > 0.015, +0.006 m!)
-  if (extras?.emitSkids && extras.skidAcc && segMeta.length >= 4) {
-    const skidAcc = extras.skidAcc;
-    const ySkid = 0.006;
-    const nSeg = segMeta.length;
-    const isSkid = new Uint8Array(nSeg);
-    for (let i = 1; i < nSeg - 1; i++) {
-      if (Math.abs(smoothSignedCurv[i]) > 0.015 && !ringInJunc[i]) {
-        isSkid[i] = 1;
-        // Extend braking entry ~2 segments ahead of curve apex
-        for (let back = 1; back <= 2 && i - back >= 0; back++) {
-          if (!ringInJunc[i - back]) isSkid[i - back] = 1;
-        }
-      }
-    }
-
-    let zStart = 0;
-    while (zStart < nSeg - 1) {
-      if (!isSkid[zStart]) {
-        zStart++;
-        continue;
-      }
-      let zEnd = zStart;
-      while (zEnd + 1 < nSeg - 1 && isSkid[zEnd + 1]) zEnd++;
-      const segsInZone = zEnd - zStart + 1;
-      if (segsInZone >= 2) {
-        const halfSkidFrac = 0.42;
-        for (let k = zStart; k <= zEnd && k + 1 < nSeg; k++) {
-          const m0 = segMeta[k];
-          const m1 = segMeta[k + 1];
-          if (isInJunction && isInJunction((m0.p.x + m1.p.x) * 0.5, (m0.p.z + m1.p.z) * 0.5)) continue;
-          const v0 = (k - zStart) / segsInZone;
-          const v1 = (k + 1 - zStart) / segsInZone;
-          const shift0 = -Math.sign(smoothSignedCurv[k]) * 0.14;
-          const shift1 = -Math.sign(smoothSignedCurv[k + 1]) * 0.14;
-          const sL0 = Math.max(-0.88, shift0 - halfSkidFrac);
-          const sR0 = Math.min(0.88, shift0 + halfSkidFrac);
-          const sM0 = (sL0 + sR0) * 0.5;
-          const sL1 = Math.max(-0.88, shift1 - halfSkidFrac);
-          const sR1 = Math.min(0.88, shift1 + halfSkidFrac);
-          const sM1 = (sL1 + sR1) * 0.5;
-
-          const a0 = skidAcc.addVertex(m0.p.x + m0.rx * (sL0 * m0.localHalfW), evalSurfaceY(m0, sL0) + ySkid, m0.p.z + m0.rz * (sL0 * m0.localHalfW), 0, 1, 0, 0.0, v0);
-          const b0 = skidAcc.addVertex(m0.p.x + m0.rx * (sM0 * m0.localHalfW), evalSurfaceY(m0, sM0) + ySkid, m0.p.z + m0.rz * (sM0 * m0.localHalfW), 0, 1, 0, 0.5, v0);
-          const c0 = skidAcc.addVertex(m0.p.x + m0.rx * (sR0 * m0.localHalfW), evalSurfaceY(m0, sR0) + ySkid, m0.p.z + m0.rz * (sR0 * m0.localHalfW), 0, 1, 0, 1.0, v0);
-          const a1 = skidAcc.addVertex(m1.p.x + m1.rx * (sL1 * m1.localHalfW), evalSurfaceY(m1, sL1) + ySkid, m1.p.z + m1.rz * (sL1 * m1.localHalfW), 0, 1, 0, 0.0, v1);
-          const b1 = skidAcc.addVertex(m1.p.x + m1.rx * (sM1 * m1.localHalfW), evalSurfaceY(m1, sM1) + ySkid, m1.p.z + m1.rz * (sM1 * m1.localHalfW), 0, 1, 0, 0.5, v1);
-          const c1 = skidAcc.addVertex(m1.p.x + m1.rx * (sR1 * m1.localHalfW), evalSurfaceY(m1, sR1) + ySkid, m1.p.z + m1.rz * (sR1 * m1.localHalfW), 0, 1, 0, 1.0, v1);
-
-          skidAcc.addUpwardQuad(a0, b0, b1, a1);
-          skidAcc.addUpwardQuad(b0, c0, c1, b1);
-        }
-      }
-      zStart = zEnd + 1;
     }
   }
 
@@ -3560,11 +2901,6 @@ function addDetailedBuilding(
     const s2d = roofAcc.addVertex(r0[0], r0[1], r0[2], n2x, n2y, n2z, 0, 0);
     roofAcc.addQuad(s2a, s2b, s2c, s2d);
 
-    // Slender 3D ridge-cap beam (hřebenáč) running cleanly along the gabled roof crest
-    const ridgeCenterU = (minU - eaveMinU + maxU + eaveMaxU) * 0.5;
-    const ridgeCapPos = toWorld(ridgeCenterU, midV, yTop + ridgeH + 0.045);
-    addBox(roofAcc, ridgeCapPos[0], ridgeCapPos[1], ridgeCapPos[2], 0.13, 0.085, roofSpanU * 0.5 + 0.02, axisX, axisZ, Math.max(1, roofSpanU * 0.35));
-
     // Solid underside soffit ceiling at yTop - 0.16 (downward-facing)
     const u0 = detail.trimAcc.addVertex(l0[0], l0[1], l0[2], 0, -1, 0, 0, 0);
     const u1 = detail.trimAcc.addVertex(l1[0], l1[1], l1[2], 0, -1, 0, uTile, 0);
@@ -3909,70 +3245,51 @@ function maskFbm2D(x: number, z: number, seed: number): number {
 }
 
 /**
- * Slices a rectangular quadrant (tx, tz) ∈ {0,1}×{0,1} of the padded orthophoto into a crisp `outSize×outSize` RGBA buffer
- * using exact bilinear sampling (zero pixel shift at 2×2 tile boundaries!).
- */
-function sliceSatelliteTile(
-  satellite: SatelliteTexture,
-  tx: 0 | 1,
-  tz: 0 | 1,
-  outSize = 1024
-): Uint8Array {
-  const sw = satellite.width;
-  const sh = satellite.height;
-  const src = satellite.rgba;
-  const out = new Uint8Array(outSize * outSize * 4);
-  const uStart = tx * 0.5;
-  const vStart = tz * 0.5;
-
-  for (let y = 0; y < outSize; y++) {
-    const v = vStart + (y / (outSize - 1)) * 0.5;
-    const sy = Math.max(0, Math.min(sh - 1, v * (sh - 1)));
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(sh - 1, y0 + 1);
-    const dy = sy - y0;
-    for (let x = 0; x < outSize; x++) {
-      const u = uStart + (x / (outSize - 1)) * 0.5;
-      const sx = Math.max(0, Math.min(sw - 1, u * (sw - 1)));
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(sw - 1, x0 + 1);
-      const dx = sx - x0;
-
-      const i00 = (y0 * sw + x0) * 4;
-      const i10 = (y0 * sw + x1) * 4;
-      const i01 = (y1 * sw + x0) * 4;
-      const i11 = (y1 * sw + x1) * 4;
-      const w00 = (1 - dx) * (1 - dy);
-      const w10 = dx * (1 - dy);
-      const w01 = (1 - dx) * dy;
-      const w11 = dx * dy;
-      const dst = (y * outSize + x) * 4;
-
-      out[dst] = Math.round(src[i00] * w00 + src[i10] * w10 + src[i01] * w01 + src[i11] * w11);
-      out[dst + 1] = Math.round(src[i00 + 1] * w00 + src[i10 + 1] * w10 + src[i01 + 1] * w01 + src[i11 + 1] * w11);
-      out[dst + 2] = Math.round(src[i00 + 2] * w00 + src[i10 + 2] * w10 + src[i01 + 2] * w01 + src[i11 + 2] * w11);
-      out[dst + 3] = 255;
-    }
-  }
-  return out;
-}
-
-/**
  * Generates an RGBA terrain multilayer blend mask (R=grass, G=forest floor, B=dry soil/farmland, A=rocky slope)
- * for any world-space rectangle [rect.minX..rect.maxX, rect.minZ..rect.maxZ] with FBM organic edge breakup
- * and a fast 2-pixel separable soft blur!
+ * covering the full padded terrain extent [bMeters ± padMeters] with organic FBM edge breakup and
+ * a fast 2-pixel separable soft blur so forest/field/meadow/rock borders transition organically!
  */
-function buildTerrainMaskForRect(
-  proj: LocalProjection,
-  rect: { minX: number; maxX: number; minZ: number; maxZ: number; width: number; height: number },
-  satBounds: { minX: number; maxX: number; minZ: number; maxZ: number; width: number; height: number },
-  forestPolys: Array<{ poly: Vec2[]; minX: number; maxX: number; minZ: number; maxZ: number }>,
-  farmPolys: Array<{ poly: Vec2[]; minX: number; maxX: number; minZ: number; maxZ: number }>,
+export function buildTerrainMultilayerMask(
+  req: TrackGenerationRequest,
+  osm: OsmMapData,
   elevation: ElevationProvider,
-  exag: number,
-  maskSize: number,
-  satellite?: SatelliteTexture | null
+  maskSize = 512,
+  satellite?: SatelliteTexture | null,
+  padMeters = TERRAIN_PAD_METERS
 ): Uint8Array {
+  const proj = LocalProjection.fromBounds(req.bounds);
+  const bRaw = proj.boundsToMeters(req.bounds);
+  const b = {
+    minX: bRaw.minX - padMeters,
+    maxX: bRaw.maxX + padMeters,
+    minZ: bRaw.minZ - padMeters,
+    maxZ: bRaw.maxZ + padMeters,
+    width: bRaw.width + padMeters * 2,
+    height: bRaw.height + padMeters * 2,
+  };
+  const satBounds = satellite?.bounds ? proj.boundsToMeters(satellite.bounds) : b;
+
+  const packPolys = (polys: Vec2[][]) =>
+    polys
+      .filter((poly) => poly.length >= 3)
+      .map((poly) => {
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        for (const p of poly) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.z < minZ) minZ = p.z;
+          if (p.z > maxZ) maxZ = p.z;
+        }
+        return { poly, minX, maxX, minZ, maxZ };
+      });
+
+  const forestPolys = packPolys(osm.forests.map((f) => f.polygon.map((p) => proj.toLocal(p.lat, p.lon))));
+  const farmPolys = packPolys(
+    osm.landuses
+      .filter((l) => l.kind === 'farmland' || l.kind === 'industrial')
+      .map((l) => l.polygon.map((p) => proj.toLocal(p.lat, p.lon)))
+  );
+
   const inAnyPoly = (
     px: number,
     pz: number,
@@ -3991,14 +3308,16 @@ function buildTerrainMaskForRect(
   const gBuf = new Float32Array(pixelCount);
   const bBuf = new Float32Array(pixelCount);
   const aBuf = new Float32Array(pixelCount);
+  const exag = req.options.elevationExaggeration ?? 1.0;
 
   for (let y = 0; y < maskSize; y++) {
     const v = y / (maskSize - 1);
-    const z = rect.minZ + v * rect.height;
+    const z = b.minZ + v * b.height;
     for (let x = 0; x < maskSize; x++) {
       const u = x / (maskSize - 1);
-      const wx = rect.minX + u * rect.width;
+      const wx = b.minX + u * b.width;
 
+      // Estimate local slope from elevation
       const ll0 = proj.toLatLng(wx, z);
       const llX = proj.toLatLng(wx + 8, z);
       const llZ = proj.toLatLng(wx, z + 8);
@@ -4007,6 +3326,7 @@ function buildTerrainMaskForRect(
       const hZ = elevation.sampleRelative(llZ.lat, llZ.lon, exag);
       const slope = Math.hypot(hX - h0, hZ - h0) / 8.0;
 
+      // Organic multi-scale FBM domain warp breaks up sharp vector OSM forest/field edges into feathery natural borders!
       const nX = maskFbm2D(wx * 0.038, z * 0.038, 101);
       const nZ = maskFbm2D(wx * 0.038 + 31.7, z * 0.038 - 19.3, 211);
       const mottle = maskFbm2D(wx * 0.075 - 11.4, z * 0.075 + 23.1, 307);
@@ -4028,6 +3348,7 @@ function buildTerrainMaskForRect(
         wForest = 0.02;
       }
 
+      // Ortofoto soil/field enhancement: bare warm-brown ploughed fields get dry soil detail instead of lush grass!
       if (satellite && wForest < 0.5) {
         const su = (wx - satBounds.minX) / (satBounds.width || 1);
         const sv = (z - satBounds.minZ) / (satBounds.height || 1);
@@ -4043,6 +3364,7 @@ function buildTerrainMaskForRect(
         }
       }
 
+      // Steep terrain slopes get rocky cliff detail (A channel) with subtle organic noise breakup!
       const rockThresh = 0.42 + (mottle - 0.5) * 0.08;
       if (slope > rockThresh) {
         const rockFactor = Math.min(0.92, (slope - rockThresh) * 2.2);
@@ -4061,10 +3383,12 @@ function buildTerrainMaskForRect(
     }
   }
 
+  // Fast 2-pixel separable soft blur ([1, 4, 6, 4, 1] / 16) for feathery organic transitions!
   const blurChannel = (src: Float32Array): Float32Array => {
     const tmp = new Float32Array(pixelCount);
     const dst = new Float32Array(pixelCount);
     const last = maskSize - 1;
+    // Horizontal pass
     for (let y = 0; y < maskSize; y++) {
       const row = y * maskSize;
       for (let x = 0; x < maskSize; x++) {
@@ -4076,6 +3400,7 @@ function buildTerrainMaskForRect(
           (src[row + xm2] + src[row + xm1] * 4 + src[row + x] * 6 + src[row + xp1] * 4 + src[row + xp2]) * 0.0625;
       }
     }
+    // Vertical pass
     for (let y = 0; y < maskSize; y++) {
       const ym2 = (y > 1 ? y - 2 : 0) * maskSize;
       const ym1 = (y > 0 ? y - 1 : 0) * maskSize;
@@ -4122,56 +3447,6 @@ function buildTerrainMaskForRect(
   return out;
 }
 
-/**
- * Generates an RGBA terrain multilayer blend mask (R=grass, G=forest floor, B=dry soil/farmland, A=rocky slope)
- * covering the full padded terrain extent [bMeters ± padMeters] with organic FBM edge breakup and
- * a fast 2-pixel separable soft blur so forest/field/meadow/rock borders transition organically!
- */
-export function buildTerrainMultilayerMask(
-  req: TrackGenerationRequest,
-  osm: OsmMapData,
-  elevation: ElevationProvider,
-  maskSize = 512,
-  satellite?: SatelliteTexture | null,
-  padMeters = TERRAIN_PAD_METERS
-): Uint8Array {
-  const proj = LocalProjection.fromBounds(req.bounds);
-  const bRaw = proj.boundsToMeters(req.bounds);
-  const b = {
-    minX: bRaw.minX - padMeters,
-    maxX: bRaw.maxX + padMeters,
-    minZ: bRaw.minZ - padMeters,
-    maxZ: bRaw.maxZ + padMeters,
-    width: bRaw.width + padMeters * 2,
-    height: bRaw.height + padMeters * 2,
-  };
-  const satBounds = satellite?.bounds ? proj.boundsToMeters(satellite.bounds) : b;
-
-  const packPolys = (polys: Vec2[][]) =>
-    polys
-      .filter((poly) => poly.length >= 3)
-      .map((poly) => {
-        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-        for (const p of poly) {
-          if (p.x < minX) minX = p.x;
-          if (p.x > maxX) maxX = p.x;
-          if (p.z < minZ) minZ = p.z;
-          if (p.z > maxZ) maxZ = p.z;
-        }
-        return { poly, minX, maxX, minZ, maxZ };
-      });
-
-  const forestPolys = packPolys(osm.forests.map((f) => f.polygon.map((p) => proj.toLocal(p.lat, p.lon))));
-  const farmPolys = packPolys(
-    osm.landuses
-      .filter((l) => l.kind === 'farmland' || l.kind === 'industrial')
-      .map((l) => l.polygon.map((p) => proj.toLocal(p.lat, p.lon)))
-  );
-  const exag = req.options.elevationExaggeration ?? 1.0;
-
-  return buildTerrainMaskForRect(proj, b, satBounds, forestPolys, farmPolys, elevation, exag, maskSize, satellite);
-}
-
 export interface BuiltRoad3DInfo {
   points: Vec3[];
   width: number;
@@ -4199,8 +3474,6 @@ export interface BuiltTrackResult {
   lampPositions: [number, number, number][];
   /** Road/street night light coordinates strictly inside villages or within 30 m of buildings (max 80, spaced ~58-70 m). */
   villageLightPositions: Array<{ x: number; y: number; z: number }>;
-  /** Analytical per-vertex AO baking context for native CSP `.vao-patch` generation. */
-  vaoContext: VaoSceneContext;
   biome: BiomeProfile;
 }
 
@@ -4249,8 +3522,7 @@ export function buildTrackGeometry(
   biome: BiomeProfile,
   imagerySource: string,
   onLog?: (msg: string) => void,
-  satellite?: SatelliteTexture | null,
-  distantElev?: DistantElevationGrid | null
+  satellite?: SatelliteTexture | null
 ): BuiltTrackResult {
   const proj = LocalProjection.fromBounds(req.bounds);
   const bMeters = proj.boundsToMeters(req.bounds);
@@ -4295,15 +3567,9 @@ export function buildTrackGeometry(
   const routeAcc = new MeshAccumulator();
   const asphaltEdgeAcc = new MeshAccumulator();
   const markingAcc = new MeshAccumulator();
-  const roadWearAcc = new MeshAccumulator();
-  const roadSkidAcc = new MeshAccumulator();
   const gravelAcc = new MeshAccumulator();
   const kerbAcc = new MeshAccumulator();
-  const terrainPreviewAcc = new MeshAccumulator();
-  const terrainTileAccs: [[MeshAccumulator, MeshAccumulator], [MeshAccumulator, MeshAccumulator]] = [
-    [new MeshAccumulator(), new MeshAccumulator()],
-    [new MeshAccumulator(), new MeshAccumulator()],
-  ];
+  const terrainAcc = new MeshAccumulator();
 
   const facadeWarmAcc = new MeshAccumulator();
   const facadeModAcc = new MeshAccumulator();
@@ -4320,8 +3586,6 @@ export function buildTrackGeometry(
   const chimneyAcc = new MeshAccumulator();
   const roofTileAcc = new MeshAccumulator();
   const roofSlateAcc = new MeshAccumulator();
-  const roofClayAgedAcc = new MeshAccumulator();
-  const roofMetalDarkAcc = new MeshAccumulator();
   const balconyAcc = new MeshAccumulator();
   const buildingDetailAcc: BuildingDetailAccumulators = {
     plinthAcc,
@@ -4353,12 +3617,6 @@ export function buildTrackGeometry(
   const vergeTuftAcc = new MeshAccumulator();
   const shoulderOuterVertIndices: number[] = [];
   const bridgeSupportSites: BridgeSupportSite[] = [];
-  const pendingEdgeQuads: PendingEdgeQuad[] = [];
-  const filletKeepClearZones: FilletKeepClearZone[] = [];
-  const vaoTrees: VaoTreeInstance[] = [];
-  const vaoBuildings: VaoBuildingBox[] = [];
-  const vaoBridges: VaoBridgeDeck[] = [];
-  let nextRoadSeqId = 1;
 
   const guardrailAcc = new MeshAccumulator();
   const postAcc = new MeshAccumulator();
@@ -4367,7 +3625,7 @@ export function buildTrackGeometry(
   const barrierAcc = new MeshAccumulator();
   const roadEndAcc = new MeshAccumulator();
   const gantryAcc = new MeshAccumulator();
-  const distantTerrainAcc = new MeshAccumulator();
+  const horizonAcc = new MeshAccumulator();
 
   const spatialGrid = new RoadSpatialGrid();
   const roads2D: Array<{ points: Vec2[]; width: number; isMainRoute: boolean }> = [];
@@ -4397,12 +3655,10 @@ export function buildTrackGeometry(
     }
   }
 
-  // Clip waterways cleanly within terrain extent (+160m margin inside 180m terrain pad)
-  // Skip tiny < 2.5 m wide drainage ditches narrower than 1 terrain cell (eliminates floating jagged green triangles!)
+  // Clip waterways cleanly within terrain extent (+160m margin inside 200m terrain pad)
   const waterwayZones: CorridorSeg2D[] = [];
   const waterwayPolys3D: Array<{ pts: Vec3[]; width: number }> = [];
   for (const ww of osm.waterways ?? []) {
-    if (ww.widthMeters < 2.5) continue;
     const rawPts = ww.points.map((p) => proj.toLocal(p.lat, p.lon));
     const clippedWw = clipPolylineToArea(
       rawPts,
@@ -4415,14 +3671,12 @@ export function buildTrackGeometry(
     for (const run of clippedWw) {
       const res = resamplePolyline(run.pts, 5.0, false);
       if (res.length < 2) continue;
-      // Smooth bank profile then recess water surface cleanly at bankY - 0.35 m inside carved U-shaped bed!
-      const bankPts = smoothRoadElevationProfile(
-        res.map((p) => ({ x: p.x, y: sampleY(p.x, p.z), z: p.z })),
+      const pts3D = smoothRoadElevationProfile(
+        res.map((p) => ({ x: p.x, y: sampleY(p.x, p.z) - 0.42, z: p.z })),
         5.0,
         false,
         14.0
       );
-      const pts3D = bankPts.map((p) => ({ x: p.x, y: p.y - 0.35, z: p.z }));
       waterwayPolys3D.push({ pts: pts3D, width: ww.widthMeters });
       const hw = ww.widthMeters * 0.5;
       for (let i = 0; i < pts3D.length - 1; i++) {
@@ -4438,15 +3692,6 @@ export function buildTrackGeometry(
       }
     }
   }
-
-  const isWideRiverAt = (x: number, z: number): boolean => {
-    for (let i = 0; i < waterwayZones.length; i++) {
-      const wz = waterwayZones[i];
-      if (wz.halfWidth < 3.0) continue; // Wide river >= 6.0 m
-      if (pointToSegDist2D(x, z, wz.ax, wz.az, wz.bx, wz.bz).dist <= wz.halfWidth + 2.5) return true;
-    }
-    return false;
-  };
 
   const isOverWideRiver = (x: number, z: number): boolean => {
     for (let i = 0; i < waterwayZones.length; i++) {
@@ -4602,14 +3847,6 @@ export function buildTrackGeometry(
     }
   }
 
-  // Emit non-bridge roads BEFORE bridge ways so both approach roads are already in spatialGrid when bridges snap!
-  preparedRuns.sort((a, b) => {
-    const ab = a.road.isBridge ? 1 : 0;
-    const bb = b.road.isBridge ? 1 : 0;
-    if (ab !== bb) return ab - bb;
-    return a.prio - b.prio;
-  });
-
   // Build Road Junction Graph from shared OSM nodes, touching endpoints & same-layer intersections (T, X, Y, roundabouts)!
   const nodeKey = (x: number, z: number) => `${Math.round(x * 2)},${Math.round(z * 2)}`;
   const junctionNodeHits = new Map<string, { x: number; z: number; roads: Set<number>; arms: Array<{ angle: number; halfW: number }>; isRoundabout: boolean; useAged: boolean }>();
@@ -4745,7 +3982,6 @@ export function buildTrackGeometry(
     }
     mainRoute3D = smoothRoadElevationProfile(mainRoute3D, 2.6, isClosedCircuit, 7.5);
 
-    const mainStructureBridgeFlags: boolean[] = [];
     routeLengthMeters = addRoadRibbon(
       routeAcc,
       asphaltEdgeAcc,
@@ -4767,19 +4003,7 @@ export function buildTrackGeometry(
       undefined,
       bridgeSupportSites,
       isInJunctionZone,
-      0,
-      true,
-      {
-        roadId: nextRoadSeqId++,
-        pendingEdgeQuads,
-        wearAcc: roadWearAcc,
-        skidAcc: roadSkidAcc,
-        emitWear: true,
-        emitSkids: true,
-        isWideRiverAt,
-        vaoBridgeDecks: vaoBridges,
-        outStructureBridgeFlags: mainStructureBridgeFlags,
-      }
+      0
     );
     const mainPts2D = isClosedCircuit && smoothed2D.length >= 3 ? [...smoothed2D, smoothed2D[0]] : smoothed2D;
     roads2D.push({ points: mainPts2D, width: mainRouteWidth, isMainRoute: true });
@@ -4787,7 +4011,7 @@ export function buildTrackGeometry(
       points: mainRoute3D.map((p) => ({ x: p.x, y: p.y + 0.04, z: p.z })),
       width: mainRouteWidth,
       isMainRoute: true,
-      isBridgeFlags: mainStructureBridgeFlags.length === mainRoute3D.length ? mainStructureBridgeFlags : mainBridgeFlags,
+      isBridgeFlags: mainBridgeFlags,
       layer: 0,
     });
 
@@ -4910,38 +4134,10 @@ export function buildTrackGeometry(
           continue;
         }
 
-        // Snap bridge endpoints cleanly into connecting approach roads (eliminates floating bridge slabs!)
-        let workPts2D = segPts;
-        let bridgeStartSnapY: number | null = null;
-        let bridgeEndSnapY: number | null = null;
-        if (road.isBridge && !road.isTunnel && workPts2D.length >= 2) {
-          workPts2D = workPts2D.slice();
-          const s0 = workPts2D[0], s1 = workPts2D[1];
-          const d0x = s1.x - s0.x, d0z = s1.z - s0.z;
-          const l0 = Math.hypot(d0x, d0z) || 1;
-          const nearStart = spatialGrid.queryNearestAlignedRoad(s0.x, s0.z, d0x / l0, d0z / l0, 14.0, 0.45);
-          if (nearStart) {
-            if (nearStart.dist > 2.2) workPts2D.unshift({ x: nearStart.px, z: nearStart.pz });
-            else workPts2D[0] = { x: nearStart.px, z: nearStart.pz };
-            bridgeStartSnapY = nearStart.roadY - yOff;
-          }
-          const eLast = workPts2D[workPts2D.length - 1], ePrev = workPts2D[workPts2D.length - 2];
-          const dex = eLast.x - ePrev.x, dez = eLast.z - ePrev.z;
-          const le = Math.hypot(dex, dez) || 1;
-          const nearEnd = spatialGrid.queryNearestAlignedRoad(eLast.x, eLast.z, dex / le, dez / le, 14.0, 0.45);
-          if (nearEnd) {
-            if (nearEnd.dist > 2.2) workPts2D.push({ x: nearEnd.px, z: nearEnd.pz });
-            else workPts2D[workPts2D.length - 1] = { x: nearEnd.px, z: nearEnd.pz };
-            bridgeEndSnapY = nearEnd.roadY - yOff;
-          }
-        }
-
-        const pts3D = workPts2D.map((p) => {
+        const pts3D = segPts.map((p) => {
           const j = layer === 0 ? findNearestJunction(p.x, p.z, 2.0) : null;
           return { x: p.x, y: j ? j.y : sampleY(p.x, p.z), z: p.z };
         });
-        if (bridgeStartSnapY !== null) pts3D[0].y = bridgeStartSnapY;
-        if (bridgeEndSnapY !== null) pts3D[pts3D.length - 1].y = bridgeEndSnapY;
         // Strict bridge rule: ONLY explicit OSM bridge=yes (NEVER spawn concrete bridge walls next to village streams!)
         const explicitBridge = pts3D.map(() => !road.isTunnel && road.isBridge);
         const bridgeFlags = applyBridgeElevation(pts3D, explicitBridge, false);
@@ -4949,23 +4145,6 @@ export function buildTrackGeometry(
         const smoothed3D = smoothRoadElevationProfile(pts3D, 3.0, false, 13.0);
         for (let k = 0; k < smoothed3D.length; k++) {
           if (bridgeFlags[k]) smoothed3D[k].y = Math.max(smoothed3D[k].y, bridgeSaved[k]);
-        }
-        // Smoothly lock bridge approach endpoints to connecting road heights (even when layer === 1!)
-        if (bridgeStartSnapY !== null || bridgeEndSnapY !== null) {
-          let distF = 0;
-          for (let k = 0; k < smoothed3D.length && bridgeStartSnapY !== null; k++) {
-            if (k > 0) distF += Math.hypot(smoothed3D[k].x - smoothed3D[k - 1].x, smoothed3D[k].z - smoothed3D[k - 1].z);
-            if (distF > 9.0) break;
-            const blend = 1 - smoothstep(0, 9.0, distF);
-            smoothed3D[k].y = smoothed3D[k].y * (1 - blend) + bridgeStartSnapY * blend;
-          }
-          let distB = 0;
-          for (let k = smoothed3D.length - 1; k >= 0 && bridgeEndSnapY !== null; k--) {
-            if (k < smoothed3D.length - 1) distB += Math.hypot(smoothed3D[k].x - smoothed3D[k + 1].x, smoothed3D[k].z - smoothed3D[k + 1].z);
-            if (distB > 9.0) break;
-            const blend = 1 - smoothstep(0, 9.0, distB);
-            smoothed3D[k].y = smoothed3D[k].y * (1 - blend) + bridgeEndSnapY * blend;
-          }
         }
 
         // Seamless flush height locking to junctions, 1ROAD_MAIN & same-layer side roads (step < 2 cm!)
@@ -4993,7 +4172,6 @@ export function buildTrackGeometry(
           }
         }
 
-        const segStructBridgeFlags: boolean[] = [];
         const len = addRoadRibbon(
           isGravel ? gravelAcc : useAged ? roadAgedAcc : roadCleanAcc,
           isGravel ? null : asphaltEdgeAcc,
@@ -5016,64 +4194,19 @@ export function buildTrackGeometry(
           bridgeSupportSites,
           isInJunctionZone,
           layer,
-          !isGravel,
-          {
-            roadId: nextRoadSeqId++,
-            pendingEdgeQuads,
-            wearAcc: roadWearAcc,
-            skidAcc: roadSkidAcc,
-            emitWear: false,
-            emitSkids: false,
-            isWideRiverAt,
-            vaoBridgeDecks: vaoBridges,
-            outStructureBridgeFlags: segStructBridgeFlags,
-          }
+          !isGravel
         );
         totalRoadLength += len;
-        roads2D.push({ points: workPts2D, width: w, isMainRoute: false });
-        roads3D.push({
-          points: smoothed3D.map((p) => ({ x: p.x, y: p.y + yOff, z: p.z })),
-          width: w,
-          isMainRoute: false,
-          isBridgeFlags: segStructBridgeFlags.length === smoothed3D.length ? segStructBridgeFlags : bridgeFlags,
-          layer,
-        });
+        roads2D.push({ points: segPts, width: w, isMainRoute: false });
+        roads3D.push({ points: smoothed3D.map((p) => ({ x: p.x, y: p.y + yOff, z: p.z })), width: w, isMainRoute: false, isBridgeFlags: bridgeFlags, layer });
       }
       roadCount++;
     } else {
-      // Free Roam mode: exact clipped roads + snapped bridges + unified junction graph heights!
-      const yOff = Math.max(0.024, 0.038 - prio * 0.002);
-      let workPts2D = resampled;
-      let bridgeStartSnapY: number | null = null;
-      let bridgeEndSnapY: number | null = null;
-      if (road.isBridge && !road.isTunnel && workPts2D.length >= 2) {
-        workPts2D = workPts2D.slice();
-        const s0 = workPts2D[0], s1 = workPts2D[1];
-        const d0x = s1.x - s0.x, d0z = s1.z - s0.z;
-        const l0 = Math.hypot(d0x, d0z) || 1;
-        const nearStart = spatialGrid.queryNearestAlignedRoad(s0.x, s0.z, d0x / l0, d0z / l0, 14.0, 0.45);
-        if (nearStart) {
-          if (nearStart.dist > 2.2) workPts2D.unshift({ x: nearStart.px, z: nearStart.pz });
-          else workPts2D[0] = { x: nearStart.px, z: nearStart.pz };
-          bridgeStartSnapY = nearStart.roadY - yOff;
-        }
-        const eLast = workPts2D[workPts2D.length - 1], ePrev = workPts2D[workPts2D.length - 2];
-        const dex = eLast.x - ePrev.x, dez = eLast.z - ePrev.z;
-        const le = Math.hypot(dex, dez) || 1;
-        const nearEnd = spatialGrid.queryNearestAlignedRoad(eLast.x, eLast.z, dex / le, dez / le, 14.0, 0.45);
-        if (nearEnd) {
-          if (nearEnd.dist > 2.2) workPts2D.push({ x: nearEnd.px, z: nearEnd.pz });
-          else workPts2D[workPts2D.length - 1] = { x: nearEnd.px, z: nearEnd.pz };
-          bridgeEndSnapY = nearEnd.roadY - yOff;
-        }
-      }
-
-      const pts3D = workPts2D.map((p) => {
+      // Free Roam mode: exact clipped roads + clean bridges + unified junction graph heights!
+      const pts3D = resampled.map((p) => {
         const j = layer === 0 ? findNearestJunction(p.x, p.z, 2.0) : null;
         return { x: p.x, y: j ? j.y : sampleY(p.x, p.z), z: p.z };
       });
-      if (bridgeStartSnapY !== null) pts3D[0].y = bridgeStartSnapY;
-      if (bridgeEndSnapY !== null) pts3D[pts3D.length - 1].y = bridgeEndSnapY;
       const explicitBridge = pts3D.map(() => !road.isTunnel && road.isBridge);
       const bridgeFlags = applyBridgeElevation(pts3D, explicitBridge, false);
       const bridgeSaved = pts3D.map((p) => p.y);
@@ -5081,23 +4214,8 @@ export function buildTrackGeometry(
       for (let k = 0; k < smoothed3D.length; k++) {
         if (bridgeFlags[k]) smoothed3D[k].y = Math.max(smoothed3D[k].y, bridgeSaved[k]);
       }
-      if (bridgeStartSnapY !== null || bridgeEndSnapY !== null) {
-        let distF = 0;
-        for (let k = 0; k < smoothed3D.length && bridgeStartSnapY !== null; k++) {
-          if (k > 0) distF += Math.hypot(smoothed3D[k].x - smoothed3D[k - 1].x, smoothed3D[k].z - smoothed3D[k - 1].z);
-          if (distF > 9.0) break;
-          const blend = 1 - smoothstep(0, 9.0, distF);
-          smoothed3D[k].y = smoothed3D[k].y * (1 - blend) + bridgeStartSnapY * blend;
-        }
-        let distB = 0;
-        for (let k = smoothed3D.length - 1; k >= 0 && bridgeEndSnapY !== null; k--) {
-          if (k < smoothed3D.length - 1) distB += Math.hypot(smoothed3D[k].x - smoothed3D[k + 1].x, smoothed3D[k].z - smoothed3D[k + 1].z);
-          if (distB > 9.0) break;
-          const blend = 1 - smoothstep(0, 9.0, distB);
-          smoothed3D[k].y = smoothed3D[k].y * (1 - blend) + bridgeEndSnapY * blend;
-        }
-      }
 
+      const yOff = Math.max(0.024, 0.038 - prio * 0.002);
       for (const p of smoothed3D) {
         if (layer !== 0) continue;
         const j = findNearestJunction(p.x, p.z, 12.0);
@@ -5116,7 +4234,6 @@ export function buildTrackGeometry(
         }
       }
 
-      const freeStructBridgeFlags: boolean[] = [];
       const len = addRoadRibbon(
         isGravel ? gravelAcc : useAged ? roadAgedAcc : roadCleanAcc,
         isGravel ? null : asphaltEdgeAcc,
@@ -5139,31 +4256,14 @@ export function buildTrackGeometry(
         bridgeSupportSites,
         isInJunctionZone,
         layer,
-        !isGravel,
-        {
-          roadId: nextRoadSeqId++,
-          pendingEdgeQuads,
-          wearAcc: roadWearAcc,
-          skidAcc: roadSkidAcc,
-          emitWear: !isGravel && (prio <= 3 || w >= 5.2),
-          emitSkids: !isGravel && prio <= 3,
-          isWideRiverAt,
-          vaoBridgeDecks: vaoBridges,
-          outStructureBridgeFlags: freeStructBridgeFlags,
-        }
+        !isGravel
       );
 
       totalRoadLength += len;
       roadCount++;
-      roads2D.push({ points: workPts2D, width: w, isMainRoute: false });
+      roads2D.push({ points: resampled, width: w, isMainRoute: false });
       const placed3D = smoothed3D.map((p) => ({ x: p.x, y: p.y + yOff, z: p.z }));
-      roads3D.push({
-        points: placed3D,
-        width: w,
-        isMainRoute: false,
-        isBridgeFlags: freeStructBridgeFlags.length === smoothed3D.length ? freeStructBridgeFlags : bridgeFlags,
-        layer,
-      });
+      roads3D.push({ points: placed3D, width: w, isMainRoute: false, isBridgeFlags: bridgeFlags, layer });
       if (len > longestRoadLen && !isGravel) {
         longestRoadLen = len;
         longestRoad3D = smoothed3D;
@@ -5180,57 +4280,10 @@ export function buildTrackGeometry(
       false,
       15.0
     );
-    addRoadRibbon(
-      roadAgedAcc,
-      asphaltEdgeAcc,
-      markingAcc,
-      gravelAcc,
-      null,
-      fallback3D,
-      6.2 * roadScale,
-      0.12,
-      false,
-      false,
-      spatialGrid,
-      true,
-      false,
-      undefined,
-      undefined,
-      undefined,
-      sampleY,
-      undefined,
-      undefined,
-      undefined,
-      0,
-      true,
-      { roadId: nextRoadSeqId++, pendingEdgeQuads, wearAcc: roadWearAcc, emitWear: true }
-    );
+    addRoadRibbon(roadAgedAcc, asphaltEdgeAcc, markingAcc, gravelAcc, null, fallback3D, 6.2 * roadScale, 0.12, false, false, spatialGrid, true);
     longestRoad3D = fallback3D;
     roads2D.push({ points: fallback2D, width: 6.2 * roadScale, isMainRoute: true });
     roadCount = 1;
-  }
-
-  // Post-road pass A: Emit filtered ROAD_EDGE_DECAL quads, suppressing any segment crossing into another road!
-  for (let i = 0; i < pendingEdgeQuads.length; i++) {
-    const q = pendingEdgeQuads[i];
-    if (
-      spatialGrid.isInsideOtherRoad(q.outerMidX, q.outerMidZ, q.ownRoadId, 0.35) ||
-      spatialGrid.isInsideOtherRoad(q.innerMidX, q.innerMidZ, q.ownRoadId, 0.18) ||
-      spatialGrid.isInsideOtherRoad(q.outerAX, q.outerAZ, q.ownRoadId, 0.25) ||
-      spatialGrid.isInsideOtherRoad(q.outerBX, q.outerBZ, q.ownRoadId, 0.25)
-    ) {
-      continue;
-    }
-    const i0 = asphaltEdgeAcc.addVertex(q.v0[0], q.v0[1], q.v0[2], q.v0[3], q.v0[4], q.v0[5], q.v0[6], q.v0[7], q.v0[8], 0, q.v0[9]);
-    const i1 = asphaltEdgeAcc.addVertex(q.v1[0], q.v1[1], q.v1[2], q.v1[3], q.v1[4], q.v1[5], q.v1[6], q.v1[7], q.v1[8], 0, q.v1[9]);
-    const i2 = asphaltEdgeAcc.addVertex(q.v2[0], q.v2[1], q.v2[2], q.v2[3], q.v2[4], q.v2[5], q.v2[6], q.v2[7], q.v2[8], 0, q.v2[9]);
-    const i3 = asphaltEdgeAcc.addVertex(q.v3[0], q.v3[1], q.v3[2], q.v3[3], q.v3[4], q.v3[5], q.v3[6], q.v3[7], q.v3[8], 0, q.v3[9]);
-    asphaltEdgeAcc.addUpwardQuad(i0, i1, i2, i3);
-  }
-
-  // Post-road pass B: Smooth curved asphalt corner fillet wedges rounding sharp T/X intersections!
-  for (const j of junctions) {
-    addJunctionCornerFillets(j.useAged ? roadAgedAcc : roadCleanAcc, j, spatialGrid, filletKeepClearZones);
   }
 
   const spine: Vec3[] = mainRoute3D.length >= 2 ? mainRoute3D : longestRoad3D;
@@ -5262,7 +4315,7 @@ export function buildTrackGeometry(
   }
   const barrierCount = 0;
 
-  // 5. Real 3D Rivers (>= 2.5 m), Streams & Ponds (WATER_SURFACE with world-space planar UVs (x/8, z/8)!)
+  // 5. Real 3D Rivers, Streams & Ponds (WATER_SURFACE)
   const waterPolysLocal: Array<{ poly: Vec2[]; waterY: number }> = [];
   for (const wPoly of osm.waters) {
     const pts = wPoly.polygon.map((p) => proj.toLocal(p.lat, p.lon));
@@ -5276,13 +4329,13 @@ export function buildTrackGeometry(
       const y = sampleY(p.x, p.z);
       if (y < minPerimY) minPerimY = y;
     }
-    const waterY = minPerimY - 0.35;
+    const waterY = minPerimY - 0.12;
     waterPolysLocal.push({ poly: pts, waterY });
 
     const tris = triangulatePolygon2D(pts);
     const vBase = waterAcc.vertexCount;
     for (const p of pts) {
-      waterAcc.addVertex(p.x, waterY, p.z, 0, 1, 0, p.x / 8.0, p.z / 8.0, 1, 0, 0);
+      waterAcc.addVertex(p.x, waterY, p.z, 0, 1, 0, p.x / 18, p.z / 18, 1, 0, 0);
     }
     for (const [a, b, c] of tris) {
       waterAcc.addTriangle(vBase + a, vBase + c, vBase + b);
@@ -5295,45 +4348,41 @@ export function buildTrackGeometry(
     const hw = ww.width * 0.5;
     const lIdx: number[] = [];
     const rIdx: number[] = [];
+    let dAcc = 0;
     for (let i = 0; i < pts.length; i++) {
+      if (i > 0) dAcc += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
       const prev = pts[Math.max(0, i - 1)];
       const next = pts[Math.min(pts.length - 1, i + 1)];
       const tx = next.x - prev.x, tz = next.z - prev.z;
       const tl = Math.hypot(tx, tz) || 1;
       const rx = -tz / tl, rz = tx / tl;
-      const lx = pts[i].x - rx * hw, lz = pts[i].z - rz * hw;
-      const rxp = pts[i].x + rx * hw, rzp = pts[i].z + rz * hw;
-      lIdx.push(waterAcc.addVertex(lx, pts[i].y, lz, 0, 1, 0, lx / 8.0, lz / 8.0, 1, 0, 0));
-      rIdx.push(waterAcc.addVertex(rxp, pts[i].y, rzp, 0, 1, 0, rxp / 8.0, rzp / 8.0, 1, 0, 0));
+      const vCoord = dAcc / 14;
+      lIdx.push(waterAcc.addVertex(pts[i].x - rx * hw, pts[i].y, pts[i].z - rz * hw, 0, 1, 0, 0, vCoord, rx, 0, rz));
+      rIdx.push(waterAcc.addVertex(pts[i].x + rx * hw, pts[i].y, pts[i].z + rz * hw, 0, 1, 0, 1, vCoord, rx, 0, rz));
     }
     for (let i = 0; i < pts.length - 1; i++) {
-      waterAcc.addUpwardQuad(lIdx[i], rIdx[i], rIdx[i + 1], lIdx[i + 1]);
+      waterAcc.addQuad(lIdx[i], rIdx[i], rIdx[i + 1], lIdx[i + 1]);
     }
   }
 
-  // 6. MAXIMUM-DETAIL 2×2 TILED FLUSH GRASS-EMBEDDED TERRAIN MESH (3.5 m adaptive grid + 180 m safety margin!)
-  //    Terrain meets EVERY asphalt edge DEAD FLUSH (-0.035 m) + subtle rural drainage swales + U-shaped creek beds!
-  onLog?.('Vytvářím 2×2 dlaždicový 3D terén (3,5 m krok, příkopy mimo obce, koryta řek a 3D vzdálené hory)...');
+  // 6. MAXIMUM-DETAIL FLUSH GRASS-EMBEDDED TERRAIN MESH (3.5 m adaptive grid + 180 m safety margin!)
+  //    Terrain meets EVERY asphalt edge DEAD FLUSH (-0.035 m) so roads sit naturally IN the grass (ZERO floating roads/trenches!)
+  onLog?.('Vytvářím vysoce detailní 3D terén (3,5 m krok, silnice zapuštěné přímo do trávy)...');
   const targetSpacing = 3.5;
   const padTerrain = TERRAIN_PAD_METERS;
   const tMinX = bMeters.minX - padTerrain, tMaxX = bMeters.maxX + padTerrain;
   const tMinZ = bMeters.minZ - padTerrain, tMaxZ = bMeters.maxZ + padTerrain;
   const tWidth = tMaxX - tMinX, tHeight = tMaxZ - tMinZ;
 
-  // Force even segment counts so the 2×2 terrain split hits exact 50.0% matching the 2×2 1024×1024 orthophoto tiles!
-  let segX = Math.max(48, Math.min(460, Math.round(tWidth / targetSpacing)));
-  let segZ = Math.max(48, Math.min(460, Math.round(tHeight / targetSpacing)));
-  if (segX % 2 !== 0) segX++;
-  if (segZ % 2 !== 0) segZ++;
-  const midIx = segX / 2;
-  const midIz = segZ / 2;
+  // Adaptive high-res terrain up to 460x460 -> MeshAccumulator auto-splits every node <= 48k verts (< 65,535 AC limit!)
+  const segX = Math.max(48, Math.min(460, Math.round(tWidth / targetSpacing)));
+  const segZ = Math.max(48, Math.min(460, Math.round(tHeight / targetSpacing)));
   const cols = segX + 1, rows = segZ + 1;
   const dxStep = tWidth / segX, dzStep = tHeight / segZ;
-  const cellStep = Math.max(dxStep, dzStep);
   const cellDiag = Math.hypot(dxStep, dzStep);
 
-  // Pass 1: Flush grass-embedded roadbed carving + rural drainage swales + smooth U-shaped creek beds
-  const vergeWidth = Math.max(3.4, cellDiag * 0.65);
+  // Pass 1: Flush grass-embedded roadbed carving + recessed natural creek beds
+  const vergeWidth = Math.max(2.2, cellDiag * 0.65);
   const blendBand = 11.0;
   const heightGrid = new Float32Array(cols * rows);
   const posXGrid = new Float32Array(cols);
@@ -5349,28 +4398,23 @@ export function buildTrackGeometry(
 
       for (let w = 0; w < waterPolysLocal.length; w++) {
         if (pointInPolygon(x, z, waterPolysLocal[w].poly)) {
-          y = Math.min(y, waterPolysLocal[w].waterY - 0.55);
+          y = Math.min(y, waterPolysLocal[w].waterY - 0.75);
           break;
         }
       }
-      // Smooth wide-enough U-shaped creek bed (-0.85 m deep at center = waterY - 0.50 m, rising smoothly to banks)
       for (let w = 0; w < waterwayZones.length; w++) {
         const wz = waterwayZones[w];
-        const bedHalfW = Math.max(wz.halfWidth + 2.5, cellStep * 0.95);
-        const outerBankW = bedHalfW + Math.max(3.5, cellStep * 1.1);
         const res = pointToSegDist2D(x, z, wz.ax, wz.az, wz.bx, wz.bz);
-        if (res.dist < outerBankW) {
-          const wy = (wz.yA ?? y - 0.35) + ((wz.yB ?? y - 0.35) - (wz.yA ?? y - 0.35)) * res.t;
-          const bedBottomY = wy - 0.50; // bankY - 0.85 m at center!
-          const bankBlend = 1 - smoothstep(bedHalfW * 0.55, outerBankW, res.dist);
-          y = Math.min(y, y * (1 - bankBlend) + bedBottomY * bankBlend);
+        if (res.dist < wz.halfWidth + 3.0) {
+          const wy = (wz.yA ?? y) + ((wz.yB ?? y) - (wz.yA ?? y)) * res.t;
+          const bankBlend = 1 - smoothstep(wz.halfWidth * 0.75, wz.halfWidth + 3.0, res.dist);
+          y = Math.min(y, y * (1 - bankBlend) + (wy - 0.55) * bankBlend);
         }
       }
 
       // Query nearest NON-BRIDGE road segment:
       // - Inside opaque asphalt (dist <= halfW - 0.25): gently -0.18 m below road so grass NEVER pokes through
-      // - Immediate verge (dist <= halfW + 1.0): DEAD FLUSH at roadY - 0.035 m!
-      // - Rural drainage swale (dist in [halfW + 1.4 .. halfW + 3.2] outside villages & junctions): smooth -0.20 m cosine trough!
+      // - Right along road edge (dist = halfW .. halfW + vergeWidth): DEAD FLUSH at roadY - 0.035 m!
       // - Beyond vergeWidth: smoothstep blend into natural LiDAR terrain!
       const near = spatialGrid.queryNearest(x, z, false, true);
       if (near) {
@@ -5384,14 +4428,7 @@ export function buildTrackGeometry(
             const tEdge = smoothstep(near.halfWidth - 0.25, near.halfWidth + 0.35, near.dist);
             y = (near.roadY - 0.18) * (1 - tEdge) + flushVergeY * tEdge;
           } else if (near.dist <= innerR) {
-            let vergeTargetY = flushVergeY;
-            const swaleStart = near.halfWidth + 1.4;
-            const swaleEnd = near.halfWidth + 3.2;
-            if (near.dist > swaleStart && near.dist < swaleEnd && !isPointInVillage(x, z) && !isInJunctionZone(x, z)) {
-              const sSwale = (near.dist - swaleStart) / (swaleEnd - swaleStart);
-              vergeTargetY -= 0.20 * 0.5 * (1 - Math.cos(sSwale * Math.PI * 2));
-            }
-            y = vergeTargetY;
+            y = flushVergeY;
           } else {
             const t = smoothstep(innerR, outerR, near.dist);
             y = flushVergeY * (1 - t) + y * t;
@@ -5402,10 +4439,12 @@ export function buildTrackGeometry(
     }
   }
 
-  // Pass 2A (EXACT PER-VERTEX ZERO-CLIP GUARANTEE ACROSS ROADS, BANKED EDGES, BRIDGE APPROACHES & JUNCTION FILLETS!):
+  // Pass 2A (EXACT PER-VERTEX ZERO-CLIP GUARANTEE WITHOUT DIGGING TRENCHES!):
+  // Clamps corners strictly under asphalt to localRoadY - 0.14 m, and immediate verge corners to localRoadY - 0.03 m
+  // so grass sits DEAD FLUSH right against the asphalt edge while 0 terrain triangles ever poke above the road!
   for (let si = 0; si < spatialGrid.allSegments.length; si++) {
     const s = spatialGrid.allSegments[si];
-    const pad = s.halfWidth + 1.6;
+    const pad = s.isBridge ? s.halfWidth + 0.6 : s.halfWidth + 1.2;
 
     const ix0 = Math.max(0, Math.floor((Math.min(s.ax, s.bx) - pad - tMinX) / dxStep));
     const ix1 = Math.min(segX - 1, Math.floor((Math.max(s.ax, s.bx) + pad - tMinX) / dxStep));
@@ -5442,13 +4481,8 @@ export function buildTrackGeometry(
               : s.ay + (s.by - s.ay) * (len2 > 1e-6 ? Math.max(0, Math.min(1, ((cx - s.ax) * vx + (cz - s.az) * vz) / len2)) : 0);
             const dC = nearC ? nearC.dist : Math.hypot(cx - (s.ax + vx * t), cz - (s.az + vz * t));
             const hwC = nearC ? nearC.halfWidth : s.halfWidth;
-            const isBridgeCorner = nearC ? Boolean(nearC.seg.isBridge) : Boolean(s.isBridge);
-            const edgeDrop = nearC ? (nearC.seg.maxEdgeDrop ?? 0) : (s.maxEdgeDrop ?? 0);
-            // At bridge approaches/abutments, NEVER let terrain rise above localRoadY - 0.14 m (eliminates grass-across-bridge!)
-            // Strictly inside opaque asphalt (dC <= hwC + 0.25), tuck -0.26 m so steep-grade triangle midpoints NEVER clip above tarmac!
-            const drop = isBridgeCorner
-              ? dC <= hwC + 0.5 ? 0.65 : 0.25
-              : dC <= hwC + 0.25 ? 0.26 + edgeDrop : 0.035 + edgeDrop * 0.5;
+            const isBridgeCorner = nearC ? nearC.seg.isBridge : s.isBridge;
+            const drop = isBridgeCorner ? 0.85 : dC <= hwC + 0.35 ? 0.12 : 0.03;
             const maxAllowedY = localRoadY - drop;
             if (heightGrid[cIdx] > maxAllowedY) heightGrid[cIdx] = maxAllowedY;
           }
@@ -5457,27 +4491,7 @@ export function buildTrackGeometry(
     }
   }
 
-  // Keep terrain strictly below curved junction corner fillet wedges
-  for (let k = 0; k < filletKeepClearZones.length; k++) {
-    const fz = filletKeepClearZones[k];
-    const rPad = fz.radius + cellDiag * 0.5;
-    const ix0 = Math.max(0, Math.floor((fz.x - rPad - tMinX) / dxStep));
-    const ix1 = Math.min(cols - 1, Math.ceil((fz.x + rPad - tMinX) / dxStep));
-    const iz0 = Math.max(0, Math.floor((fz.z - rPad - tMinZ) / dzStep));
-    const iz1 = Math.min(rows - 1, Math.ceil((fz.z + rPad - tMinZ) / dzStep));
-    for (let iz = iz0; iz <= iz1; iz++) {
-      for (let ix = ix0; ix <= ix1; ix++) {
-        const dx = posXGrid[ix] - fz.x;
-        const dz = posZGrid[iz] - fz.z;
-        if (dx * dx + dz * dz <= rPad * rPad) {
-          const idx = iz * cols + ix;
-          if (heightGrid[idx] > fz.y - 0.12) heightGrid[idx] = fz.y - 0.12;
-        }
-      }
-    }
-  }
-
-  // Pass 2B: Omit terrain quads 100% covered by non-bridge solid asphalt
+  // Pass 2B: Omit terrain quads 100% covered by non-bridge solid asphalt + inner shoulder
   // (NEVER omit terrain under bridges so rivers & valleys remain visible beneath the bridge deck!)
   const skipQuad = new Uint8Array(segX * segZ);
   for (let iz = 0; iz < segZ; iz++) {
@@ -5498,6 +4512,7 @@ export function buildTrackGeometry(
           allCornersCovered = false;
           break;
         }
+        // Strictly inside solid opaque asphalt width ONLY (NEVER omit quads under shoulders/sidewalks -> ZERO edge gaps!)
         const coverRadius = near.halfWidth - 0.35;
         if (coverRadius <= 0 || near.dist > coverRadius) {
           allCornersCovered = false;
@@ -5517,10 +4532,11 @@ export function buildTrackGeometry(
     if (heightGrid[i] > maxY) maxY = heightGrid[i];
   }
 
-  // Precompute shared smooth central-difference normals across the full grid (zero seam across 2×2 tile boundaries!)
-  const normGrid = new Float32Array(cols * rows * 3);
   for (let iz = 0; iz < rows; iz++) {
+    const z = posZGrid[iz];
     for (let ix = 0; ix < cols; ix++) {
+      const x = posXGrid[ix];
+      const y = heightGrid[iz * cols + ix];
       const yL = heightGrid[iz * cols + Math.max(0, ix - 1)];
       const yR = heightGrid[iz * cols + Math.min(cols - 1, ix + 1)];
       const yD = heightGrid[Math.max(0, iz - 1) * cols + ix];
@@ -5528,66 +4544,23 @@ export function buildTrackGeometry(
       let nx = (yL - yR) / (2 * dxStep), ny = 1.0, nz = (yD - yU) / (2 * dzStep);
       const nLen = Math.hypot(nx, ny, nz) || 1;
       nx /= nLen; ny /= nLen; nz /= nLen;
-      const o = (iz * cols + ix) * 3;
-      normGrid[o] = nx;
-      normGrid[o + 1] = ny;
-      normGrid[o + 2] = nz;
-    }
-  }
 
-  // Build 4 seamless 2×2 terrain tiles (1GRASS_TERRAIN_0_0 .. 1_1) with exact [0..1] tile-local UVs!
-  for (let tz = 0; tz < 2; tz++) {
-    const izStart = tz === 0 ? 0 : midIz;
-    const izEnd = tz === 0 ? midIz : segZ;
-    const localRows = izEnd - izStart + 1;
-    for (let tx = 0; tx < 2; tx++) {
-      const ixStart = tx === 0 ? 0 : midIx;
-      const ixEnd = tx === 0 ? midIx : segX;
-      const localCols = ixEnd - ixStart + 1;
-      const tileAcc = terrainTileAccs[tz][tx];
+      // Map UVs cleanly across the FULL padded terrain [tMinX..tMaxX, tMinZ..tMaxZ] (zero border clamping / zero 180 m smear!)
+      const u = hasSatelliteTexture
+        ? (x - tMinX) / (tWidth || 1)
+        : x / 22.0;
+      const v = hasSatelliteTexture
+        ? (z - tMinZ) / (tHeight || 1)
+        : z / 22.0;
 
-      for (let iz = izStart; iz <= izEnd; iz++) {
-        const z = posZGrid[iz];
-        const vLocal = (iz - izStart) / (izEnd - izStart);
-        for (let ix = ixStart; ix <= ixEnd; ix++) {
-          const x = posXGrid[ix];
-          const uLocal = (ix - ixStart) / (ixEnd - ixStart);
-          const y = heightGrid[iz * cols + ix];
-          const nOff = (iz * cols + ix) * 3;
-          const u = hasSatelliteTexture ? uLocal : x / 22.0;
-          const v = hasSatelliteTexture ? vLocal : z / 22.0;
-          tileAcc.addVertex(x, y, z, normGrid[nOff], normGrid[nOff + 1], normGrid[nOff + 2], u, v, 1, 0, 0);
-        }
-      }
-      for (let iz = izStart; iz < izEnd; iz++) {
-        const lz = iz - izStart;
-        for (let ix = ixStart; ix < ixEnd; ix++) {
-          if (skipQuad[iz * segX + ix]) continue;
-          const lx = ix - ixStart;
-          const v00 = lz * localCols + lx;
-          tileAcc.addQuad(v00, v00 + localCols, v00 + localCols + 1, v00 + 1);
-        }
-      }
-    }
-  }
-
-  // Single unified terrain mesh for the Electron 3D preview (global [0..1] UVs matching preview.satelliteDataUrl)
-  for (let iz = 0; iz < rows; iz++) {
-    const z = posZGrid[iz];
-    for (let ix = 0; ix < cols; ix++) {
-      const x = posXGrid[ix];
-      const y = heightGrid[iz * cols + ix];
-      const nOff = (iz * cols + ix) * 3;
-      const u = hasSatelliteTexture ? (x - tMinX) / (tWidth || 1) : x / 22.0;
-      const v = hasSatelliteTexture ? (z - tMinZ) / (tHeight || 1) : z / 22.0;
-      terrainPreviewAcc.addVertex(x, y, z, normGrid[nOff], normGrid[nOff + 1], normGrid[nOff + 2], u, v, 1, 0, 0);
+      terrainAcc.addVertex(x, y, z, nx, ny, nz, u, v, 1, 0, 0);
     }
   }
   for (let iz = 0; iz < segZ; iz++) {
     for (let ix = 0; ix < segX; ix++) {
       if (skipQuad[iz * segX + ix]) continue;
       const v00 = iz * cols + ix;
-      terrainPreviewAcc.addQuad(v00, v00 + cols, v00 + cols + 1, v00 + 1);
+      terrainAcc.addQuad(v00, v00 + cols, v00 + cols + 1, v00 + 1);
     }
   }
 
@@ -5680,39 +4653,11 @@ export function buildTrackGeometry(
     }
   }
 
-  // Real 3D Outer DEM Mountain/Hill Skirt (DISTANT_TERRAIN extending 5.2 km — replaces flat HORIZON_RING!)
-  const distantBuilt = buildDistantTerrainMeshAndTexture({
-    innerMinX: tMinX,
-    innerMaxX: tMaxX,
-    innerMinZ: tMinZ,
-    innerMaxZ: tMaxZ,
-    sampleInnerEdgeY: sampleCarvedTerrainY,
-    distantElev: distantElev ?? null,
-    biome,
-  });
-  {
-    const dVertCount = distantBuilt.positions.length / 3;
-    for (let i = 0; i < dVertCount; i++) {
-      const p = i * 3;
-      const uv = i * 2;
-      distantTerrainAcc.addVertex(
-        distantBuilt.positions[p],
-        distantBuilt.positions[p + 1],
-        distantBuilt.positions[p + 2],
-        distantBuilt.normals[p],
-        distantBuilt.normals[p + 1],
-        distantBuilt.normals[p + 2],
-        distantBuilt.uvs[uv],
-        distantBuilt.uvs[uv + 1],
-        distantBuilt.tangents[p],
-        distantBuilt.tangents[p + 1],
-        distantBuilt.tangents[p + 2]
-      );
-    }
-    for (let t = 0; t < distantBuilt.indices.length; t += 3) {
-      distantTerrainAcc.addTriangle(distantBuilt.indices[t], distantBuilt.indices[t + 1], distantBuilt.indices[t + 2]);
-    }
-  }
+  // Add 360° scenic horizon ring around the map
+  const hCx = (bMeters.minX + bMeters.maxX) * 0.5;
+  const hCz = (bMeters.minZ + bMeters.maxZ) * 0.5;
+  const hRad = Math.max(1400, Math.hypot(bMeters.width, bMeters.height) * 0.85);
+  addHorizonRing(horizonAcc, hCx, Number.isFinite(minY) ? minY : 0, hCz, hRad, 340);
 
   // 7. ARCHITECTURAL 3D BUILDINGS (split long row-houses 8-15m, clean pastel plasters, recessed windows, street doors, plinths, gutters & chimneys!)
   let buildingCount = 0;
@@ -5856,31 +4801,15 @@ export function buildTrackGeometry(
         prevStyleIdx = chosenStyleIdx;
 
         const rCol = (bldg.roofColor || '').toLowerCase();
-        const rMat = ((bldg as { roofMaterial?: string }).roofMaterial || '').toLowerCase();
-        // Realistic Central European 4-roof mix: clay tile, aged dark clay, dark anthracite slate, dark standing-seam metal
-        let roofTarget = roofTileAcc;
-        if (bldg.roofShape === 'flat' || isUtilityBldg) {
-          roofTarget = rRoof < 0.55 ? roofSlateAcc : roofMetalDarkAcc;
-        } else {
-          const clayShare = biome.tileRoofRatio;
-          if (rRoof < clayShare * 0.52) roofTarget = roofTileAcc;
-          else if (rRoof < clayShare) roofTarget = roofClayAgedAcc;
-          else if (rRoof < clayShare + (1 - clayShare) * 0.58) roofTarget = roofSlateAcc;
-          else roofTarget = roofMetalDarkAcc;
-        }
-
-        if (parcel.totalSlices === 1 && (rCol.length > 0 || rMat.length > 0)) {
-          if (rMat.includes('metal') || rMat.includes('zinc') || rMat.includes('tin') || rMat.includes('copper') || rCol.includes('green')) {
-            roofTarget = roofMetalDarkAcc;
-          } else if (rCol.includes('grey') || rCol.includes('gray') || rCol.includes('black') || rCol.includes('anthracite') || rCol.includes('slate') || rMat.includes('slate')) {
+        let roofTarget = bldg.roofShape === 'flat' || rRoof > biome.tileRoofRatio ? roofSlateAcc : roofTileAcc;
+        if (parcel.totalSlices === 1 && rCol.length > 0) {
+          if (rCol.includes('grey') || rCol.includes('gray') || rCol.includes('black') || rCol.includes('slate')) {
             roofTarget = roofSlateAcc;
-          } else if (rCol.includes('brown') || rCol.includes('maroon') || rCol.includes('dark')) {
-            roofTarget = roofClayAgedAcc;
-          } else if (rCol.includes('red') || rCol.includes('orange') || rCol.includes('terracotta')) {
+          } else if (rCol.includes('red') || rCol.includes('brown') || rCol.includes('orange') || rCol.includes('terracotta')) {
             roofTarget = roofTileAcc;
           }
         } else if (satellite && bldg.roofShape !== 'flat') {
-          // Real aerial Ortofoto HSV roof color classification!
+          // Real aerial Ortofoto roof color classification!
           let sR = 0, sG = 0, sB = 0, sCnt = 0;
           const samples: Vec2[] = [{ x: cx, z: cz }];
           for (let vi = 0; vi < Math.min(4, pts.length); vi++) {
@@ -5891,26 +4820,11 @@ export function buildTrackGeometry(
             if (rgb) { sR += rgb[0]; sG += rgb[1]; sB += rgb[2]; sCnt++; }
           }
           if (sCnt > 0) {
-            const rN = sR / sCnt / 255;
-            const gN = sG / sCnt / 255;
-            const bN = sB / sCnt / 255;
-            const cMax = Math.max(rN, gN, bN);
-            const cMin = Math.min(rN, gN, bN);
-            const delta = cMax - cMin;
-            const sat = cMax > 1e-4 ? delta / cMax : 0;
-            let hue = 0;
-            if (delta > 1e-4) {
-              if (cMax === rN) hue = (((gN - bN) / delta) % 6) * 60;
-              else if (cMax === gN) hue = ((bN - rN) / delta + 2) * 60;
-              else hue = ((rN - gN) / delta + 4) * 60;
-              if (hue < 0) hue += 360;
-            }
-            if (sat > 0.18 && (hue <= 36 || hue >= 335)) {
-              roofTarget = cMax < 0.48 ? roofClayAgedAcc : roofTileAcc;
-            } else if (sat > 0.12 && hue >= 105 && hue <= 215 && cMax < 0.55) {
-              roofTarget = roofMetalDarkAcc;
-            } else if (sat <= 0.18 && cMax < 0.55) {
-              roofTarget = rRoof < 0.58 ? roofSlateAcc : roofMetalDarkAcc;
+            const aR = sR / sCnt, aG = sG / sCnt, aB = sB / sCnt;
+            if (aR > aB + 15 && aR > aG + 5) {
+              roofTarget = roofTileAcc; // Reddish terracotta / clay tile visible in ortofoto!
+            } else if (aR < 135 && Math.abs(aR - aB) < 18) {
+              roofTarget = roofSlateAcc; // Dark slate / metal roof visible in ortofoto!
             }
           }
         }
@@ -5954,15 +4868,6 @@ export function buildTrackGeometry(
           if (p.z > bMaxZ) bMaxZ = p.z;
         }
         buildingFootprints.push({ pts, minX: bMinX, maxX: bMaxX, minZ: bMinZ, maxZ: bMaxZ });
-        vaoBuildings.push({
-          minX: bMinX,
-          maxX: bMaxX,
-          minZ: bMinZ,
-          maxZ: bMaxZ,
-          baseY,
-          roofY: baseY + heightMeters,
-          pts,
-        });
         buildingCount++;
       }
     }
@@ -6234,7 +5139,6 @@ export function buildTrackGeometry(
       const y = sampleRootTerrainY(x, z, Math.min(0.9, bushRad));
       addUndergrowthBush(bushAcc, x, y, z, width, height, nextRand() * 80);
       placedBushes.push({ x, z, r: bushRad });
-      vaoTrees.push({ x, y, z, crownY: y, crownH: height, crownRadius: bushRad, isBush: true });
       tileBushCounts.set(tk, tCur + 1);
       bushCount++;
       if (trackDiag) trackDiag.placedBushes++;
@@ -6390,16 +5294,6 @@ export function buildTrackGeometry(
 
       addSpeciesTree(trunkAcc, birchTrunkAcc, branchAcc, birchBranchAcc, leavesTarget, x, y, z, metrics, seed);
       placedTrees.push({ x, z, r: metrics.crownRadius });
-      const crownStartY = y + metrics.height * metrics.crownStartRatio;
-      vaoTrees.push({
-        x,
-        y,
-        z,
-        crownY: crownStartY,
-        crownH: metrics.height - metrics.height * metrics.crownStartRatio,
-        crownRadius: metrics.crownRadius,
-        isBush: false,
-      });
       tileTreeCounts.set(tk, tCur + 1);
       speciesCounts[metrics.species]++;
       treeCount++;
@@ -6770,89 +5664,21 @@ export function buildTrackGeometry(
     addDummy('AC_TIME_1_R', [t1x + rx * 12, spawnAnchor.pos.y + 0.5, t1z + rz * 12], spawnAnchor.forward);
   }
 
-  // 10. WORLDLAPS-EXACT KN5 MATERIALS + 2×2 TILED TERRAIN + REAL 3D DISTANT TERRAIN + ROADWEAR/SKIDS!
-  const usePerTileSatTex = hasSatelliteTexture && satellite !== null && satellite !== undefined;
+  // 10. WORLDLAPS-EXACT KN5 MATERIALS (ksMultilayer_fresnel_nm with txDetailNM[21] + valid detailNMMult.valueB!)
   const kn5Textures: Kn5Texture[] = [];
   for (const [name, data] of texturesMap.entries()) {
-    // Skip redundant monolithic terrain_diff/terrain_mask when replaced by 2×2 high-res tile slices!
-    if (usePerTileSatTex && (name === 'terrain_diff.dds' || name === 'terrain_mask.dds')) continue;
     kn5Textures.push({ name, active: true, data });
-  }
-  kn5Textures.push({ name: 'distant_terrain_diff.dds', active: true, data: distantBuilt.textureDds });
-
-  // Generate 2×2 high-res orthophoto slices (1024×1024 DXT1) + 512×512 soft-edge masks (4× sharper!)
-  if (usePerTileSatTex && satellite) {
-    const packPolys = (polys: Vec2[][]) =>
-      polys
-        .filter((poly) => poly.length >= 3)
-        .map((poly) => {
-          let pMinX = Infinity, pMaxX = -Infinity, pMinZ = Infinity, pMaxZ = -Infinity;
-          for (const p of poly) {
-            if (p.x < pMinX) pMinX = p.x;
-            if (p.x > pMaxX) pMaxX = p.x;
-            if (p.z < pMinZ) pMinZ = p.z;
-            if (p.z > pMaxZ) pMaxZ = p.z;
-          }
-          return { poly, minX: pMinX, maxX: pMaxX, minZ: pMinZ, maxZ: pMaxZ };
-        });
-    const fPolys = packPolys(osm.forests.map((f) => f.polygon.map((p) => proj.toLocal(p.lat, p.lon))));
-    const farmPolys = packPolys(
-      osm.landuses
-        .filter((l) => l.kind === 'farmland' || l.kind === 'industrial')
-        .map((l) => l.polygon.map((p) => proj.toLocal(p.lat, p.lon)))
-    );
-
-    for (const tz of [0, 1] as const) {
-      const izStart = tz === 0 ? 0 : midIz;
-      const izEnd = tz === 0 ? midIz : segZ;
-      const z0 = posZGrid[izStart], z1 = posZGrid[izEnd];
-      for (const tx of [0, 1] as const) {
-        const ixStart = tx === 0 ? 0 : midIx;
-        const ixEnd = tx === 0 ? midIx : segX;
-        const x0 = posXGrid[ixStart], x1 = posXGrid[ixEnd];
-        const tileSatRgba = sliceSatelliteTile(satellite, tx, tz, 1024);
-        kn5Textures.push({
-          name: `terrain_diff_${tx}_${tz}.dds`,
-          active: true,
-          data: encodeDdsDXT1(tileSatRgba, 1024, 1024),
-        });
-        const tileMaskRgba = buildTerrainMaskForRect(
-          proj,
-          { minX: x0, maxX: x1, minZ: z0, maxZ: z1, width: x1 - x0, height: z1 - z0 },
-          satMeters,
-          fPolys,
-          farmPolys,
-          elevation,
-          exag,
-          512,
-          satellite
-        );
-        kn5Textures.push({
-          name: `terrain_mask_${tx}_${tz}.dds`,
-          active: true,
-          data: encodeDdsDXT5(tileMaskRgba, 512, 512),
-        });
-      }
-    }
   }
 
   const asphaltDetailR = 'asphalt_grain.dds';
   const asphaltDetailG = texturesMap.has('asphalt_grain_coarse.dds') ? 'asphalt_grain_coarse.dds' : asphaltDetailR;
   const asphaltDetailB = texturesMap.has('asphalt_grain_dark.dds') ? 'asphalt_grain_dark.dds' : asphaltDetailR;
   const asphaltDetailA = texturesMap.has('asphalt_grain_dust.dds') ? 'asphalt_grain_dust.dds' : asphaltDetailR;
-  const roofClayAgedTex = texturesMap.has('roof_clay_aged_diff.dds') ? 'roof_clay_aged_diff.dds' : 'roof_tile_diff.dds';
-  const roofMetalDarkTex = texturesMap.has('roof_metal_dark_diff.dds') ? 'roof_metal_dark_diff.dds' : 'roof_slate_diff.dds';
-  const roadwearTracksTex = texturesMap.has('roadwear_tracks.dds') ? 'roadwear_tracks.dds' : 'asphalt_base.dds';
-  const roadwearSkidTex = texturesMap.has('roadwear_skid.dds') ? 'roadwear_skid.dds' : 'asphalt_base.dds';
 
-  const materials: Kn5Material[] = [];
-  const addMat = (m: Kn5Material): number => {
-    const idx = materials.length;
-    materials.push(m);
-    return idx;
-  };
+  const terrainTileMult = hasSatelliteTexture ? Math.max(40, Math.round(tWidth / 4.5)) : 8;
 
-  const matAsphalt = addMat(
+  const materials: Kn5Material[] = [
+    /* 0: Clean Asphalt (ksMultilayer_fresnel_nm, 4 distinct detail channels + world-space planar UVs + real detailNMMult.valueB!) */
     makeKsMaterial(
       'asphalt',
       'ksMultilayer_fresnel_nm',
@@ -6878,9 +5704,8 @@ export function buildTrackGeometry(
         { name: 'detailNMMult', valueA: 0.0, valueB: [18, 18] },
       ],
       { ambient: 0.26, diffuse: 0.26, specular: 0.0, specularExp: 8 }
-    )
-  );
-  const matAsphaltAged = addMat(
+    ),
+    /* 1: Aged Rural Asphalt (narrow village/rally stages, 4 distinct detail channels + real detailNMMult.valueB!) */
     makeKsMaterial(
       'asphalt_aged',
       'ksMultilayer_fresnel_nm',
@@ -6906,9 +5731,8 @@ export function buildTrackGeometry(
         { name: 'detailNMMult', valueA: 0.0, valueB: [22, 22] },
       ],
       { ambient: 0.27, diffuse: 0.27, specular: 0.0, specularExp: 8 }
-    )
-  );
-  const matAsphaltEdge = addMat(
+    ),
+    /* 2: Feathered Normal-Mapped Alpha-Tested Asphalt Edge */
     makeKsMaterial(
       'asphalt_edge',
       'ksPerPixelAT_NM',
@@ -6917,10 +5741,9 @@ export function buildTrackGeometry(
         { name: 'txNormal', slot: 1, texture: 'asphalt_aged_nm.dds' },
       ],
       [],
-      { ambient: 0.22, diffuse: 0.24, specular: 0.02, specularExp: 8, alphaTested: true, alphaRef: 0.45 }
-    )
-  );
-  const matMarkings = addMat(
+      { ambient: 0.26, diffuse: 0.26, specular: 0.02, specularExp: 8, alphaTested: true, alphaRef: 0.45 }
+    ),
+    /* 3: Road Markings (weathered alpha-blended paint lines over tarmac!) */
     makeKsMaterial('markings', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'marking.dds' }], [], {
       ambient: 0.52,
       diffuse: 0.54,
@@ -6928,29 +5751,8 @@ export function buildTrackGeometry(
       specularExp: 12,
       blendMode: Kn5BlendMode.AlphaBlend,
       depthMode: Kn5DepthMode.DepthNoWrite,
-    })
-  );
-  const matRoadWear = addMat(
-    makeKsMaterial('roadwear_tracks', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: roadwearTracksTex }], [], {
-      ambient: 0.22,
-      diffuse: 0.22,
-      specular: 0.08,
-      specularExp: 18,
-      blendMode: Kn5BlendMode.AlphaBlend,
-      depthMode: Kn5DepthMode.DepthNoWrite,
-    })
-  );
-  const matRoadSkid = addMat(
-    makeKsMaterial('roadwear_skid', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: roadwearSkidTex }], [], {
-      ambient: 0.20,
-      diffuse: 0.20,
-      specular: 0.06,
-      specularExp: 14,
-      blendMode: Kn5BlendMode.AlphaBlend,
-      depthMode: Kn5DepthMode.DepthNoWrite,
-    })
-  );
-  const matShoulder = addMat(
+    }),
+    /* 4: Gravel / Shoulder */
     makeKsMaterial(
       'shoulder',
       'ksPerPixelNM',
@@ -6960,9 +5762,8 @@ export function buildTrackGeometry(
       ],
       [],
       { ambient: 0.22, diffuse: 0.24, specular: 0.02, specularExp: 6 }
-    )
-  );
-  const matKerb = addMat(
+    ),
+    /* 5: Sidewalk / Kerb */
     makeKsMaterial(
       'kerb',
       'ksPerPixelNM',
@@ -6972,181 +5773,130 @@ export function buildTrackGeometry(
       ],
       [],
       { ambient: 0.28, diffuse: 0.28, specular: 0.06, specularExp: 14 }
-    )
-  );
-
-  // 2×2 Tiled Multilayer Terrain Materials (terrain_main_0_0 .. terrain_main_1_1)
-  const terrainTileMatIds: [[number, number], [number, number]] = [[0, 0], [0, 0]];
-  for (const tz of [0, 1] as const) {
-    const izStart = tz === 0 ? 0 : midIz;
-    const izEnd = tz === 0 ? midIz : segZ;
-    const tileH = posZGrid[izEnd] - posZGrid[izStart];
-    for (const tx of [0, 1] as const) {
-      const ixStart = tx === 0 ? 0 : midIx;
-      const ixEnd = tx === 0 ? midIx : segX;
-      const tileW = posXGrid[ixEnd] - posXGrid[ixStart];
-      const multX = hasSatelliteTexture ? Math.max(20, Math.round(tileW / 4.5)) : 8;
-      const multZ = hasSatelliteTexture ? Math.max(20, Math.round(tileH / 4.5)) : 8;
-      const multAvg = Math.round((multX + multZ) * 0.5);
-      terrainTileMatIds[tz][tx] = addMat(
-        makeKsMaterial(
-          `terrain_main_${tx}_${tz}`,
-          'ksMultilayer_fresnel_nm',
-          [
-            { name: 'txDiffuse', slot: 0, texture: usePerTileSatTex ? `terrain_diff_${tx}_${tz}.dds` : 'terrain_diff.dds' },
-            { name: 'txMask', slot: 1, texture: usePerTileSatTex ? `terrain_mask_${tx}_${tz}.dds` : 'terrain_mask.dds' },
-            { name: 'txDetailR', slot: 2, texture: 'gl_grass_lush.dds' },
-            { name: 'txDetailG', slot: 3, texture: 'gl_forest_floor.dds' },
-            { name: 'txDetailB', slot: 4, texture: 'gl_soil_dry.dds' },
-            { name: 'txDetailA', slot: 5, texture: 'gl_rock_cliff.dds' },
-            { name: 'txDetailNM', slot: 21, texture: 'gl_terrain_nm.dds' },
-          ],
-          [
-            { name: 'multR', valueA: multAvg },
-            { name: 'multG', valueA: multAvg * 0.85 },
-            { name: 'multB', valueA: multAvg * 0.9 },
-            { name: 'multA', valueA: multAvg * 0.65 },
-            { name: 'magicMult', valueA: 1.0 },
-            { name: 'fresnelC', valueA: 0.0 },
-            { name: 'fresnelEXP', valueA: 4.0 },
-            { name: 'fresnelMaxLevel', valueA: 0.0 },
-            { name: 'detailNMMult', valueA: 0.0, valueB: [multX, multZ] },
-          ],
-          { ambient: 0.46, diffuse: 0.25, specular: 0.0, specularExp: 5 }
-        )
-      );
-    }
-  }
-
-  const matDistantTerrain = addMat(
-    makeKsMaterial('distant_terrain', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'distant_terrain_diff.dds' }], [], {
-      ambient: 0.30,
-      diffuse: 0.28,
-      specular: 0.0,
-      specularExp: 4,
-    })
-  );
-
-  // Building materials (WorldLaps midday-calibrated plasters, dark roofs, 2×2 window atlas + dark glass)
-  const matPlinth = addMat(makeKsMaterial('bldg_plinth', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_plinth_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bldg_plinth_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.03, specularExp: 8 }));
-  const matWindowLit = addMat(makeKsMaterial('bldg_window_glass', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_window_glass.dds' }], [], { ambient: 0.34, diffuse: 0.28, specular: 0.72, specularExp: 72 }));
-  const matWindowDark = addMat(makeKsMaterial('bldg_window_glass_dark', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_window_glass.dds' }], [], { ambient: 0.24, diffuse: 0.20, specular: 0.72, specularExp: 72 }));
-  const matTrim = addMat(makeKsMaterial('bldg_trim', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_trim_diff.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.12, specularExp: 18 }));
-  const matFacade0 = addMat(makeKsMaterial('facade_0', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_warm_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }));
-  const matFacade1 = addMat(makeKsMaterial('facade_1', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_modern_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }));
-  const matFacade2 = addMat(makeKsMaterial('facade_2', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }));
-  const matFacade3 = addMat(makeKsMaterial('facade_3', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_ochre_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }));
-  const matFacade4 = addMat(makeKsMaterial('facade_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }));
-  const matFacade5 = addMat(makeKsMaterial('facade_5', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_peach_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }));
-  const matDoor = addMat(makeKsMaterial('bldg_door', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_door_diff.dds' }], [], { ambient: 0.28, diffuse: 0.32, specular: 0.10, specularExp: 18 }));
-  const matBldgMetal = addMat(makeKsMaterial('bldg_metal', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_metal_diff.dds' }], [], { ambient: 0.32, diffuse: 0.34, specular: 0.38, specularExp: 36 }));
-  const matChimney = addMat(makeKsMaterial('bldg_chimney', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.04, specularExp: 10 }));
-
-  // 4 Calibrated Roof Materials (clay tile, dark anthracite slate, aged weathered clay, dark standing-seam metal)
-  const matRoofTile = addMat(makeKsMaterial('roof_tile', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'roof_tile_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'roof_tile_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.05, specularExp: 12 }));
-  const matRoofSlate = addMat(makeKsMaterial('roof_slate', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'roof_slate_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'roof_slate_nm.dds' }], [], { ambient: 0.20, diffuse: 0.22, specular: 0.08, specularExp: 16 }));
-  const matRoofClayAged = addMat(makeKsMaterial('roof_clay_aged', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: roofClayAgedTex }, { name: 'txNormal', slot: 1, texture: 'roof_tile_nm.dds' }], [], { ambient: 0.23, diffuse: 0.26, specular: 0.05, specularExp: 12 }));
-  const matRoofMetalDark = addMat(makeKsMaterial('roof_metal_dark', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: roofMetalDarkTex }, { name: 'txNormal', slot: 1, texture: 'roof_slate_nm.dds' }], [], { ambient: 0.20, diffuse: 0.24, specular: 0.28, specularExp: 34 }));
-
-  // Bridges (dark weathered stone/concrete) & Water (native AC ksPerPixelReflection!)
-  const matBridgeConcrete = addMat(makeKsMaterial('bridge_concrete', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bridge_concrete_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bridge_concrete_nm.dds' }], [], { ambient: 0.18, diffuse: 0.20, specular: 0.04, specularExp: 10 }));
-  const matWater = addMat(
+    ),
+    /* 6: Multilayer Terrain (ČÚZK Ortofoto/Esri + 512×512 Soft-Edge RGBA Mask + 4 CC0 Photo Details + real detailNMMult.valueB!) */
     makeKsMaterial(
-      'water',
-      'ksPerPixelReflection',
+      'terrain_main',
+      'ksMultilayer_fresnel_nm',
       [
-        { name: 'txDiffuse', slot: 0, texture: 'water_diff.dds' },
-        { name: 'txNormal', slot: 1, texture: 'water_nm.dds' },
+        { name: 'txDiffuse', slot: 0, texture: 'terrain_diff.dds' },
+        { name: 'txMask', slot: 1, texture: 'terrain_mask.dds' },
+        { name: 'txDetailR', slot: 2, texture: 'gl_grass_lush.dds' },
+        { name: 'txDetailG', slot: 3, texture: 'gl_forest_floor.dds' },
+        { name: 'txDetailB', slot: 4, texture: 'gl_soil_dry.dds' },
+        { name: 'txDetailA', slot: 5, texture: 'gl_rock_cliff.dds' },
+        { name: 'txDetailNM', slot: 21, texture: 'gl_terrain_nm.dds' },
       ],
       [
-        { name: 'fresnelC', valueA: 0.05 },
-        { name: 'fresnelMaxLevel', valueA: 0.85 },
+        { name: 'multR', valueA: terrainTileMult },
+        { name: 'multG', valueA: terrainTileMult * 0.85 },
+        { name: 'multB', valueA: terrainTileMult * 0.9 },
+        { name: 'multA', valueA: terrainTileMult * 0.65 },
+        { name: 'magicMult', valueA: 1.0 },
+        { name: 'fresnelC', valueA: 0.0 },
         { name: 'fresnelEXP', valueA: 4.0 },
-        { name: 'isAdditive', valueA: 0.0 },
+        { name: 'fresnelMaxLevel', valueA: 0.0 },
+        { name: 'detailNMMult', valueA: 0.0, valueB: [terrainTileMult, terrainTileMult] },
       ],
-      { ambient: 0.14, diffuse: 0.14, specular: 0.65, specularExp: 90 }
-    )
-  );
+      { ambient: 0.46, diffuse: 0.25, specular: 0.0, specularExp: 5 }
+    ),
+    /* 7..12: Building Plinth (sokl), Window Glass, Trim/Frames/Sills & WorldLaps-Calibrated Pastel Facades 0..2 */
+    makeKsMaterial('bldg_plinth', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_plinth_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bldg_plinth_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('bldg_window_glass', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_window_glass.dds' }], [], { ambient: 0.34, diffuse: 0.28, specular: 0.72, specularExp: 72 }),
+    makeKsMaterial('bldg_trim', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_trim_diff.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.12, specularExp: 18 }),
+    makeKsMaterial('facade_0', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_warm_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_1', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_modern_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_2', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
+    /* 13..14: CC0 Normal-Mapped Clay & Slate Roofs */
+    makeKsMaterial('roof_tile', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'roof_tile_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'roof_tile_nm.dds' }], [], { ambient: 0.48, diffuse: 0.48, specular: 0.06, specularExp: 12 }),
+    makeKsMaterial('roof_slate', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'roof_slate_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'roof_slate_nm.dds' }], [], { ambient: 0.45, diffuse: 0.45, specular: 0.08, specularExp: 16 }),
+    /* 15..16: Retaining Stone Wall & Alpha-Tested Garden Fence */
+    makeKsMaterial('retaining', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'retaining_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'retaining_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('fence', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'fence.dds' }], [], { ambient: 0.45, diffuse: 0.45, specular: 0.12, specularExp: 16, alphaTested: true }),
+    /* 17..19: WorldLaps-Calibrated 3D Botanical Trees (ksAmbient 0.34, ksDiffuse 0.16!) */
+    makeKsMaterial('nt_bark', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.30, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('nt_leaves_decid', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('nt_leaves_pine', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_pine.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }),
+    /* 20..21: Verge Stones & Alpha-Tested Roadside Grass Tufts */
+    makeKsMaterial('verge_stone', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'verge_stone_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'verge_stone_nm.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.04, specularExp: 8 }),
+    makeKsMaterial('verge_tuft', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'verge_tuft.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }),
+    /* 22..27: Guardrail, Guide Posts, Chevrons, Barriers, Gantry, Horizon */
+    makeKsMaterial('guardrail', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'guardrail_diff.dds' }], [], { ambient: 0.48, diffuse: 0.48, specular: 0.48, specularExp: 40 }),
+    makeKsMaterial('road_post', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'post_diff.dds' }], [], { ambient: 0.50, diffuse: 0.55, specular: 0.20, specularExp: 28 }),
+    makeKsMaterial('turn_chevron', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'chevron_diff.dds' }], [], { ambient: 0.52, diffuse: 0.58, specular: 0.22, specularExp: 28 }),
+    makeKsMaterial('barrier', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'barrier_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.12, specularExp: 22 }),
+    makeKsMaterial('gantry', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'gantry_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.18, specularExp: 32 }),
+    makeKsMaterial('horizon', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'horizon.dds' }], [], { ambient: 0.44, diffuse: 0.22, specular: 0.0, specularExp: 4, alphaTested: true }),
+    /* 28..36: Timber Doors, Zinc Gutters/Metal, WorldLaps-Calibrated Ochre/Sage/Peach Facades, Bridge Concrete, Water, Bush, Chimneys */
+    makeKsMaterial('bldg_door', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_door_diff.dds' }], [], { ambient: 0.28, diffuse: 0.32, specular: 0.10, specularExp: 18 }),
+    makeKsMaterial('bldg_metal', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_metal_diff.dds' }], [], { ambient: 0.32, diffuse: 0.34, specular: 0.38, specularExp: 36 }),
+    makeKsMaterial('facade_3', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_ochre_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('bridge_concrete', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bridge_concrete_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bridge_concrete_nm.dds' }], [], { ambient: 0.34, diffuse: 0.36, specular: 0.05, specularExp: 10 }),
+    makeKsMaterial('water', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'water_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'water_nm.dds' }], [], { ambient: 0.24, diffuse: 0.22, specular: 0.24, specularExp: 42 }),
+    makeKsMaterial('nt_leaves_bush', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_bush.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('facade_5', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_peach_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('bldg_chimney', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.26, diffuse: 0.30, specular: 0.04, specularExp: 10 }),
+    /* 37..41: Silver Birch Bark, Darker Broadleaf Shade, Czech Village Signs, European Traffic Signs, Dark Unlit Window Glass */
+    makeKsMaterial('nt_bark_birch', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark_birch.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.32, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('nt_leaves_decid_dark', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid_dark.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }),
+    makeKsMaterial('village_sign', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'village_signs.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.16, specularExp: 24 }),
+    makeKsMaterial('road_sign', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'road_signs.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.18, specularExp: 26, alphaTested: true }),
+    makeKsMaterial('bldg_window_glass_dark', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_window_glass.dds' }], [], { ambient: 0.24, diffuse: 0.20, specular: 0.72, specularExp: 72 }),
+  ];
 
-  // Foliage, Walls & Track Props
-  const matRetaining = addMat(makeKsMaterial('retaining', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'retaining_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'retaining_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }));
-  const matFence = addMat(makeKsMaterial('fence', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'fence.dds' }], [], { ambient: 0.45, diffuse: 0.45, specular: 0.12, specularExp: 16, alphaTested: true }));
-  const matBark = addMat(makeKsMaterial('nt_bark', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.30, specular: 0.03, specularExp: 8 }));
-  const matBarkBirch = addMat(makeKsMaterial('nt_bark_birch', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark_birch.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.32, specular: 0.03, specularExp: 8 }));
-  const matLeavesDecid = addMat(makeKsMaterial('nt_leaves_decid', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }));
-  const matLeavesDecidDark = addMat(makeKsMaterial('nt_leaves_decid_dark', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid_dark.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }));
-  const matLeavesPine = addMat(makeKsMaterial('nt_leaves_pine', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_pine.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }));
-  const matLeavesBush = addMat(makeKsMaterial('nt_leaves_bush', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_bush.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }));
-  const matVergeStone = addMat(makeKsMaterial('verge_stone', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'verge_stone_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'verge_stone_nm.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.04, specularExp: 8 }));
-  const matVergeTuft = addMat(makeKsMaterial('verge_tuft', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'verge_tuft.dds' }], [], { ambient: 0.27, diffuse: 0.21, specular: 0.0, specularExp: 20, alphaTested: true }));
-  const matGuardrail = addMat(makeKsMaterial('guardrail', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'guardrail_diff.dds' }], [], { ambient: 0.48, diffuse: 0.48, specular: 0.48, specularExp: 40 }));
-  const matPost = addMat(makeKsMaterial('road_post', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'post_diff.dds' }], [], { ambient: 0.50, diffuse: 0.55, specular: 0.20, specularExp: 28 }));
-  const matChevron = addMat(makeKsMaterial('turn_chevron', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'chevron_diff.dds' }], [], { ambient: 0.52, diffuse: 0.58, specular: 0.22, specularExp: 28 }));
-  const matBarrier = addMat(makeKsMaterial('barrier', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'barrier_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.12, specularExp: 22 }));
-  const matGantry = addMat(makeKsMaterial('gantry', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'gantry_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.18, specularExp: 32 }));
-  const matVillageSign = addMat(makeKsMaterial('village_sign', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'village_signs.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.16, specularExp: 24 }));
-  const matRoadSign = addMat(makeKsMaterial('road_sign', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'road_signs.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.18, specularExp: 26, alphaTested: true }));
-
-  // 11. Assemble KN5 Scene Nodes (2×2 terrain tiles, real 3D DISTANT_TERRAIN, 250 m spatial culling for trees & buildings!)
-  const SPATIAL_CELL = 250;
+  // 11. Assemble KN5 Scene Nodes
   const meshNodes: Kn5Node[] = [
-    ...routeAcc.toKn5Nodes('1ROAD_MAIN', mainRouteUseAged ? matAsphaltAged : matAsphalt, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...roadCleanAcc.toKn5Nodes('1ROAD_NET', matAsphalt, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...roadAgedAcc.toKn5Nodes('1ROAD_AGED', matAsphaltAged, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...asphaltEdgeAcc.toKn5Nodes('ROAD_EDGE_DECAL', matAsphaltEdge, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...markingAcc.toKn5Nodes('ROAD_MARKINGS', matMarkings, { castShadows: false, isVisible: true, isTransparent: true, isRenderable: true }),
-    ...roadWearAcc.toKn5Nodes('ROAD_WEAR', matRoadWear, { castShadows: false, isVisible: true, isTransparent: true, isRenderable: true, lodOut: 220 }),
-    ...roadSkidAcc.toKn5Nodes('ROAD_SKIDS', matRoadSkid, { castShadows: false, isVisible: true, isTransparent: true, isRenderable: true, lodOut: 220 }),
-    ...gravelAcc.toKn5Nodes('1GRAVEL_SHOULDER', matShoulder, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...kerbAcc.toKn5Nodes('1KERB_NET', matKerb, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...terrainTileAccs[0][0].toKn5Nodes('1GRASS_TERRAIN_0_0', terrainTileMatIds[0][0], { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...terrainTileAccs[0][1].toKn5Nodes('1GRASS_TERRAIN_1_0', terrainTileMatIds[0][1], { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...terrainTileAccs[1][0].toKn5Nodes('1GRASS_TERRAIN_0_1', terrainTileMatIds[1][0], { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...terrainTileAccs[1][1].toKn5Nodes('1GRASS_TERRAIN_1_1', terrainTileMatIds[1][1], { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...distantTerrainAcc.toKn5Nodes('DISTANT_TERRAIN', matDistantTerrain, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...waterAcc.toKn5Nodes('WATER_SURFACE', matWater, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...bridgeDeckAcc.toKn5Nodes('BRIDGE_DECK', matBridgeConcrete, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...bridgeParapetAcc.toKn5Nodes('1WALL_BRIDGE', matBridgeConcrete, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...plinthAcc.toKn5Nodes('1WALL_PLINTH', matPlinth, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...facadeWarmAcc.toKn5Nodes('1WALL_FACADE_0', matFacade0, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...facadeModAcc.toKn5Nodes('1WALL_FACADE_1', matFacade1, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...facadeBrickAcc.toKn5Nodes('1WALL_FACADE_2', matFacade2, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...facadeOchreAcc.toKn5Nodes('1WALL_FACADE_3', matFacade3, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...facadeSageAcc.toKn5Nodes('1WALL_FACADE_4', matFacade4, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...facadePeachAcc.toKn5Nodes('1WALL_FACADE_5', matFacade5, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...windowAcc.toKn5Nodes('BLDG_WINDOWS', matWindowLit, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...windowDarkAcc.toKn5Nodes('BLDG_WINDOWS_DARK', matWindowDark, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...trimAcc.toKn5Nodes('BLDG_TRIM', matTrim, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420, spatialCellSize: SPATIAL_CELL }),
-    ...doorAcc.toKn5Nodes('BLDG_DOORS', matDoor, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420, spatialCellSize: SPATIAL_CELL }),
-    ...bldgMetalAcc.toKn5Nodes('BLDG_METAL', matBldgMetal, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 380, spatialCellSize: SPATIAL_CELL }),
-    ...chimneyAcc.toKn5Nodes('BLDG_CHIMNEYS', matChimney, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650, spatialCellSize: SPATIAL_CELL }),
-    ...roofTileAcc.toKn5Nodes('BLDG_ROOF_TILE', matRoofTile, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...roofSlateAcc.toKn5Nodes('BLDG_ROOF_SLATE', matRoofSlate, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...roofClayAgedAcc.toKn5Nodes('BLDG_ROOF_CLAY_AGED', matRoofClayAged, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...roofMetalDarkAcc.toKn5Nodes('BLDG_ROOF_METAL', matRoofMetalDark, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, spatialCellSize: SPATIAL_CELL }),
-    ...balconyAcc.toKn5Nodes('BLDG_BALCONIES', matGuardrail, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 500, spatialCellSize: SPATIAL_CELL }),
-    ...retainingAcc.toKn5Nodes('1WALL_RETAINING', matRetaining, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...gardenWallAcc.toKn5Nodes('1WALL_GARDEN', matRetaining, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 450 }),
-    ...fenceAcc.toKn5Nodes('GARDEN_FENCES', matFence, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
-    ...villageSignAcc.toKn5Nodes('VILLAGE_SIGNS', matVillageSign, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 550 }),
-    ...roadSignAcc.toKn5Nodes('ROAD_SIGNS', matRoadSign, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
-    ...trunkAcc.toKn5Nodes('1WALL_TRUNKS', matBark, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900, spatialCellSize: SPATIAL_CELL }),
-    ...birchTrunkAcc.toKn5Nodes('1WALL_TRUNKS_BIRCH', matBarkBirch, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900, spatialCellSize: SPATIAL_CELL }),
-    ...branchAcc.toKn5Nodes('TREE_BRANCHES', matBark, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650, spatialCellSize: SPATIAL_CELL }),
-    ...birchBranchAcc.toKn5Nodes('TREE_BRANCHES_BIRCH', matBarkBirch, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650, spatialCellSize: SPATIAL_CELL }),
-    ...decidAcc.toKn5Nodes('TREES_DECID', matLeavesDecid, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200, spatialCellSize: SPATIAL_CELL }),
-    ...decidDarkAcc.toKn5Nodes('TREES_DECID_DARK', matLeavesDecidDark, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200, spatialCellSize: SPATIAL_CELL }),
-    ...pineAcc.toKn5Nodes('TREES_PINE', matLeavesPine, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200, spatialCellSize: SPATIAL_CELL }),
-    ...bushAcc.toKn5Nodes('TREES_BUSH', matLeavesBush, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 520, spatialCellSize: SPATIAL_CELL }),
-    ...vergeStoneAcc.toKn5Nodes('VERGE_STONES', matVergeStone, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 320 }),
-    ...vergeTuftAcc.toKn5Nodes('VERGE_TUFTS', matVergeTuft, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 260 }),
-    ...guardrailAcc.toKn5Nodes('1WALL_GUARDRAIL', matGuardrail, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...postAcc.toKn5Nodes('ROAD_POSTS', matPost, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 450 }),
-    ...chevronAcc.toKn5Nodes('TURN_CHEVRONS', matChevron, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 550 }),
-    ...lampAcc.toKn5Nodes('STREET_LAMPS', matGuardrail, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 750 }),
-    ...barrierAcc.toKn5Nodes('1WALL_BARRIER', matBarrier, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...roadEndAcc.toKn5Nodes('1WALL_ROAD_END', matBarrier, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...gantryAcc.toKn5Nodes('START_GANTRY', matGantry, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...routeAcc.toKn5Nodes('1ROAD_MAIN', mainRouteUseAged ? 1 : 0, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...roadCleanAcc.toKn5Nodes('1ROAD_NET', 0, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...roadAgedAcc.toKn5Nodes('1ROAD_AGED', 1, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...asphaltEdgeAcc.toKn5Nodes('ROAD_EDGE_DECAL', 2, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...markingAcc.toKn5Nodes('ROAD_MARKINGS', 3, { castShadows: false, isVisible: true, isTransparent: true, isRenderable: true }),
+    ...gravelAcc.toKn5Nodes('1GRAVEL_SHOULDER', 4, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...kerbAcc.toKn5Nodes('1KERB_NET', 5, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...terrainAcc.toKn5Nodes('1GRASS_TERRAIN', 6, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...waterAcc.toKn5Nodes('WATER_SURFACE', 33, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...bridgeDeckAcc.toKn5Nodes('BRIDGE_DECK', 32, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...bridgeParapetAcc.toKn5Nodes('1WALL_BRIDGE', 32, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...plinthAcc.toKn5Nodes('1WALL_PLINTH', 7, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...facadeWarmAcc.toKn5Nodes('1WALL_FACADE_0', 10, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...facadeModAcc.toKn5Nodes('1WALL_FACADE_1', 11, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...facadeBrickAcc.toKn5Nodes('1WALL_FACADE_2', 12, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...facadeOchreAcc.toKn5Nodes('1WALL_FACADE_3', 30, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...facadeSageAcc.toKn5Nodes('1WALL_FACADE_4', 31, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...facadePeachAcc.toKn5Nodes('1WALL_FACADE_5', 35, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...windowAcc.toKn5Nodes('BLDG_WINDOWS', 8, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...windowDarkAcc.toKn5Nodes('BLDG_WINDOWS_DARK', 41, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...trimAcc.toKn5Nodes('BLDG_TRIM', 9, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
+    ...doorAcc.toKn5Nodes('BLDG_DOORS', 28, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
+    ...bldgMetalAcc.toKn5Nodes('BLDG_METAL', 29, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 380 }),
+    ...chimneyAcc.toKn5Nodes('BLDG_CHIMNEYS', 36, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650 }),
+    ...roofTileAcc.toKn5Nodes('BLDG_ROOF_TILE', 13, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...roofSlateAcc.toKn5Nodes('BLDG_ROOF_SLATE', 14, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...balconyAcc.toKn5Nodes('BLDG_BALCONIES', 22, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 500 }),
+    ...retainingAcc.toKn5Nodes('1WALL_RETAINING', 15, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...gardenWallAcc.toKn5Nodes('1WALL_GARDEN', 15, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 450 }),
+    ...fenceAcc.toKn5Nodes('GARDEN_FENCES', 16, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
+    ...villageSignAcc.toKn5Nodes('VILLAGE_SIGNS', 39, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 550 }),
+    ...roadSignAcc.toKn5Nodes('ROAD_SIGNS', 40, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
+    ...trunkAcc.toKn5Nodes('1WALL_TRUNKS', 17, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900 }),
+    ...birchTrunkAcc.toKn5Nodes('1WALL_TRUNKS_BIRCH', 37, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 900 }),
+    ...branchAcc.toKn5Nodes('TREE_BRANCHES', 17, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650 }),
+    ...birchBranchAcc.toKn5Nodes('TREE_BRANCHES_BIRCH', 37, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 650 }),
+    ...decidAcc.toKn5Nodes('TREES_DECID', 18, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
+    ...decidDarkAcc.toKn5Nodes('TREES_DECID_DARK', 38, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
+    ...pineAcc.toKn5Nodes('TREES_PINE', 19, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 1200 }),
+    ...bushAcc.toKn5Nodes('TREES_BUSH', 34, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 520 }),
+    ...vergeStoneAcc.toKn5Nodes('VERGE_STONES', 20, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 320 }),
+    ...vergeTuftAcc.toKn5Nodes('VERGE_TUFTS', 21, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 260 }),
+    ...guardrailAcc.toKn5Nodes('1WALL_GUARDRAIL', 22, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...postAcc.toKn5Nodes('ROAD_POSTS', 23, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 450 }),
+    ...chevronAcc.toKn5Nodes('TURN_CHEVRONS', 24, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 550 }),
+    ...lampAcc.toKn5Nodes('STREET_LAMPS', 22, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 750 }),
+    ...barrierAcc.toKn5Nodes('1WALL_BARRIER', 25, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...roadEndAcc.toKn5Nodes('1WALL_ROAD_END', 25, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...gantryAcc.toKn5Nodes('START_GANTRY', 26, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...horizonAcc.toKn5Nodes('HORIZON_RING', 27, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
   ];
 
   const kn5Scene: Kn5Scene = {
@@ -7165,7 +5915,7 @@ export function buildTrackGeometry(
   // Three.js preview chunks (preserving alpha-test flags for realistic botanical leaves & feathered edges!)
   const previewChunks: PreviewChunk[] = [];
   const pushChunk = (c: PreviewChunk | null) => { if (c) previewChunks.push(c); };
-  pushChunk(terrainPreviewAcc.toPreviewChunk('Terrain', 'terrain', '#4f703f', hasSatelliteTexture ? undefined : 'terrain'));
+  pushChunk(terrainAcc.toPreviewChunk('Terrain', 'terrain', '#4f703f', hasSatelliteTexture ? undefined : 'terrain'));
   pushChunk(gravelAcc.toPreviewChunk('Gravel', 'gravel', '#ffffff', 'gravel'));
   pushChunk(roadCleanAcc.toPreviewChunk('Roads', 'road', '#ffffff', 'road'));
   pushChunk(roadAgedAcc.toPreviewChunk('RoadsAged', 'road_aged', '#ffffff', 'road_aged'));
@@ -7188,8 +5938,6 @@ export function buildTrackGeometry(
   pushChunk(chimneyAcc.toPreviewChunk('BldgChimneys', 'building_chimney', '#ffffff', 'building_chimney'));
   pushChunk(roofTileAcc.toPreviewChunk('RoofTile', 'roof_tile', '#ffffff', 'roof_tile'));
   pushChunk(roofSlateAcc.toPreviewChunk('RoofSlate', 'roof_slate', '#ffffff', 'roof_slate'));
-  pushChunk(roofClayAgedAcc.toPreviewChunk('RoofClayAged', 'roof_tile', '#b07860', 'roof_tile'));
-  pushChunk(roofMetalDarkAcc.toPreviewChunk('RoofMetalDark', 'roof_slate', '#4d5855', 'roof_slate'));
   pushChunk(balconyAcc.toPreviewChunk('Balconies', 'balcony', '#d4d4d8', 'guardrail'));
   pushChunk(bridgeDeckAcc.toPreviewChunk('BridgeDeck', 'bridge_concrete', '#ffffff', 'bridge_concrete'));
   pushChunk(bridgeParapetAcc.toPreviewChunk('BridgeParapet', 'bridge_concrete', '#ffffff', 'bridge_concrete'));
@@ -7216,13 +5964,7 @@ export function buildTrackGeometry(
   pushChunk(barrierAcc.toPreviewChunk('Barriers', 'barrier', '#ffffff', 'barrier'));
   pushChunk(roadEndAcc.toPreviewChunk('RoadEndClosures', 'barrier', '#ffffff', 'barrier'));
   pushChunk(gantryAcc.toPreviewChunk('Gantry', 'gantry', '#ffffff', 'gantry'));
-
-  const vaoContext: VaoSceneContext = {
-    trees: vaoTrees,
-    buildings: vaoBuildings,
-    bridges: vaoBridges,
-    sampleTerrainY: sampleCarvedTerrainY,
-  };
+  pushChunk(horizonAcc.toPreviewChunk('Horizon', 'horizon', '#ffffff', 'horizon', true, true));
 
   let totalVertices = 0, totalTriangles = 0;
   for (const n of meshNodes) {
@@ -7256,7 +5998,6 @@ export function buildTrackGeometry(
     junctionCount: junctions.length,
     lampPositions,
     villageLightPositions,
-    vaoContext,
     biome,
     stats: {
       areaKm2: Math.round(((bMeters.width * bMeters.height) / 1_000_000) * 1000) / 1000,
