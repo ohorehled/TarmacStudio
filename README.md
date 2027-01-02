@@ -1,47 +1,142 @@
-# TarmacStudio
+<div align="center">
+  <img src="public/brand-icon.png" alt="TarmacStudio Logo" width="112" height="112" />
+  <h1>TarmacStudio</h1>
+  <p><strong>Proměň jakoukoli reálnou silnici, vesnici nebo okresku na mapě v hratelnou trať do Assetto Corsy.</strong></p>
+  <p>Bez Blenderu, bez složitých editorů a bez nutnosti umět programovat — stačí naklikat mapu a vyrazit na trať.</p>
 
-Desktopová aplikace pro Windows (Electron + Node.js + Three.js), která převádí reálné mapy z celého světa na hratelné tratě pro **Assetto Corsa** — s **1-klik instalací přímo do hry**, **Knihovnou mých tratí**, vestavěným binárním `.kn5` kompilátorem a bez potřeby Blenderu, `ksEditoru` či placených API klíčů.
+  <p>
+    <a href="https://github.com/ohorehled/TarmacStudio/releases/latest">
+      <img src="https://img.shields.io/github/v/release/ohorehled/TarmacStudio?label=Nejnov%C4%9Bj%C5%A1%C3%AD%20verze&color=10b981&style=for-the-badge" alt="Nejnovější verze" />
+    </a>
+    <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11" />
+    <img src="https://img.shields.io/badge/Assetto%20Corsa-Mod%20Generator-f97316?style=for-the-badge" alt="Assetto Corsa" />
+    <img src="https://img.shields.io/badge/Cena-Zdarma-22c55e?style=for-the-badge" alt="Zdarma" />
+  </p>
 
-## Hlavní funkce
-- **Desktop aplikace s Motorsport Telemetry rozhraním** — vlastní bezrámečkové okno, uvítací splash screen, vestavěný lokální engine (bez nutnosti spouštět terminál), automatické aktualizace (`electron-updater`) a Windows NSIS instalátor (`TarmacStudio-Setup-0.3.0.exe`).
-- **1-Klik instalace do Assetto Corsa & Content Manager** — automaticky detekuje instalační složku Assetto Corsa ze Steam knihoven, rozbalí trať přímo do `content\tracks\<slug>`, zobrazuje stav instalace a umí rovnou spustit Content Manager.
-- **Knihovna mých tratí** — přehled všech vygenerovaných tratí s náhledy, filtry (Rally / Okruh / Free Roam / Nainstalováno v AC), 1-klik instalací/odinstalací a exportem `.zip`.
-- **3 režimy tratí**:
-  - **Free Roam / Drift** — výběr oblasti 2 kliky (obdélník), `Shift + tažením`, polygonem nebo jedním klikem na aktuální výřez + vlastní spawn bod přichycený na nejbližší silnici.
-  - **Rally / Vrchy (A → B)** — naklikání trasy s automatickým přichycením k reálným silnicím (OSRM), start/cíl brána a point-to-point časomíra (`AC_AB_START_L/R`, `AC_AB_FINISH_L/R`).
-  - **Okruh (Circuit)** — bezešvá uzavřená smyčka s nízkými závodními obrubníky, sektory (`AC_TIME_0..2`), boxy a startovním roštem za startovní čárou.
-- **3D mosty, vodní toky a plynulé křižovatky v obcích (`v0.3.0`)** — automatická detekce OSM mostů, řek a propustků s plynulou mostovkou (konec propastí v LiDARu), 3D betonové mostní pilíře a zábradlí, lesklé 3D řeky a rybníky, bezmezerné napojování vedlejších ulic bez falešných útržků a 5 stylů fasád s barvami z OSM i kostelními věžemi.
-- **Reálný výškopis a ortofoto**:
-  - V ČR automaticky používá **ČÚZK DMR 5G** (2m laserový LiDAR) a **ČÚZK Ortofoto ČR**.
-  - Mimo ČR automaticky přepíná na globální **AWS Mapzen Terrarium DEM** a **Esri World Imagery**.
-  - Metrické vyhlazení silnice + matematická garance nulového prorůstání terénu a GrassFX do vozovky.
-- **Přímá binární kompilace `.kn5` (v5) & `ai/fast_lane.ai` (v7)** s vestavěnými CC0 PBR texturami (Poly Haven), 3D budovami se sedlovými střechami a balkony, botanickými stromy (`ksTree`) a CSP konfigurací (`GrassFX`, `RainFX`, noční světla).
+  <br />
 
-## Stažení a instalace (Windows)
+  <a href="https://github.com/ohorehled/TarmacStudio/releases/latest">
+    <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20ST%C3%81HNOUT%20TARMACSTUDIO%20PRO%20WINDOWS-10b981?style=for-the-badge" alt="Stáhnout TarmacStudio pro Windows" height="44" />
+  </a>
 
-1. Otevři stránku s vydáními: **https://github.com/ohorehled/TarmacStudio/releases/latest**
-2. Stáhni **`TarmacStudio-Setup-X.Y.Z.exe`** a spusť instalátor (při prvním spuštění ve Windows SmartScreen klikni *Další informace → Přesto spustit*).
-3. Aplikace sama detekuje tvoji složku Assetto Corsa a při každém dalším vydání ti přímo uvnitř nabídne **automatickou aktualizaci 1 klikem**.
+  <p><sub>Kliknutím otevřeš poslední vydání — dole v sekci <strong>Assets</strong> stáhni soubor <code>TarmacStudio-Setup-X.Y.Z.exe</code>.</sub></p>
+</div>
 
-## Spuštění ze zdrojových kódů
+---
+
+## Co TarmacStudio umí?
+
+| Funkce | Co to znamená pro tebe |
+| :--- | :--- |
+| 🏁 **Rally / Vrchy (A → B)** | Naklikej libovolnou okresku nebo kopec ze startu do cíle — ideální na domácí erzety. |
+| 🔄 **Okruh (Circuit)** | Vyber uzavřenou trasu a aplikace vytvoří okruh se startovním roštem, boxy a časomírou. |
+| 🗺️ **Free Roam** | Označ celou vesnici nebo kus kraje a jezdi volně po všech silnicích v okolí. |
+| ⛰️ **Reálné převýšení a okolí** | Přesné kopce a klesání z reálných map (v ČR laserová data ČÚZK), 3D domy, 3D stromy, mosty i potoky. |
+| ⚡ **Instalace do hry 1 klikem** | Aplikace si sama najde tvoji složku Assetto Corsy a trať rovnou nainstaluje (nebo uloží `.zip` pro Content Manager). |
+| 🔄 **Automatické aktualizace** | Když vyjde nová verze, aplikace se ti po spuštění sama ozve a jedním klikem se aktualizuje. |
+
+---
+
+## Jak začít za 3 minuty (návod krok za krokem)
+
+### 1️⃣ Stáhni a nainstaluj aplikaci
+1. Klikni nahoře na zelené tlačítko **Stáhnout TarmacStudio pro Windows** (nebo přejdi na stránku [Releases](https://github.com/ohorehled/TarmacStudio/releases/latest)).
+2. Dole v sekci **Assets** klikni na soubor **`TarmacStudio-Setup-X.Y.Z.exe`** a stáhni ho.  
+   *(Ostatní soubory jako `.blockmap` nebo `latest.yml` stahovat nemusíš — používá je aplikace jen pro automatické aktualizace.)*
+3. Spusť stažený instalátor a dokonči instalaci.
+
+> [!NOTE]
+> **Hláška „Systém Windows ochránil váš počítač“ (SmartScreen):**  
+> Protože jde o bezplatný komunitní projekt bez drahého placeného certifikátu od Microsoftu, Windows při prvním spuštění instalátoru zobrazí modré varování. Stačí kliknout na **Další informace** → **Přesto spustit**.
+
+### 2️⃣ Vyber si trasu na mapě
+1. Otevři **TarmacStudio** z plochy nebo nabídky Start.
+2. Vyber režim (**Rally**, **Okruh** nebo **Free Roam**).
+3. Najdi na mapě své oblíbené silnice a naklikej trasu (nebo zkus jednu z přednastavených tratí v horní liště).
+4. Klikni na **Vygenerovat trať** a počkej zhruba 1–2 minuty, než se vygeneruje celý 3D svět.
+
+### 3️⃣ Nainstaluj do Assetto Corsy a jeď
+1. Hotovou trať si můžeš rovnou prohlédnout ve vestavěném **3D náhledu**.
+2. Klikni na **Nainstalovat do Assetto Corsy** — aplikace trať automaticky nahraje do správné složky.  
+   *(Případně můžeš stáhnout `.zip` a přetáhnout ho přímo do okna **Content Manageru**.)*
+3. Otevři **Assetto Corsu** (nebo **Content Manager**), vyber svoji novou trať a jeď!
+
+---
+
+## Co potřebuješ
+
+- **Windows 10 nebo 11** (64-bit)
+- **Assetto Corsa** na PC (Steam)
+- **Doporučeno:** [Content Manager](https://assettocorsa.club/content-manager.html) + **Custom Shaders Patch (CSP)** — díky němu na tratích funguje hustá 3D tráva, mokré silnice v dešti i noční svícení oken *(tratě ale fungují i v základní hře bez módů)*
+- **Připojení k internetu** během generování tratě (kvůli stažení mapy a výškopisu)
+
+---
+
+## Časté dotazy (FAQ)
+
+<details>
+<summary><strong>Je TarmacStudio opravdu zdarma? Musím se někde registrovat?</strong></summary>
+<br />
+Ano, aplikace je zcela zdarma. Nepotřebuješ žádný účet, žádné předplatné ani žádné API klíče.
+</details>
+
+<details>
+<summary><strong>Jak probíhají aktualizace na novější verze?</strong></summary>
+<br />
+Nemusíš pokaždé chodit sem na GitHub. Jakmile vyjde nová verze, TarmacStudio ji po spuštění samo zjistí a nahoře zobrazí tlačítko pro aktualizaci. Jakou verzi máš teď nainstalovanou, poznáš v pravém horním rohu aplikace.
+</details>
+
+<details>
+<summary><strong>Funguje to jen v Česku, nebo po celém světě?</strong></summary>
+<br />
+Funguje po celém světě. V České republice má navíc výhodu v tom, že automaticky stahuje extrémně přesný laserový výškopis (ČÚZK DMR 5G) a české letecké snímky (Ortofoto). V zahraničí automaticky používá celosvětové mapové podklady.
+</details>
+
+<details>
+<summary><strong>Kde najdu tratě, které už jsem si dřív vygeneroval?</strong></summary>
+<br />
+Přímo v aplikaci v záložce <strong>Moje tratě</strong> — můžeš je tam kdykoli znovu nainstalovat do Assetto Corsy, odinstalovat ze hry nebo vyexportovat jako <code>.zip</code> pro kámoše.
+</details>
+
+<details>
+<summary><strong>Aplikace nenašla moji složku Assetto Corsy — co s tím?</strong></summary>
+<br />
+Klikni v aplikaci na nastavení cesty k Assetto Corse a ručně vyber složku, kde máš hru nainstalovanou (obvykle <code>...\Steam\steamapps\common\assettocorsa</code>).
+</details>
+
+---
+
+## Poslední novinky
+
+Všechny změny a předchozí verze najdeš na stránce **[Releases](https://github.com/ohorehled/TarmacStudio/releases)**.
+
+- **Silnice zapuštěné přímo do trávy** — konec levitujících vozovek a prázdných děr u křižovatek, 3D tráva roste až k okraji asfaltu.
+- **Plně 3D větvené stromy** — 5 druhů (lípa, dub, bříza, smrk, ovocné stromy) + podrost bez průniků do domů nebo silnic.
+- **Reálné vesnické domy** — čisté fasády, zapuštěná okna s rámy, sokly, taškové střechy a komíny.
+- **3D mosty a přirozené potoky** — plynulé přemostění přes řeky bez propastí.
+
+---
+
+<details>
+<summary><strong>🛠️ Pro vývojáře — spuštění ze zdrojových kódů a sestavení</strong></summary>
+
+<br />
 
 Vyžaduje **Node.js 20+**.
 
 ```bash
+# 1. Instalace závislostí
 npm install
+
+# 2. Spuštění desktopové aplikace ze zdrojáků
 npm run electron:start
 ```
 
-## Sestavení Windows instalátoru (`.exe`)
-
-```bash
-npm run dist:win
-```
-
-Výsledný instalátor najdeš ve složce `release/TarmacStudio-Setup-0.3.0.exe` (a rozbalenou portable verzi v `release/win-unpacked/TarmacStudio.exe`).
-
-### Další příkazy
+### Uživatelské / vývojářské skripty
 - `npm run dev:electron` — vývojový režim (Vite HMR + Electron)
-- `npm run typecheck` — TypeScript kontrola
-- `npm run test:kn5` — automatický self-test `.kn5` a `.zip` výstupu pro Rally, Okruh i Free Roam
-- `npm run build:icons` — přegenerování brandových ikon (`build/icon.ico`, `build/icon.png`, `public/brand-icon.png`)
+- `npm run typecheck` — kontrola TypeScript typů
+- `npm run test:kn5` — automatický end-to-end self-test `.kn5`, kolizí, windingu a `.zip` (Rally + Okruh + Free Roam)
+- `npm run dist:win` — sestavení Windows NSIS instalátoru do složky `release/`
+- `npm run build:icons` — přegenerování ikon aplikace
+
+</details>
