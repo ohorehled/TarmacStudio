@@ -23,6 +23,11 @@ function clampByte(v: number): number {
   return v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
 function hash2d(x: number, y: number, seed: number): number {
   let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041);
   n = (n ^ (n >>> 13)) >>> 0;
@@ -340,27 +345,276 @@ function generateBotanicalLeavesTexture(
 }
 
 /**
- * Generates ragged organic alpha-tested asphalt edge strip (asphalt_edge.dds) so road edges
- * blend organically into gravel/grass without artificial straight lines!
+ * Generates a 512x512 seamless isotropic 4-channel procedural asphalt multilayer mask (asphalt_mask.dds, DXT5).
+ * Guarantees R + G + B + A === 255 at EVERY pixel (fixing ksMultilayer_fresnel_nm 2.0x washed-out bug!),
+ * with zero directional N-S bias so world-space planar road UVs `(x/24, z/24)` join invisibly at every junction:
+ *   - R: primary fine aggregate (~50–65% average)
+ *   - G: coarser weathered / cracked patches (~15–30% average, organic multi-scale FBM blobs)
+ *   - B: darker tar-rich / worn patches (~10–20% average)
+ *   - A: subtle light dusty aggregate (~5–15% average)
  */
-function generateAsphaltEdgeTexture(asphaltBase: RawImage, size = 256): RawImage {
-  const src = resizeRgba(asphaltBase, size, size);
+function generateAsphaltMaskTexture(size = 512): RawImage {
   const rgba = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
     const v = y / size;
     for (let x = 0; x < size; x++) {
+      const u = x / size;
+      // Gentle isotropic domain warp so patch boundaries read organically at 24 m world UV scale
+      const wu = (u + (fbmTileable(u, v, 3, 3, 401) - 0.5) * 0.14 + 1) % 1;
+      const wv = (v + (fbmTileable(u, v, 3, 3, 402) - 0.5) * 0.14 + 1) % 1;
+
+      const nG = fbmTileable(wu, wv, 4, 4, 411) * 0.78 + fbmTileable(u, v, 10, 2, 412) * 0.22;
+      const nB = fbmTileable(wu, wv, 5, 4, 422) * 0.78 + fbmTileable(u, v, 12, 2, 423) * 0.22;
+      const nA = fbmTileable(wu, wv, 6, 4, 433) * 0.75 + fbmTileable(u, v, 14, 2, 434) * 0.25;
+      const nR = fbmTileable(wu, wv, 3, 3, 444);
+
+      const wG = 0.05 + 0.44 * smoothstep(0.32, 0.70, nG);
+      const wB = 0.03 + 0.29 * smoothstep(0.36, 0.72, nB);
+      const wA = 0.02 + 0.18 * smoothstep(0.38, 0.74, nA);
+      const wR = 0.48 + 0.24 * nR;
+      const sum = wR + wG + wB + wA;
+
+      const gByte = Math.max(0, Math.min(255, Math.round((wG / sum) * 255)));
+      const bByte = Math.max(0, Math.min(255, Math.round((wB / sum) * 255)));
+      const aByte = Math.max(0, Math.min(255, Math.round((wA / sum) * 255)));
+      const rByte = Math.max(0, 255 - gByte - bByte - aByte);
+
+      const idx = (y * size + x) * 4;
+      rgba[idx] = rByte;
+      rgba[idx + 1] = gByte;
+      rgba[idx + 2] = bByte;
+      rgba[idx + 3] = aByte;
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Produces an isotropic seamless asphalt diffuse base (DXT5) with spatially varying low-frequency alpha
+ * controlling ksMultilayer_fresnel_nm Fresnel specular reflectance (matching WorldLaps [77..87] range)
+ * and ZERO directional wheel ruts so world-space planar road UVs never clash at junctions!
+ */
+function makeIsotropicAsphaltBase(
+  src: RawImage,
+  alphaMin: number,
+  alphaMax: number,
+  seed: number
+): RawImage {
+  const w = src.width;
+  const h = src.height;
+  const out = new Uint8Array(src.rgba.length);
+  for (let y = 0; y < h; y++) {
+    const v = y / h;
+    for (let x = 0; x < w; x++) {
+      const u = x / w;
+      // Subtle isotropic organic macro weathering (±5% luminance, zero directional stripes)
+      const macro = fbmTileable(u, v, 4, 3, seed);
+      const mult = 0.95 + macro * 0.10;
+
+      // Spatially varying low-frequency alpha in [alphaMin..alphaMax] -> eliminates plastic-sheet Fresnel glare
+      const specNoise =
+        fbmTileable(u, v, 4, 3, seed + 17) * 0.72 +
+        fbmTileable(u, v, 10, 2, seed + 31) * 0.28;
+      const specT = Math.max(0, Math.min(1, (specNoise - 0.22) / 0.56));
+      const alpha = clampByte(alphaMin + specT * (alphaMax - alphaMin));
+
+      const i = (y * w + x) * 4;
+      out[i] = clampByte(src.rgba[i] * mult);
+      out[i + 1] = clampByte(src.rgba[i + 1] * mult);
+      out[i + 2] = clampByte(src.rgba[i + 2] * mult);
+      out[i + 3] = alpha;
+    }
+  }
+  return { width: w, height: h, rgba: out };
+}
+
+/**
+ * Generates 4 distinct, decorrelated 512x512 seamless asphalt detail textures for ksMultilayer_fresnel_nm:
+ *   - fine   (slot R -> asphalt_grain.dds):        clean fine mineral aggregate
+ *   - coarse (slot G -> asphalt_grain_coarse.dds): coarser weathered aggregate with subtle stone & fissure contrast
+ *   - dark   (slot B -> asphalt_grain_dark.dds):   darker tar-rich / bitumen-worn aggregate
+ *   - dust   (slot A -> asphalt_grain_dust.dds):   lighter warm dusty grit aggregate
+ */
+function generateAsphaltDetailVariants(
+  cleanRaw: RawImage,
+  agedRaw: RawImage,
+  size = 512
+): { fine: RawImage; coarse: RawImage; dark: RawImage; dust: RawImage } {
+  const cleanSrc = resizeRgba(cleanRaw, size, size);
+  const agedSrc = resizeRgba(agedRaw, size, size);
+
+  const fineOut = new Uint8Array(size * size * 4);
+  const coarseOut = new Uint8Array(size * size * 4);
+  const darkOut = new Uint8Array(size * size * 4);
+  const dustOut = new Uint8Array(size * size * 4);
+
+  const sampleWrap = (img: RawImage, sx: number, sy: number): [number, number, number] => {
+    const ix = ((sx % size) + size) % size;
+    const iy = ((sy % size) + size) % size;
+    const idx = (iy * size + ix) * 4;
+    return [img.rgba[idx], img.rgba[idx + 1], img.rgba[idx + 2]];
+  };
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const idx = (y * size + x) * 4;
+
+      // 1. Slot R: asphalt_grain.dds — clean fine aggregate with crisp subtle mineral fleck contrast
+      {
+        const r0 = cleanSrc.rgba[idx];
+        const g0 = cleanSrc.rgba[idx + 1];
+        const b0 = cleanSrc.rgba[idx + 2];
+        const fleck = (hash2d(x, y, 501) - 0.5) * 14;
+        const fineGrain = (fbmTileable(u, v, 32, 2, 502) - 0.5) * 10;
+        const d = fleck + fineGrain;
+        fineOut[idx] = clampByte(r0 * 1.05 + d);
+        fineOut[idx + 1] = clampByte(g0 * 1.05 + d);
+        fineOut[idx + 2] = clampByte(b0 * 1.05 + d * 0.96);
+        fineOut[idx + 3] = 255;
+      }
+
+      // 2. Slot G: asphalt_grain_coarse.dds — coarser weathered aggregate (phase-shifted aged photo + stone pits)
+      {
+        const [r0, g0, b0] = sampleWrap(agedSrc, x + Math.floor(size * 0.37), y + Math.floor(size * 0.61));
+        const coarsePebble = (fbmTileable(u, v, 20, 3, 511) - 0.5) * 28;
+        const crackField = Math.abs(fbmTileable(u, v, 8, 3, 512) - 0.5);
+        const microCrack = crackField < 0.022 ? -24 * (1 - crackField / 0.022) : 0;
+        const grit = (hash2d(x, y, 513) - 0.5) * 18;
+        const d = coarsePebble + microCrack + grit;
+        coarseOut[idx] = clampByte(r0 * 0.90 + d);
+        coarseOut[idx + 1] = clampByte(g0 * 0.90 + d);
+        coarseOut[idx + 2] = clampByte(b0 * 0.89 + d * 0.95);
+        coarseOut[idx + 3] = 255;
+      }
+
+      // 3. Slot B: asphalt_grain_dark.dds — darker tar-rich aggregate (transposed & shifted clean photo + bitumen tone)
+      {
+        const [r0, g0, b0] = sampleWrap(cleanSrc, y + Math.floor(size * 0.53), x + Math.floor(size * 0.29));
+        const tarMottle = 0.90 + fbmTileable(u, v, 10, 3, 521) * 0.20;
+        const micro = (hash2d(x, y, 522) - 0.5) * 9;
+        darkOut[idx] = clampByte(r0 * 0.72 * tarMottle + micro);
+        darkOut[idx + 1] = clampByte(g0 * 0.73 * tarMottle + micro);
+        darkOut[idx + 2] = clampByte(b0 * 0.76 * tarMottle + micro);
+        darkOut[idx + 3] = 255;
+      }
+
+      // 4. Slot A: asphalt_grain_dust.dds — lighter warm dusty grit aggregate (rotated & shifted aged photo + sand grit)
+      {
+        const [r0, g0, b0] = sampleWrap(agedSrc, size - 1 - y + Math.floor(size * 0.19), x + Math.floor(size * 0.77));
+        const dustCloud = fbmTileable(u, v, 12, 3, 531);
+        const sandGrit = (hash2d(x, y, 532) - 0.5) * 16;
+        const blend = 0.16 + dustCloud * 0.16;
+        dustOut[idx] = clampByte(r0 * (1 - blend) + 156 * blend + sandGrit);
+        dustOut[idx + 1] = clampByte(g0 * (1 - blend) + 150 * blend + sandGrit * 0.96);
+        dustOut[idx + 2] = clampByte(b0 * (1 - blend) + 136 * blend + sandGrit * 0.90);
+        dustOut[idx + 3] = 255;
+      }
+    }
+  }
+
+  return {
+    fine: { width: size, height: size, rgba: fineOut },
+    coarse: { width: size, height: size, rgba: coarseOut },
+    dark: { width: size, height: size, rgba: darkOut },
+    dust: { width: size, height: size, rgba: dustOut },
+  };
+}
+
+/**
+ * Generates crisp 512x512 ragged crumbled asphalt edge strip with feathered dust transition (asphalt_edge.dds, DXT5).
+ * u=0 is inner asphalt anchored flush to the road, u=1 is outer grass edge; 100% seamless along v!
+ */
+function generateAsphaltEdgeTexture(asphaltBase: RawImage, size = 512): RawImage {
+  const src = resizeRgba(asphaltBase, size, size);
+  const rgba = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    // Macro erosion scallops & medium crumbled tarmac chunks along the road edge (seamless in v)
+    const macro = fbmTileable(0.25, v, 4, 3, 331);
+    for (let x = 0; x < size; x++) {
       const u = x / size; // u=0 is inner asphalt side, u=1 is outer grass side
-      const noise = fbmTileable(u, v, 8, 4, 333);
-      const fine = hash2d(x, y, 334);
-      const threshold = 0.18 + noise * 0.62 + (fine - 0.5) * 0.15;
-      const alpha = u < threshold ? 255 : 0;
+      const chunks = fbmTileable(u, v, 12, 4, 332);
+      const teeth = fbmTileable(u, v, 40, 3, 333);
+      const grit = hash2d(x, y, 334);
+
+      const edgeU = 0.20 + macro * 0.24 + chunks * 0.28 + (teeth - 0.5) * 0.14 + (grit - 0.5) * 0.05;
+      const distPastEdge = u - edgeU;
+
+      // Crisp crumbled fracture rim (solid inner asphalt -> narrow anti-aliased fracture -> feathered dust skirt)
+      let alphaF = 1.0 - smoothstep(-0.025, 0.035, distPastEdge);
+      // Subtle feathered dust skirt extending softly past the fractured asphalt edge
+      const dustSkirt = (1.0 - smoothstep(0.01, 0.15, distPastEdge)) * (0.28 + teeth * 0.22);
+      alphaF = Math.max(alphaF, dustSkirt * 0.65);
+
+      // Tiny detached crumbled asphalt / gravel pebbles scattered just outside the broken rim
+      if (distPastEdge > 0.015 && distPastEdge < 0.12) {
+        const pebble = fbmTileable(u, v, 64, 2, 335) * 0.72 + grit * 0.28;
+        if (pebble > 0.74) {
+          alphaF = Math.max(alphaF, smoothstep(0.74, 0.84, pebble) * 0.92);
+        }
+      }
+      // Guarantee clean inner lock and clean outer fade
+      if (u < 0.08) alphaF = 1.0;
+      if (u > 0.93) alphaF *= 1.0 - smoothstep(0.93, 0.99, u);
+
       const i = (y * size + x) * 4;
-      // Dustier/gravelly toward outer edge
-      const dust = Math.min(1, u * 0.9);
-      rgba[i] = clampByte(src.rgba[i] * (1 - dust * 0.35) + 115 * dust * 0.35);
-      rgba[i + 1] = clampByte(src.rgba[i + 1] * (1 - dust * 0.35) + 106 * dust * 0.35);
-      rgba[i + 2] = clampByte(src.rgba[i + 2] * (1 - dust * 0.35) + 92 * dust * 0.35);
-      rgba[i + 3] = alpha;
+      // Subtle darkened fracture lip right along the broken asphalt rim + warm dusty gravel outside
+      const fractureRim = Math.exp(-Math.pow((distPastEdge + 0.015) / 0.035, 2)) * 0.16;
+      const dustMix = smoothstep(0.08, 0.72, u) * 0.55 + smoothstep(-0.01, 0.09, distPastEdge) * 0.35;
+      const d = Math.min(0.82, dustMix);
+      const pebbleVar = (grit - 0.5) * 14 * d;
+      const baseR = src.rgba[i] * (1 - fractureRim);
+      const baseG = src.rgba[i + 1] * (1 - fractureRim);
+      const baseB = src.rgba[i + 2] * (1 - fractureRim);
+
+      rgba[i] = clampByte(baseR * (1 - d) + 112 * d + pebbleVar);
+      rgba[i + 1] = clampByte(baseG * (1 - d) + 105 * d + pebbleVar * 0.95);
+      rgba[i + 2] = clampByte(baseB * (1 - d) + 92 * d + pebbleVar * 0.90);
+      rgba[i + 3] = clampByte(alphaF * 255);
+    }
+  }
+  return { width: size, height: size, rgba };
+}
+
+/**
+ * Generates weathered road lane marking texture (marking.dds, 256x256 DXT5) with subtly chipped/feathered
+ * paint edges along u=0/u=1 and fine asphalt-grain micro-wear so painted stripes blend naturally into tarmac!
+ */
+function generateMarkingTexture(isYellow: boolean, size = 256): RawImage {
+  const rgba = new Uint8Array(size * size * 4);
+  const paintR = isYellow ? 230 : 224;
+  const paintG = isYellow ? 182 : 222;
+  const paintB = isYellow ? 42 : 214;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const dEdge = Math.min(u, 1 - u);
+
+      // Seamless jagged paint-spray edge along left/right stripe boundaries (seamless along v!)
+      const edgeNoise =
+        (fbmTileable(u, v, 8, 3, 441) - 0.5) * 0.065 +
+        (fbmTileable(u, v, 24, 2, 442) - 0.5) * 0.04;
+      const edgeCut = 0.085 + edgeNoise;
+      let alphaF = smoothstep(edgeCut - 0.035, edgeCut + 0.055, dEdge);
+
+      // Subtle interior asphalt-grain paint wear / micro-chips (keeps stripe crisp & legible)
+      const grainChip = fbmTileable(u, v, 28, 3, 443) * 0.68 + hash2d(x, y, 444) * 0.32;
+      if (grainChip > 0.74) {
+        alphaF *= 1.0 - smoothstep(0.74, 0.92, grainChip) * 0.42;
+      }
+
+      // Subtle tire-scuff tonal modulation across paint surface
+      const wear = 0.88 + 0.12 * fbmTileable(u, v, 10, 3, 445) + (hash2d(x, y, 446) - 0.5) * 0.07;
+      const edgeDust = (1.0 - smoothstep(0.06, 0.22, dEdge)) * 0.12;
+      const idx = (y * size + x) * 4;
+      rgba[idx] = clampByte(paintR * wear * (1 - edgeDust) + 120 * edgeDust);
+      rgba[idx + 1] = clampByte(paintG * wear * (1 - edgeDust) + 118 * edgeDust);
+      rgba[idx + 2] = clampByte(paintB * wear * (1 - edgeDust) + 112 * edgeDust);
+      rgba[idx + 3] = clampByte(alphaF * 255);
     }
   }
   return { width: size, height: size, rgba };
@@ -445,28 +699,48 @@ function generateFenceTexture(size = 256): RawImage {
 }
 
 /**
- * Generates a clean, realistic Central European pastel mineral-stucco plaster texture (mapped in real meters!).
- * Fine mineral grain + subtle trowel micro-variation — ZERO blotchy stains and ZERO baked wallpaper windows!
+ * Generates a clean, midday-calibrated Central European pastel mineral-stucco plaster texture (mapped in real meters!).
+ * Fine organic stucco sand grain + subtle trowel micro-variation + optional gentle periodic lower-edge rain-splash
+ * weathering — clean Czech pastel plaster, ZERO blotchy stains and ZERO baked wallpaper windows!
  */
 function generateCleanPastelPlaster(
   baseRGB: [number, number, number],
   size: number,
-  seed: number
+  seed: number,
+  withLowerWeathering = false
 ): RawImage {
   const rgba = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      // Gentle large-scale sunlight warmth variation (±2.5) + fine stucco sand grain (±4.5)
-      const trowel = (fbmTileable(u, v, 4, 3, seed) - 0.5) * 7.5;
-      const micro = (fbmTileable(u, v, 24, 2, seed + 19) - 0.5) * 5.0;
-      const grain = (hash2d(x, y, seed + 37) - 0.5) * 6.5;
-      const delta = trowel + micro + grain;
+      // Gentle large-scale sunlight warmth variation + medium lime-plaster texture + fine stucco sand grain
+      const trowel = (fbmTileable(u, v, 4, 3, seed) - 0.5) * 8.0;
+      const plasterBody = (fbmTileable(u, v, 14, 3, seed + 13) - 0.5) * 5.5;
+      const micro = (fbmTileable(u, v, 36, 2, seed + 25) - 0.5) * 4.5;
+      const grain = (hash2d(x, y, seed + 37) - 0.5) * 5.5;
+      let deltaR = trowel + plasterBody + micro + grain;
+      let deltaG = deltaR * 0.98;
+      let deltaB = deltaR * 0.95;
+
+      // Gentle periodic lower-edge splash/weathering band (smoothly seamless across v=0/v=1 for multi-story walls!)
+      if (withLowerWeathering) {
+        let dv = v - 0.92;
+        if (dv < -0.5) dv += 1;
+        if (dv > 0.5) dv -= 1;
+        const splashWave = (fbmTileable(u, 0.25, 6, 3, seed + 53) - 0.5) * 0.08;
+        const splashBand = Math.exp(-Math.pow((dv - splashWave) / 0.10, 2));
+        const splashSpeckle = 0.72 + 0.56 * fbmTileable(u, v, 24, 2, seed + 67);
+        const splashAmt = splashBand * splashSpeckle;
+        deltaR -= splashAmt * 8.5;
+        deltaG -= splashAmt * 9.5;
+        deltaB -= splashAmt * 11.5;
+      }
+
       const idx = (y * size + x) * 4;
-      rgba[idx] = clampByte(baseRGB[0] + delta);
-      rgba[idx + 1] = clampByte(baseRGB[1] + delta * 0.98);
-      rgba[idx + 2] = clampByte(baseRGB[2] + delta * 0.95);
+      rgba[idx] = clampByte(baseRGB[0] + deltaR);
+      rgba[idx + 1] = clampByte(baseRGB[1] + deltaG);
+      rgba[idx + 2] = clampByte(baseRGB[2] + deltaB);
       rgba[idx + 3] = 255;
     }
   }
@@ -573,28 +847,123 @@ function generateBuildingPlinthTexture(size: number): { diff: RawImage; nm: RawI
 }
 
 /**
- * Generates realistic architectural window glazing with sky reflection gradient & subtle sheer interior curtain depth.
+ * Generates a crisp 512x512 2x2 architectural window reflection & interior-curtain/blind atlas (bldg_window_glass.dds):
+ *   Q0 (TL: u 0..0.5, v 0..0.5): Classic Czech sheer lace curtain (záclona) parted softly at center
+ *   Q1 (TR: u 0.5..1, v 0..0.5): Half-lowered horizontal Venetian blinds (žaluzie) with pull cords
+ *   Q2 (BL: u 0..0.5, v 0.5..1): Heavy pleated side drapes over shadowy warm room interior
+ *   Q3 (BR: u 0.5..1, v 0.5..1): Dark reflective glass with top roller shade & clean interior depth
+ * Calibrated dark-to-mid so both lit (`bldg_window_glass`) and dark (`bldg_window_glass_dark`) materials
+ * look glossy under daytime Fresnel reflections while reading cleanly with warm night glow.
  */
-function generateWindowGlassTexture(size = 256): RawImage {
+function generateWindowGlassTexture(size = 512): RawImage {
   const rgba = new Uint8Array(size * size * 4);
+  const half = size >> 1;
+
   for (let y = 0; y < size; y++) {
-    const v = y / size; // 0 = top, 1 = bottom
+    const qy = y < half ? 0 : 1;
+    const ly = y - qy * half;
+    const lv = ly / half; // 0 = top of pane, 1 = bottom of pane
+
     for (let x = 0; x < size; x++) {
-      const u = x / size;
+      const qx = x < half ? 0 : 1;
+      const lx = x - qx * half;
+      const lu = lx / half; // 0 = left of pane, 1 = right of pane
       const idx = (y * size + x) * 4;
-      // Soft diagonal daylight sky reflection over deep shadowed room interior
-      const skyRefl = Math.max(0, 1 - v * 1.15) * 0.42 + Math.sin((u * 1.6 - v * 0.9) * Math.PI) * 0.08;
-      // Subtle translucent white lace curtain hints at top/left/right interior edges
-      const curtain =
-        (u < 0.24 || u > 0.76 ? (0.24 - Math.min(u, 1 - u)) * 2.2 : 0) *
-        (0.55 + 0.45 * Math.sin(u * Math.PI * 18)) *
-        (1 - v * 0.35);
-      const r = 24 + skyRefl * 68 + curtain * 95;
-      const g = 36 + skyRefl * 84 + curtain * 96;
-      const b = 50 + skyRefl * 102 + curtain * 92;
-      rgba[idx] = clampByte(r);
-      rgba[idx + 1] = clampByte(g);
-      rgba[idx + 2] = clampByte(b);
+
+      // Uniform dark rubber window-gasket perimeter around each quadrant prevents mipmap bleed between panes!
+      const borderDist = Math.min(lu, 1 - lu, lv, 1 - lv);
+      if (borderDist < 0.032) {
+        rgba[idx] = 17;
+        rgba[idx + 1] = 21;
+        rgba[idx + 2] = 26;
+        rgba[idx + 3] = 255;
+        continue;
+      }
+
+      // Base deep shadowed room interior + angled subtle sky reflection sheen on exterior glass
+      const diag = Math.sin((lu * 1.35 - lv * 0.85 + qx * 0.35 + qy * 0.22) * Math.PI);
+      const skySheen = Math.max(0, 1 - lv * 1.18) * 0.34 + Math.max(0, diag) * 0.12;
+      const roomVignette = 0.72 + 0.28 * Math.sin(lu * Math.PI) * (1 - lv * 0.25);
+
+      let r = 17 * roomVignette + skySheen * 46;
+      let g = 24 * roomVignette + skySheen * 58;
+      let b = 34 * roomVignette + skySheen * 72;
+
+      const quad = qy * 2 + qx;
+      if (quad === 0) {
+        // Q0 (TL): Classic Czech sheer lace curtain (záclona) parted smoothly toward center
+        const distSide = Math.min(lu, 1 - lu);
+        const drapeCurve = 0.28 + (1 - lv) * 0.16 - Math.pow(lv, 1.4) * 0.08;
+        const inCurtain = 1.0 - smoothstep(drapeCurve - 0.12, drapeCurve + 0.08, distSide);
+        const pleats = 0.65 + 0.35 * Math.sin(lu * Math.PI * 26);
+        const laceMesh = 0.88 + 0.12 * Math.sin(lv * Math.PI * 38);
+        const sheerTop = (1.0 - smoothstep(0.06, 0.24, lv)) * 0.55;
+        const curtainAlpha = Math.min(0.68, (inCurtain * 0.58 + sheerTop) * pleats * laceMesh);
+        r = r * (1 - curtainAlpha) + 144 * curtainAlpha;
+        g = g * (1 - curtainAlpha) + 140 * curtainAlpha;
+        b = b * (1 - curtainAlpha) + 132 * curtainAlpha;
+      } else if (quad === 1) {
+        // Q1 (TR): Half-lowered horizontal Venetian blinds (žaluzie) across upper 50%
+        if (lv < 0.50) {
+          const slatPhase = (lv * 26) % 1;
+          const slatShade = 0.62 + 0.38 * Math.sin(slatPhase * Math.PI);
+          const isGap = slatPhase > 0.84;
+          const isBottomBar = lv > 0.465;
+          const isCord = Math.abs(lu - 0.22) < 0.014 || Math.abs(lu - 0.78) < 0.014;
+          const blindA = isGap ? 0.12 : isBottomBar ? 0.82 : 0.68;
+          const tone = isBottomBar ? 132 : isCord ? 78 : 118 * slatShade;
+          r = r * (1 - blindA) + (tone + 4) * blindA;
+          g = g * (1 - blindA) + (tone + 2) * blindA;
+          b = b * (1 - blindA) + (tone - 4) * blindA;
+        } else if (lv < 0.54) {
+          // Soft drop shadow cast just below the blind bottom rail
+          const sh = 1.0 - (lv - 0.50) / 0.04;
+          r *= 1 - sh * 0.30;
+          g *= 1 - sh * 0.30;
+          b *= 1 - sh * 0.30;
+        }
+      } else if (quad === 2) {
+        // Q2 (BL): Heavy pleated side drapes + subtle warm living-room depth in center
+        const distSide = Math.min(lu, 1 - lu);
+        const drapeFold = 0.72 + 0.28 * Math.sin(lu * Math.PI * 18);
+        const drapeMask = 1.0 - smoothstep(0.18, 0.27, distSide);
+        const centerWarmth = (1 - drapeMask) * smoothstep(0.15, 0.65, lv) * (1 - smoothstep(0.75, 0.96, lv));
+        // Subtle dimly lit interior wall hint
+        r += centerWarmth * 16;
+        g += centerWarmth * 12;
+        b += centerWarmth * 6;
+        if (drapeMask > 0.01) {
+          const dA = drapeMask * 0.82;
+          r = r * (1 - dA) + (78 * drapeFold) * dA;
+          g = g * (1 - dA) + (70 * drapeFold) * dA;
+          b = b * (1 - dA) + (64 * drapeFold) * dA;
+        }
+      } else {
+        // Q3 (BR): Clean dark reflective glass with subtle top roller shade + faint room ceiling silhouette
+        if (lv < 0.22) {
+          const hem = lv > 0.195 ? 0.78 : 1.0;
+          const fabric = (0.94 + 0.06 * Math.sin(lv * Math.PI * 40)) * hem;
+          const shadeA = 0.66;
+          r = r * (1 - shadeA) + (122 * fabric) * shadeA;
+          g = g * (1 - shadeA) + (119 * fabric) * shadeA;
+          b = b * (1 - shadeA) + (112 * fabric) * shadeA;
+        } else {
+          // Crisp architectural glass reflection streak + subtle deeper room shadow band
+          const streak = Math.exp(-Math.pow((lu * 0.8 - lv * 0.6 + 0.12) / 0.18, 2)) * 18;
+          r += streak * 0.75;
+          g += streak * 0.90;
+          b += streak * 1.05;
+        }
+      }
+
+      // Subtle inner sash recess ambient occlusion along top/sides
+      const topShadow = (1.0 - smoothstep(0.03, 0.12, lv)) * 0.28;
+      const sideShadow = (1.0 - smoothstep(0.03, 0.09, Math.min(lu, 1 - lu))) * 0.18;
+      const ao = 1.0 - topShadow - sideShadow;
+
+      rgba[idx] = clampByte(r * ao);
+      rgba[idx + 1] = clampByte(g * ao);
+      rgba[idx + 2] = clampByte(b * ao);
       rgba[idx + 3] = 255;
     }
   }
@@ -1025,7 +1394,7 @@ export function generateTrackTextures(
     return name.endsWith('_nm') ? flatNormalImage(size) : solidColorImage(size, ...fallbackRGB);
   };
 
-  // 1. REAL CC0 ASPHALT (Clean + Aged for narrow Czech/rally stages, NO hardcoded fake stripes!)
+  // 1. REAL CC0 ASPHALT (Isotropic DXT5 bases with WorldLaps Fresnel alpha + 512x512 DXT5 4-channel mask + 4 distinct detail slots!)
   const asphaltCleanRaw = loadOrFallback('asphalt_clean_diff', 1024, [72, 74, 78]);
   const asphaltClean = tintCopy(asphaltCleanRaw, biome.asphaltBrightness, biome.asphaltBrightness, biome.asphaltBrightness);
   const asphaltCleanNm = loadOrFallback('asphalt_clean_nm', 512, [128, 128, 255]);
@@ -1034,82 +1403,54 @@ export function generateTrackTextures(
   const asphaltAged = tintCopy(asphaltAgedRaw, biome.asphaltBrightness * 0.96, biome.asphaltBrightness * 0.96, biome.asphaltBrightness * 0.95);
   const asphaltAgedNm = loadOrFallback('asphalt_aged_nm', 512, [128, 128, 255]);
 
-  // Realistic wheel-rut darkening + subtle longitudinal tar/weathering variation!
-  const addSubtleWheelRuts = (img: RawImage): RawImage => {
-    const out = new Uint8Array(img.rgba);
-    for (let y = 0; y < img.height; y++) {
-      const v = y / img.height;
-      const patch = fbmTileable(0.35, v * 2, 6, 3, 912);
-      for (let x = 0; x < img.width; x++) {
-        const u = x / img.width;
-        const rut =
-          Math.exp(-Math.pow((u - 0.25) / 0.10, 2)) + Math.exp(-Math.pow((u - 0.75) / 0.10, 2));
-        const edgeDust = Math.pow(Math.max(0, Math.abs(u - 0.5) * 2 - 0.74) / 0.26, 2) * 0.12;
-        const mult = (1 - rut * 0.14) * (0.94 + patch * 0.12);
-        const i = (y * img.width + x) * 4;
-        out[i] = clampByte(out[i] * mult + 118 * edgeDust);
-        out[i + 1] = clampByte(out[i + 1] * mult + 112 * edgeDust);
-        out[i + 2] = clampByte(out[i + 2] * mult + 98 * edgeDust);
-      }
-    }
-    return { width: img.width, height: img.height, rgba: out };
-  };
+  // Isotropic bases (no directional wheel ruts!) with spatially varying Fresnel alpha in [72..98] clean / [64..92] aged
+  const asphaltBase = makeIsotropicAsphaltBase(asphaltClean, 72, 98, 912);
+  const asphaltAgedBase = makeIsotropicAsphaltBase(asphaltAged, 64, 92, 947);
+  const asphaltDetails = generateAsphaltDetailVariants(asphaltCleanRaw, asphaltAgedRaw, 512);
+  const asphaltMask = generateAsphaltMaskTexture(512);
 
-  const asphaltBase = addSubtleWheelRuts(asphaltClean);
-  const asphaltAgedBase = addSubtleWheelRuts(asphaltAged);
-  const asphaltGrain = resizeRgba(asphaltCleanRaw, 512, 512);
-  const asphaltMask = solidColorImage(16, 255, 0, 0, 255); // R=1 for ksMultilayer_fresnel_nm!
-
-  textures.set('asphalt_base.dds', encodeDdsDXT1(asphaltBase.rgba, asphaltBase.width, asphaltBase.height));
-  textures.set('asphalt_aged.dds', encodeDdsDXT1(asphaltAgedBase.rgba, asphaltAgedBase.width, asphaltAgedBase.height));
-  textures.set('asphalt_grain.dds', encodeDdsDXT1(asphaltGrain.rgba, asphaltGrain.width, asphaltGrain.height));
-  textures.set('asphalt_mask.dds', encodeDdsDXT1(asphaltMask.rgba, asphaltMask.width, asphaltMask.height));
-  textures.set('asphalt_nm.dds', encodeDdsRGBA8888(asphaltCleanNm.rgba, asphaltCleanNm.width, asphaltCleanNm.height));
-  textures.set('asphalt_aged_nm.dds', encodeDdsRGBA8888(asphaltAgedNm.rgba, asphaltAgedNm.width, asphaltAgedNm.height));
+  textures.set('asphalt_base.dds', encodeDdsDXT5(asphaltBase.rgba, asphaltBase.width, asphaltBase.height));
+  textures.set('asphalt_aged.dds', encodeDdsDXT5(asphaltAgedBase.rgba, asphaltAgedBase.width, asphaltAgedBase.height));
+  textures.set('asphalt_grain.dds', encodeDdsDXT1(asphaltDetails.fine.rgba, 512, 512));
+  textures.set('asphalt_grain_coarse.dds', encodeDdsDXT1(asphaltDetails.coarse.rgba, 512, 512));
+  textures.set('asphalt_grain_dark.dds', encodeDdsDXT1(asphaltDetails.dark.rgba, 512, 512));
+  textures.set('asphalt_grain_dust.dds', encodeDdsDXT1(asphaltDetails.dust.rgba, 512, 512));
+  textures.set('asphalt_mask.dds', encodeDdsDXT5(asphaltMask.rgba, asphaltMask.width, asphaltMask.height));
+  textures.set('asphalt_nm.dds', encodeDdsRGBA8888(asphaltCleanNm.rgba, asphaltCleanNm.width, asphaltCleanNm.height, { isNormalMap: true }));
+  textures.set('asphalt_aged_nm.dds', encodeDdsRGBA8888(asphaltAgedNm.rgba, asphaltAgedNm.width, asphaltAgedNm.height, { isNormalMap: true }));
 
   previewTextures['road'] = rgbaToJpegDataUrl(asphaltBase, 512, 84);
   previewTextures['road_aged'] = rgbaToJpegDataUrl(asphaltAgedBase, 512, 84);
 
-  // Ragged alpha-tested asphalt verge edge (exact WorldLaps asphalt_edge trick!)
-  const asphaltEdge = generateAsphaltEdgeTexture(asphaltAgedBase, 256);
-  textures.set('asphalt_edge.dds', encodeDdsDXT5(asphaltEdge.rgba, asphaltEdge.width, asphaltEdge.height));
+  // Crisp 512x512 ragged crumbled asphalt verge edge (DXT5 with coverage-preserved mipmaps matching ksAlphaRef=0.45!)
+  const asphaltEdge = generateAsphaltEdgeTexture(asphaltAgedBase, 512);
+  textures.set('asphalt_edge.dds', encodeDdsDXT5(asphaltEdge.rgba, asphaltEdge.width, asphaltEdge.height, 115));
   previewTextures['asphalt_edge'] = rgbaToPngDataUrl(asphaltEdge, 256);
 
-  // Separate crisp lane marking texture (white or yellow for Japan Touge!)
+  // Separate crisp lane marking texture (256x256 DXT5 with subtly chipped/weathered paint alpha edges)
   {
-    const size = 128;
-    const rgba = new Uint8Array(size * size * 4);
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const wear = 0.85 + 0.15 * hash2d(x, y, 444);
-        const idx = (y * size + x) * 4;
-        rgba[idx] = clampByte((biome.centerLineYellow ? 235 : 228) * wear);
-        rgba[idx + 1] = clampByte((biome.centerLineYellow ? 185 : 226) * wear);
-        rgba[idx + 2] = clampByte((biome.centerLineYellow ? 42 : 218) * wear);
-        rgba[idx + 3] = 255;
-      }
-    }
-    textures.set('marking.dds', encodeDdsDXT1(rgba, size, size));
-    previewTextures['markings'] = rgbaToJpegDataUrl({ width: size, height: size, rgba }, 128, 85);
+    const markingImg = generateMarkingTexture(biome.centerLineYellow, 256);
+    textures.set('marking.dds', encodeDdsDXT5(markingImg.rgba, markingImg.width, markingImg.height));
+    previewTextures['markings'] = rgbaToPngDataUrl(markingImg, 128);
   }
 
   // 2. CC0 GRAVEL, KERB, RETAINING WALL, VERGE STONES
   const gravelDiff = loadOrFallback('gravel_road_diff', 512, [122, 112, 96]);
   const gravelNm = loadOrFallback('gravel_road_nm', 512, [128, 128, 255]);
   textures.set('gravel_diff.dds', encodeDdsDXT1(gravelDiff.rgba, gravelDiff.width, gravelDiff.height));
-  textures.set('gravel_nm.dds', encodeDdsRGBA8888(gravelNm.rgba, gravelNm.width, gravelNm.height));
+  textures.set('gravel_nm.dds', encodeDdsRGBA8888(gravelNm.rgba, gravelNm.width, gravelNm.height, { isNormalMap: true }));
   previewTextures['gravel'] = rgbaToJpegDataUrl(gravelDiff, 512, 78);
 
   const kerbDiff = loadOrFallback('plaster_modern_diff', 256, [158, 158, 154]);
   const kerbNm = loadOrFallback('plaster_modern_nm', 256, [128, 128, 255]);
   textures.set('kerb_diff.dds', encodeDdsDXT1(kerbDiff.rgba, kerbDiff.width, kerbDiff.height));
-  textures.set('kerb_nm.dds', encodeDdsRGBA8888(kerbNm.rgba, kerbNm.width, kerbNm.height));
+  textures.set('kerb_nm.dds', encodeDdsRGBA8888(kerbNm.rgba, kerbNm.width, kerbNm.height, { isNormalMap: true }));
   previewTextures['kerb'] = rgbaToJpegDataUrl(kerbDiff, 256, 76);
 
   const retainDiff = loadOrFallback('retaining_stone_diff', 512, [132, 126, 118]);
   const retainNm = loadOrFallback('retaining_stone_nm', 512, [128, 128, 255]);
   textures.set('retaining_diff.dds', encodeDdsDXT1(retainDiff.rgba, retainDiff.width, retainDiff.height));
-  textures.set('retaining_nm.dds', encodeDdsRGBA8888(retainNm.rgba, retainNm.width, retainNm.height));
+  textures.set('retaining_nm.dds', encodeDdsRGBA8888(retainNm.rgba, retainNm.width, retainNm.height, { isNormalMap: true }));
   previewTextures['retaining'] = rgbaToJpegDataUrl(retainDiff, 256, 78);
 
   // 3. TERRAIN MULTILAYER (ČÚZK Ortofoto / Esri + RGBA Landuse/Slope Mask + 4 CC0 Photo Detail Layers!)
@@ -1138,24 +1479,24 @@ export function generateTrackTextures(
   textures.set('gl_forest_floor.dds', encodeDdsDXT1(forestFloor.rgba, forestFloor.width, forestFloor.height));
   textures.set('gl_soil_dry.dds', encodeDdsDXT1(soilDry.rgba, soilDry.width, soilDry.height));
   textures.set('gl_rock_cliff.dds', encodeDdsDXT1(rockCliff.rgba, rockCliff.width, rockCliff.height));
-  textures.set('gl_terrain_nm.dds', encodeDdsRGBA8888(grassLushNm.rgba, grassLushNm.width, grassLushNm.height));
+  textures.set('gl_terrain_nm.dds', encodeDdsRGBA8888(grassLushNm.rgba, grassLushNm.width, grassLushNm.height, { isNormalMap: true }));
 
   // Verge stones reuse CC0 cliff rock texture
   textures.set('verge_stone_diff.dds', encodeDdsDXT1(rockCliff.rgba, rockCliff.width, rockCliff.height));
-  textures.set('verge_stone_nm.dds', encodeDdsRGBA8888(rockCliffNm.rgba, rockCliffNm.width, rockCliffNm.height));
+  textures.set('verge_stone_nm.dds', encodeDdsRGBA8888(rockCliffNm.rgba, rockCliffNm.width, rockCliffNm.height, { isNormalMap: true }));
   previewTextures['verge_stone'] = rgbaToJpegDataUrl(rockCliff, 256, 78);
 
-  // 4. CLEAN PASTEL EUROPEAN PLASTERS (metric UV, zero baked wallpaper windows!) + 3D ARCHITECTURAL DETAIL TEXTURES
+  // 4. CLEAN PASTEL EUROPEAN PLASTERS (midday-calibrated ~9% calmer peak albedo, metric UV, zero baked windows!)
   const plasterCleanNm = generateCleanPlasterNormal(512, 700);
   const brickPhoto = loadOrFallback('brick_wall_diff', 512, [166, 102, 82]);
   const brickNm = loadOrFallback('brick_wall_nm', 512, [128, 128, 255]);
 
-  // 5 clean, bright, realistic Central European pastel plasters (warm ivory, alabaster white, soft ochre, pale sage, warm peach)
-  const facadeWarm = generateCleanPastelPlaster([234, 224, 206], 512, 701);
-  const facadeMod = generateCleanPastelPlaster([238, 239, 235], 512, 711);
-  const facadeOchre = generateCleanPastelPlaster([234, 212, 158], 512, 731);
-  const facadeSage = generateCleanPastelPlaster([206, 219, 200], 512, 741);
-  const facadePeach = generateCleanPastelPlaster([232, 204, 184], 512, 751);
+  // 5 clean, midday-calibrated Central European pastel plasters (warm ivory, soft alabaster, golden ochre, pale sage, warm peach)
+  const facadeWarm = generateCleanPastelPlaster([212, 202, 185], 512, 701, true);
+  const facadeMod = generateCleanPastelPlaster([214, 215, 210], 512, 711, true);
+  const facadeOchre = generateCleanPastelPlaster([214, 193, 144], 512, 731, true);
+  const facadeSage = generateCleanPastelPlaster([188, 200, 182], 512, 741, true);
+  const facadePeach = generateCleanPastelPlaster([212, 185, 166], 512, 751, true);
   // Clean un-windowed brick (used ONLY rarely ~4% or when explicitly tagged in OSM!)
   const facadeBrick = tintCopy(brickPhoto, 1.02, 0.96, 0.92);
 
@@ -1165,19 +1506,19 @@ export function generateTrackTextures(
   textures.set('facade_sage_diff.dds', encodeDdsDXT1(facadeSage.rgba, 512, 512));
   textures.set('facade_peach_diff.dds', encodeDdsDXT1(facadePeach.rgba, 512, 512));
   textures.set('facade_brick_diff.dds', encodeDdsDXT1(facadeBrick.rgba, 512, 512));
-  textures.set('plaster_clean_nm.dds', encodeDdsRGBA8888(plasterCleanNm.rgba, 512, 512));
-  textures.set('facade_brick_nm.dds', encodeDdsRGBA8888(brickNm.rgba, 512, 512));
+  textures.set('plaster_clean_nm.dds', encodeDdsRGBA8888(plasterCleanNm.rgba, 512, 512, { isNormalMap: true }));
+  textures.set('facade_brick_nm.dds', encodeDdsRGBA8888(brickNm.rgba, 512, 512, { isNormalMap: true }));
 
-  // Dedicated 3D architectural detail textures (plinth/sokl, reflective window glass, white trim/sills, timber door, zinc gutters, brick chimney)
+  // Dedicated 3D architectural detail textures (plinth/sokl, 2x2 curtain/blind window glass atlas, trim/sills, timber door, zinc gutters)
   const plinthTex = generateBuildingPlinthTexture(256);
-  const windowGlassTex = generateWindowGlassTexture(256);
-  const trimTex = generateCleanPastelPlaster([240, 238, 232], 128, 761);
+  const windowGlassTex = generateWindowGlassTexture(512);
+  const trimTex = generateCleanPastelPlaster([224, 222, 216], 128, 761, false);
   const doorTex = generateEntranceDoorTexture(256);
-  const metalTex = generateCleanPastelPlaster([74, 78, 84], 128, 771);
+  const metalTex = generateCleanPastelPlaster([74, 78, 84], 128, 771, false);
 
   textures.set('bldg_plinth_diff.dds', encodeDdsDXT1(plinthTex.diff.rgba, 256, 256));
-  textures.set('bldg_plinth_nm.dds', encodeDdsRGBA8888(plinthTex.nm.rgba, 256, 256));
-  textures.set('bldg_window_glass.dds', encodeDdsDXT1(windowGlassTex.rgba, 256, 256));
+  textures.set('bldg_plinth_nm.dds', encodeDdsRGBA8888(plinthTex.nm.rgba, 256, 256, { isNormalMap: true }));
+  textures.set('bldg_window_glass.dds', encodeDdsDXT1(windowGlassTex.rgba, 512, 512));
   textures.set('bldg_trim_diff.dds', encodeDdsDXT1(trimTex.rgba, 128, 128));
   textures.set('bldg_door_diff.dds', encodeDdsDXT1(doorTex.rgba, 256, 256));
   textures.set('bldg_metal_diff.dds', encodeDdsDXT1(metalTex.rgba, 128, 128));
@@ -1216,7 +1557,7 @@ export function generateTrackTextures(
     }
     const bridgeConcrete: RawImage = { width: 512, height: 512, rgba: out };
     textures.set('bridge_concrete_diff.dds', encodeDdsDXT1(bridgeConcrete.rgba, 512, 512));
-    textures.set('bridge_concrete_nm.dds', encodeDdsRGBA8888(concreteNm.rgba, 512, 512));
+    textures.set('bridge_concrete_nm.dds', encodeDdsRGBA8888(concreteNm.rgba, 512, 512, { isNormalMap: true }));
     previewTextures['bridge_concrete'] = rgbaToJpegDataUrl(bridgeConcrete, 256, 80);
   }
 
@@ -1260,7 +1601,7 @@ export function generateTrackTextures(
       }
     }
     textures.set('water_diff.dds', encodeDdsDXT1(diff, size, size));
-    textures.set('water_nm.dds', encodeDdsRGBA8888(nm, size, size));
+    textures.set('water_nm.dds', encodeDdsRGBA8888(nm, size, size, { isNormalMap: true }));
     previewTextures['water'] = rgbaToJpegDataUrl({ width: size, height: size, rgba: diff }, 256, 82);
   }
 
@@ -1270,9 +1611,9 @@ export function generateTrackTextures(
   const roofSlateNm = loadOrFallback('roof_slate_nm', 512, [128, 128, 255]);
 
   textures.set('roof_tile_diff.dds', encodeDdsDXT1(roofClay.rgba, 512, 512));
-  textures.set('roof_tile_nm.dds', encodeDdsRGBA8888(roofClayNm.rgba, 512, 512));
+  textures.set('roof_tile_nm.dds', encodeDdsRGBA8888(roofClayNm.rgba, 512, 512, { isNormalMap: true }));
   textures.set('roof_slate_diff.dds', encodeDdsDXT1(roofSlate.rgba, 512, 512));
-  textures.set('roof_slate_nm.dds', encodeDdsRGBA8888(roofSlateNm.rgba, 512, 512));
+  textures.set('roof_slate_nm.dds', encodeDdsRGBA8888(roofSlateNm.rgba, 512, 512, { isNormalMap: true }));
   previewTextures['roof_tile'] = rgbaToJpegDataUrl(roofClay, 512, 80);
   previewTextures['roof_slate'] = rgbaToJpegDataUrl(roofSlate, 512, 80);
 
@@ -1282,7 +1623,7 @@ export function generateTrackTextures(
   const barkNm = loadOrFallback('tree_bark_nm', 512, [128, 128, 255]);
   const birchBarkDiff = loadOrFallback('birch_bark', 512, [196, 192, 184]);
   textures.set('nt_bark.dds', encodeDdsDXT1(barkDiff.rgba, 512, 512));
-  textures.set('nt_bark_nm.dds', encodeDdsRGBA8888(barkNm.rgba, 512, 512));
+  textures.set('nt_bark_nm.dds', encodeDdsRGBA8888(barkNm.rgba, 512, 512, { isNormalMap: true }));
   textures.set('nt_bark_birch.dds', encodeDdsDXT1(birchBarkDiff.rgba, 512, 512));
   previewTextures['trunk'] = rgbaToJpegDataUrl(barkDiff, 256, 78);
   previewTextures['trunk_birch'] = rgbaToJpegDataUrl(birchBarkDiff, 256, 80);

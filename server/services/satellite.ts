@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import jpeg from 'jpeg-js';
 import { BoundingBox } from '../../shared/types.js';
-import { latLonToTileFloat } from '../generator/projection.js';
+import { LocalProjection, latLonToTileFloat } from '../generator/projection.js';
 import { isInsideCzechia } from './elevation.js';
 import { getAppPaths } from '../paths.js';
 
@@ -15,6 +15,26 @@ export interface SatelliteTexture {
   height: number;
   rgba: Uint8Array;
   sourceLabel: string;
+  /** Exact geographic bounds covered by this orthophoto (including any terrain padding). */
+  bounds?: BoundingBox;
+}
+
+/**
+ * Expands a geographic bounding box symmetrically by `padMeters` in East/West/North/South
+ * using the exact LocalProjection tangent plane so orthophoto, terrain mask, and 1GRASS_TERRAIN UVs align 1:1.
+ */
+export function expandBoundsByMeters(bounds: BoundingBox, padMeters: number): BoundingBox {
+  if (padMeters <= 0) return { ...bounds };
+  const proj = LocalProjection.fromBounds(bounds);
+  const bm = proj.boundsToMeters(bounds);
+  const nw = proj.toLatLng(bm.minX - padMeters, bm.minZ - padMeters);
+  const se = proj.toLatLng(bm.maxX + padMeters, bm.maxZ + padMeters);
+  return {
+    south: se.lat,
+    west: nw.lon,
+    north: nw.lat,
+    east: se.lon,
+  };
 }
 
 function fastHash(x: number, y: number): number {
@@ -35,25 +55,27 @@ function clampByte(v: number): number {
 export async function fetchSatelliteTexture(
   bounds: BoundingBox,
   targetSize = 2048,
-  onLog?: (msg: string) => void
+  onLog?: (msg: string) => void,
+  padMeters = 0
 ): Promise<SatelliteTexture | null> {
   const cacheDir = getSatCacheDir();
   await fs.mkdir(cacheDir, { recursive: true });
 
-  const useCuzk = isInsideCzechia(bounds);
+  const fetchBounds = padMeters > 0 ? expandBoundsByMeters(bounds, padMeters) : bounds;
+  const useCuzk = isInsideCzechia(fetchBounds);
   const providerPrefix = useCuzk ? 'cuzk' : 'esri';
   const sourceLabel = useCuzk ? 'ČÚZK Ortofoto ČR (HD)' : 'Esri World Imagery';
 
   let zoom = useCuzk ? 18 : 17;
-  let tl = latLonToTileFloat(bounds.north, bounds.west, zoom);
-  let br = latLonToTileFloat(bounds.south, bounds.east, zoom);
+  let tl = latLonToTileFloat(fetchBounds.north, fetchBounds.west, zoom);
+  let br = latLonToTileFloat(fetchBounds.south, fetchBounds.east, zoom);
   while (
     zoom > 12 &&
     (Math.floor(br.tx) - Math.floor(tl.tx) + 1) * (Math.floor(br.ty) - Math.floor(tl.ty) + 1) > 49
   ) {
     zoom--;
-    tl = latLonToTileFloat(bounds.north, bounds.west, zoom);
-    br = latLonToTileFloat(bounds.south, bounds.east, zoom);
+    tl = latLonToTileFloat(fetchBounds.north, fetchBounds.west, zoom);
+    br = latLonToTileFloat(fetchBounds.south, fetchBounds.east, zoom);
   }
 
   const minTx = Math.floor(tl.tx);
@@ -144,7 +166,7 @@ export async function fetchSatelliteTexture(
 
     return [
       tile.data[i00] * w00 + tile.data[i10] * w10 + tile.data[i01] * w01 + tile.data[i11] * w11,
-      tile.data[i00 + 1] * w00 + tile.data[i10 + 1] * w10 + tile.data[i01] * 0 + tile.data[i01 + 1] * w01 + tile.data[i11 + 1] * w11,
+      tile.data[i00 + 1] * w00 + tile.data[i10 + 1] * w10 + tile.data[i01 + 1] * w01 + tile.data[i11 + 1] * w11,
       tile.data[i00 + 2] * w00 + tile.data[i10 + 2] * w10 + tile.data[i01 + 2] * w01 + tile.data[i11 + 2] * w11,
     ];
   };
@@ -176,5 +198,5 @@ export async function fetchSatelliteTexture(
   }
 
   onLog?.(`HD ortofoto terénu (${targetSize}×${targetSize}, ${sourceLabel}) připraveno.`);
-  return { width: targetSize, height: targetSize, rgba: out, sourceLabel };
+  return { width: targetSize, height: targetSize, rgba: out, sourceLabel, bounds: fetchBounds };
 }

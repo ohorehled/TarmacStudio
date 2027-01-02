@@ -132,23 +132,129 @@ function scaleAlphaToCoverage(rgba: Uint8Array, targetCoverage: number, alphaRef
   return out;
 }
 
-function generateMipmaps(
+function downsample2xNormal(src: Uint8Array, w: number, h: number): { width: number; height: number; data: Uint8Array } {
+  const nw = Math.max(1, w >> 1);
+  const nh = Math.max(1, h >> 1);
+  const dst = new Uint8Array(nw * nh * 4);
+
+  for (let y = 0; y < nh; y++) {
+    const sy0 = Math.min(h - 1, y * 2);
+    const sy1 = Math.min(h - 1, y * 2 + 1);
+    for (let x = 0; x < nw; x++) {
+      const sx0 = Math.min(w - 1, x * 2);
+      const sx1 = Math.min(w - 1, x * 2 + 1);
+      const i00 = (sy0 * w + sx0) * 4;
+      const i10 = (sy0 * w + sx1) * 4;
+      const i01 = (sy1 * w + sx0) * 4;
+      const i11 = (sy1 * w + sx1) * 4;
+      const o = (y * nw + x) * 4;
+
+      // Decode [0..255] -> [-1..1], average the 4 texel normals, and re-normalize to unit length
+      let nx = (((src[i00] + src[i10] + src[i01] + src[i11]) * 0.25) / 255) * 2 - 1;
+      let ny = (((src[i00 + 1] + src[i10 + 1] + src[i01 + 1] + src[i11 + 1]) * 0.25) / 255) * 2 - 1;
+      let nz = (((src[i00 + 2] + src[i10 + 2] + src[i01 + 2] + src[i11 + 2]) * 0.25) / 255) * 2 - 1;
+
+      if (nz < 0.01) nz = 0.01;
+      const len = Math.hypot(nx, ny, nz);
+      if (len > 1e-6) {
+        nx /= len;
+        ny /= len;
+        nz /= len;
+      } else {
+        nx = 0;
+        ny = 0;
+        nz = 1;
+      }
+      if (nz < 0.01) {
+        nz = 0.01;
+        const xyLen = Math.hypot(nx, ny);
+        if (xyLen > 1e-6) {
+          const scale = Math.sqrt(1 - nz * nz) / xyLen;
+          nx *= scale;
+          ny *= scale;
+        }
+      }
+
+      const rx = Math.round((nx * 0.5 + 0.5) * 255);
+      const ry = Math.round((ny * 0.5 + 0.5) * 255);
+      const rz = Math.round((nz * 0.5 + 0.5) * 255);
+      dst[o] = rx < 0 ? 0 : rx > 255 ? 255 : rx;
+      dst[o + 1] = ry < 0 ? 0 : ry > 255 ? 255 : ry;
+      dst[o + 2] = rz < 0 ? 0 : rz > 255 ? 255 : rz;
+      dst[o + 3] = (src[i00 + 3] + src[i10 + 3] + src[i01 + 3] + src[i11 + 3] + 2) >> 2;
+    }
+  }
+  return { width: nw, height: nh, data: dst };
+}
+
+function normalizeNormalMapMip0(src: Uint8Array): Uint8Array {
+  const out = new Uint8Array(src.length);
+  const pxCount = src.length >> 2;
+  for (let i = 0; i < pxCount; i++) {
+    const o = i * 4;
+    let nx = (src[o] / 255) * 2 - 1;
+    let ny = (src[o + 1] / 255) * 2 - 1;
+    let nz = (src[o + 2] / 255) * 2 - 1;
+
+    if (nz < 0.01) nz = 0.01;
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-6) {
+      nx /= len;
+      ny /= len;
+      nz /= len;
+    } else {
+      nx = 0;
+      ny = 0;
+      nz = 1;
+    }
+    if (nz < 0.01) {
+      nz = 0.01;
+      const xyLen = Math.hypot(nx, ny);
+      if (xyLen > 1e-6) {
+        const scale = Math.sqrt(1 - nz * nz) / xyLen;
+        nx *= scale;
+        ny *= scale;
+      }
+    }
+
+    const rx = Math.round((nx * 0.5 + 0.5) * 255);
+    const ry = Math.round((ny * 0.5 + 0.5) * 255);
+    const rz = Math.round((nz * 0.5 + 0.5) * 255);
+    out[o] = rx < 0 ? 0 : rx > 255 ? 255 : rx;
+    out[o + 1] = ry < 0 ? 0 : ry > 255 ? 255 : ry;
+    out[o + 2] = rz < 0 ? 0 : rz > 255 ? 255 : rz;
+    out[o + 3] = src[o + 3];
+  }
+  return out;
+}
+
+export interface DdsEncodeOptions {
+  isNormalMap?: boolean;
+  alphaTestRef?: number;
+  dither?: boolean;
+}
+
+export function generateMipmaps(
   rgba: Uint8Array,
   width: number,
   height: number,
-  alphaTestRef?: number
+  alphaTestRef?: number,
+  isNormalMap = false
 ): Array<{ width: number; height: number; data: Uint8Array }> {
-  const mips = [{ width, height, data: rgba }];
-  const preserveCoverage = alphaTestRef !== undefined && alphaTestRef > 0 && alphaTestRef < 255;
-  const targetCoverage = preserveCoverage ? measureAlphaCoverage(rgba, alphaTestRef, 1) : 0;
+  const mip0Data = isNormalMap ? normalizeNormalMapMip0(rgba) : rgba;
+  const mips = [{ width, height, data: mip0Data }];
+  const preserveCoverage = !isNormalMap && alphaTestRef !== undefined && alphaTestRef > 0 && alphaTestRef < 255;
+  const targetCoverage = preserveCoverage ? measureAlphaCoverage(mip0Data, alphaTestRef, 1) : 0;
 
   let curW = width;
   let curH = height;
-  let curRaw = rgba;
+  let curRaw = mip0Data;
   while (curW > 1 || curH > 1) {
-    const next = preserveCoverage
-      ? downsample2xAlphaAware(curRaw, curW, curH)
-      : downsample2x(curRaw, curW, curH);
+    const next = isNormalMap
+      ? downsample2xNormal(curRaw, curW, curH)
+      : preserveCoverage
+        ? downsample2xAlphaAware(curRaw, curW, curH)
+        : downsample2x(curRaw, curW, curH);
     curW = next.width;
     curH = next.height;
     curRaw = next.data;
@@ -161,8 +267,27 @@ function generateMipmaps(
   return mips;
 }
 
+// 4x4 Bayer ordered dithering threshold matrix normalized to [-1, +1]
+// Eliminates DXT1/DXT5 RGB565 quantization banding on smooth grey asphalt and pastel plaster walls.
+const BAYER_4X4_NORM = new Float32Array(
+  [
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5,
+  ].map((v) => (v - 7.5) / 7.5)
+);
+
+const _blockR = new Float32Array(16);
+const _blockG = new Float32Array(16);
+const _blockB = new Float32Array(16);
+const _alphas = new Uint8Array(16);
+
 function rgb888To565(r: number, g: number, b: number): number {
-  return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+  const r5 = Math.max(0, Math.min(31, Math.round((r * 31) / 255)));
+  const g6 = Math.max(0, Math.min(63, Math.round((g * 63) / 255)));
+  const b5 = Math.max(0, Math.min(31, Math.round((b * 31) / 255)));
+  return (r5 << 11) | (g6 << 5) | b5;
 }
 
 function unpack565(c: number): [number, number, number] {
@@ -179,27 +304,39 @@ function encodeDxtColorBlock(
   bx: number,
   by: number,
   out: Buffer,
-  offset: number
+  offset: number,
+  enableDither = true
 ): void {
   let minR = 255, minG = 255, minB = 255;
   let maxR = 0, maxG = 0, maxB = 0;
-
-  const blockR = new Uint8Array(16);
-  const blockG = new Uint8Array(16);
-  const blockB = new Uint8Array(16);
 
   for (let py = 0; py < 4; py++) {
     const y = Math.min(h - 1, by + py);
     for (let px = 0; px < 4; px++) {
       const x = Math.min(w - 1, bx + px);
       const idx = (y * w + x) * 4;
-      const r = rgba[idx];
-      const g = rgba[idx + 1];
-      const b = rgba[idx + 2];
       const pi = py * 4 + px;
-      blockR[pi] = r;
-      blockG[pi] = g;
-      blockB[pi] = b;
+      let r = rgba[idx];
+      let g = rgba[idx + 1];
+      let b = rgba[idx + 2];
+
+      // Subtle 4x4 Bayer ordered dithering (±3.5 LSB for 5-bit R/B, ±1.75 LSB for 6-bit G)
+      // Keeps pure 0 and 255 exact (< half quantization step) while eliminating RGB565 banding!
+      if (enableDither) {
+        const bayer = BAYER_4X4_NORM[pi];
+        const dRB = bayer * 3.5;
+        const dG = bayer * 1.75;
+        r = r + dRB;
+        g = g + dG;
+        b = b + dRB;
+        if (r < 0) r = 0; else if (r > 255) r = 255;
+        if (g < 0) g = 0; else if (g > 255) g = 255;
+        if (b < 0) b = 0; else if (b > 255) b = 255;
+      }
+
+      _blockR[pi] = r;
+      _blockG[pi] = g;
+      _blockB[pi] = b;
       if (r < minR) minR = r;
       if (g < minG) minG = g;
       if (b < minB) minB = b;
@@ -209,10 +346,10 @@ function encodeDxtColorBlock(
     }
   }
 
-  // Slightly inset bounding box for better BC1 quality
-  const insetR = (maxR - minR) >> 4;
-  const insetG = (maxG - minG) >> 4;
-  const insetB = (maxB - minB) >> 4;
+  // Slightly inset bounding box for better BC1 quality on high-contrast blocks (0 inset on subtle gradients)
+  const insetR = Math.floor(maxR - minR) >> 4;
+  const insetG = Math.floor(maxG - minG) >> 4;
+  const insetB = Math.floor(maxB - minB) >> 4;
   minR = Math.min(255, minR + insetR);
   minG = Math.min(255, minG + insetG);
   minB = Math.min(255, minB + insetB);
@@ -247,7 +384,7 @@ function encodeDxtColorBlock(
 
   let indices = 0;
   for (let i = 0; i < 16; i++) {
-    const r = blockR[i], g = blockG[i], b = blockB[i];
+    const r = _blockR[i], g = _blockG[i], b = _blockB[i];
     let bestIdx = 0;
     let bestDist = Infinity;
     for (let k = 0; k < 4; k++) {
@@ -279,14 +416,13 @@ function encodeDxt5AlphaBlock(
 ): void {
   let minA = 255;
   let maxA = 0;
-  const alphas = new Uint8Array(16);
 
   for (let py = 0; py < 4; py++) {
     const y = Math.min(h - 1, by + py);
     for (let px = 0; px < 4; px++) {
       const x = Math.min(w - 1, bx + px);
       const a = rgba[(y * w + x) * 4 + 3];
-      alphas[py * 4 + px] = a;
+      _alphas[py * 4 + px] = a;
       if (a < minA) minA = a;
       if (a > maxA) maxA = a;
     }
@@ -311,7 +447,7 @@ function encodeDxt5AlphaBlock(
   for (let b = 0; b < 6; b++) out[offset + 2 + b] = 0;
 
   for (let i = 0; i < 16; i++) {
-    const a = alphas[i];
+    const a = _alphas[i];
     let best = 0;
     let bestD = 9999;
     for (let k = 0; k < 8; k++) {
@@ -331,8 +467,15 @@ function encodeDxt5AlphaBlock(
   }
 }
 
-export function encodeDdsDXT1(rgba: Uint8Array, width: number, height: number): Buffer {
-  const mips = generateMipmaps(rgba, width, height);
+export function encodeDdsDXT1(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  options?: boolean | Pick<DdsEncodeOptions, 'isNormalMap' | 'dither'>
+): Buffer {
+  const isNormalMap = typeof options === 'boolean' ? options : Boolean(options?.isNormalMap);
+  const enableDither = typeof options === 'object' && options?.dither !== undefined ? options.dither : !isNormalMap;
+  const mips = generateMipmaps(rgba, width, height, undefined, isNormalMap);
   let totalDataSize = 0;
   for (const m of mips) {
     const bw = Math.max(1, (m.width + 3) >> 2);
@@ -366,7 +509,7 @@ export function encodeDdsDXT1(rgba: Uint8Array, width: number, height: number): 
     const bh = Math.max(1, (m.height + 3) >> 2);
     for (let by = 0; by < bh; by++) {
       for (let bx = 0; bx < bw; bx++) {
-        encodeDxtColorBlock(m.data, m.width, m.height, bx * 4, by * 4, buf, off);
+        encodeDxtColorBlock(m.data, m.width, m.height, bx * 4, by * 4, buf, off, enableDither);
         off += 8;
       }
     }
@@ -378,9 +521,15 @@ export function encodeDdsDXT5(
   rgba: Uint8Array,
   width: number,
   height: number,
-  alphaTestRef?: number
+  alphaTestRefOrOptions?: number | DdsEncodeOptions
 ): Buffer {
-  const mips = generateMipmaps(rgba, width, height, alphaTestRef);
+  const alphaTestRef = typeof alphaTestRefOrOptions === 'number' ? alphaTestRefOrOptions : alphaTestRefOrOptions?.alphaTestRef;
+  const isNormalMap = typeof alphaTestRefOrOptions === 'object' ? Boolean(alphaTestRefOrOptions?.isNormalMap) : false;
+  const enableDither =
+    typeof alphaTestRefOrOptions === 'object' && alphaTestRefOrOptions?.dither !== undefined
+      ? alphaTestRefOrOptions.dither
+      : !isNormalMap;
+  const mips = generateMipmaps(rgba, width, height, alphaTestRef, isNormalMap);
   let totalDataSize = 0;
   for (const m of mips) {
     const bw = Math.max(1, (m.width + 3) >> 2);
@@ -413,7 +562,7 @@ export function encodeDdsDXT5(
     for (let by = 0; by < bh; by++) {
       for (let bx = 0; bx < bw; bx++) {
         encodeDxt5AlphaBlock(m.data, m.width, m.height, bx * 4, by * 4, buf, off);
-        encodeDxtColorBlock(m.data, m.width, m.height, bx * 4, by * 4, buf, off + 8);
+        encodeDxtColorBlock(m.data, m.width, m.height, bx * 4, by * 4, buf, off + 8, enableDither);
         off += 16;
       }
     }
@@ -421,8 +570,14 @@ export function encodeDdsDXT5(
   return buf;
 }
 
-export function encodeDdsRGBA8888(rgba: Uint8Array, width: number, height: number): Buffer {
-  const mips = generateMipmaps(rgba, width, height);
+export function encodeDdsRGBA8888(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  options?: boolean | Pick<DdsEncodeOptions, 'isNormalMap'>
+): Buffer {
+  const isNormalMap = typeof options === 'boolean' ? options : Boolean(options?.isNormalMap);
+  const mips = generateMipmaps(rgba, width, height, undefined, isNormalMap);
   let totalDataSize = 0;
   for (const m of mips) totalDataSize += m.width * m.height * 4;
 

@@ -536,21 +536,284 @@ async function runSelfTest() {
   }
   console.log('Verified: 100% outward AC KN5 triangle winding across ALL roads, terrain, walls, roofs, bridges, trunks & horizon!');
 
+  // =========================================================================
+  // Verify Phase 1 (v0.6.0) Photorealism, DDS, Shader, Shadow & CSP Upgrades!
+  // =========================================================================
+  const materialByName = new Map(built.kn5Scene.materials.map((m) => [m.name, m]));
+  const textureByName = new Map(built.kn5Scene.textures.map((t) => [t.name, t]));
+
+  // 1. detailNMMult.valueB non-zero on asphalt, asphalt_aged, and terrain_main (+ 4 distinct asphalt detail channels)
+  for (const matName of ['asphalt', 'asphalt_aged', 'terrain_main'] as const) {
+    const mat = materialByName.get(matName);
+    if (!mat) throw new Error(`Missing required material '${matName}' in KN5!`);
+    const nmProp = mat.shaderProperties.find((p) => p.name === 'detailNMMult');
+    if (!nmProp || !nmProp.valueB || nmProp.valueB[0] <= 0 || nmProp.valueB[1] <= 0) {
+      throw new Error(
+        `Material '${matName}' detailNMMult must have non-zero valueB (got ${JSON.stringify(nmProp)})!`
+      );
+    }
+    const detailNmTex = mat.textureMappings.find((tm) => tm.name === 'txDetailNM' && tm.slot === 21);
+    if (!detailNmTex) {
+      throw new Error(`Material '${matName}' missing txDetailNM at slot 21!`);
+    }
+  }
+  for (const roadMatName of ['asphalt', 'asphalt_aged'] as const) {
+    const mat = materialByName.get(roadMatName)!;
+    const expectedSlots: Array<[string, string]> = [
+      ['txDetailR', 'asphalt_grain.dds'],
+      ['txDetailG', 'asphalt_grain_coarse.dds'],
+      ['txDetailB', 'asphalt_grain_dark.dds'],
+      ['txDetailA', 'asphalt_grain_dust.dds'],
+    ];
+    for (const [slotName, expectedTex] of expectedSlots) {
+      const mapping = mat.textureMappings.find((tm) => tm.name === slotName);
+      if (!mapping || mapping.texture !== expectedTex) {
+        throw new Error(
+          `Material '${roadMatName}' slot '${slotName}' expected '${expectedTex}', got '${mapping?.texture ?? 'missing'}'!`
+        );
+      }
+    }
+  }
+
+  // 2. DXT5 FourCC header verification ("DXT5" at bytes 84..87, NOT DXT1!) + 512x512 mask + normal-map mip renormalization
+  for (const dxt5Name of ['asphalt_mask.dds', 'asphalt_base.dds', 'asphalt_aged.dds', 'asphalt_edge.dds', 'marking.dds'] as const) {
+    const tex = textureByName.get(dxt5Name);
+    if (!tex) throw new Error(`Missing required texture '${dxt5Name}' in kn5Scene.textures!`);
+    if (tex.data.length < 128) throw new Error(`Texture '${dxt5Name}' buffer too small (${tex.data.length} bytes)!`);
+    const fourCc = tex.data.toString('ascii', 84, 88);
+    if (fourCc !== 'DXT5') {
+      throw new Error(`Texture '${dxt5Name}' must have DXT5 FourCC at bytes 84..87, got '${fourCc}'!`);
+    }
+  }
+  {
+    const maskTex = textureByName.get('asphalt_mask.dds')!;
+    const maskH = maskTex.data.readUInt32LE(12);
+    const maskW = maskTex.data.readUInt32LE(16);
+    if (maskW !== 512 || maskH !== 512) {
+      throw new Error(`asphalt_mask.dds must be 512x512, got ${maskW}x${maskH}!`);
+    }
+  }
+  for (const nmName of ['asphalt_nm.dds', 'asphalt_aged_nm.dds', 'gl_terrain_nm.dds'] as const) {
+    const tex = textureByName.get(nmName);
+    if (!tex || tex.data.length < 128) throw new Error(`Missing normal map texture '${nmName}'!`);
+    const h = tex.data.readUInt32LE(12);
+    const w = tex.data.readUInt32LE(16);
+    const mipCount = tex.data.readUInt32LE(28);
+    if (mipCount < 2) throw new Error(`Normal map '${nmName}' must include mipmaps (mipMapCount=${mipCount})!`);
+    // Inspect mip 1 (RGBA8888 BGRA) to confirm re-normalized unit-length normals with nz > 0
+    const mip1Offset = 128 + w * h * 4;
+    const mip1W = Math.max(1, w >> 1);
+    const mip1H = Math.max(1, h >> 1);
+    const step = Math.max(1, Math.floor((mip1W * mip1H) / 64));
+    for (let px = 0; px < mip1W * mip1H; px += step) {
+      const o = mip1Offset + px * 4;
+      const nz = (tex.data[o] / 255) * 2 - 1;     // B channel = Z
+      const ny = (tex.data[o + 1] / 255) * 2 - 1; // G channel = Y
+      const nx = (tex.data[o + 2] / 255) * 2 - 1; // R channel = X
+      const len = Math.hypot(nx, ny, nz);
+      if (nz <= 0 || len < 0.90 || len > 1.10) {
+        throw new Error(
+          `Normal map '${nmName}' mip 1 texel ${px} is not unit-normalized (n=[${nx.toFixed(2)},${ny.toFixed(2)},${nz.toFixed(2)}], len=${len.toFixed(3)})!`
+        );
+      }
+    }
+  }
+
+  // 3. 1GRASS_TERRAIN* nodes castShadows === true
+  if (terrainNodes.length === 0) {
+    throw new Error('Expected at least one 1GRASS_TERRAIN* mesh node!');
+  }
+  for (const tNode of terrainNodes) {
+    if (tNode.mesh!.castShadows !== true) {
+      throw new Error(`Terrain node '${tNode.name}' must have castShadows === true!`);
+    }
+  }
+
+  // 4. asphalt_edge material uses ksPerPixelAT_NM with a normal map texture
+  {
+    const edgeMat = materialByName.get('asphalt_edge');
+    if (!edgeMat) throw new Error("Missing 'asphalt_edge' material in KN5!");
+    if (edgeMat.shaderName !== 'ksPerPixelAT_NM') {
+      throw new Error(`Material 'asphalt_edge' expected shader 'ksPerPixelAT_NM', got '${edgeMat.shaderName}'!`);
+    }
+    if (!edgeMat.alphaTested) {
+      throw new Error("Material 'asphalt_edge' must have alphaTested === true!");
+    }
+    const edgeNm = edgeMat.textureMappings.find((tm) => tm.name === 'txNormal');
+    if (!edgeNm || !textureByName.has(edgeNm.texture)) {
+      throw new Error(
+        `Material 'asphalt_edge' must bind a valid txNormal texture (got ${JSON.stringify(edgeNm)})!`
+      );
+    }
+  }
+
+  // 5. World-space planar UVs (x/24, z/24) on asphalt road meshes
+  for (const node of built.kn5Scene.rootNode.children) {
+    if (!node.mesh) continue;
+    if (!node.name.startsWith('1ROAD_MAIN') && !node.name.startsWith('1ROAD_NET') && !node.name.startsWith('1ROAD_AGED')) continue;
+    const pos = node.mesh.positions;
+    const uvs = node.mesh.uvs;
+    const vCount = pos.length / 3;
+    for (let i = 0; i < vCount; i++) {
+      const expectedU = pos[i * 3] / 24.0;
+      const expectedV = pos[i * 3 + 2] / 24.0;
+      if (Math.abs(uvs[i * 2] - expectedU) > 1e-3 || Math.abs(uvs[i * 2 + 1] - expectedV) > 1e-3) {
+        throw new Error(
+          `Asphalt node '${node.name}' vertex ${i} UV (${uvs[i * 2].toFixed(3)}, ${uvs[i * 2 + 1].toFixed(3)}) does not match planar (x/24, z/24) = (${expectedU.toFixed(3)}, ${expectedV.toFixed(3)})!`
+        );
+      }
+    }
+  }
+
+  // 6. Both BLDG_WINDOWS (lit) AND BLDG_WINDOWS_DARK (unlit) nodes are generated + midday facade calibration + village lights
+  const litWinNodes = built.kn5Scene.rootNode.children.filter(
+    (n) => n.mesh && (n.name === 'BLDG_WINDOWS' || /^BLDG_WINDOWS_\d+$/.test(n.name))
+  );
+  const darkWinNodes = built.kn5Scene.rootNode.children.filter(
+    (n) => n.mesh && (n.name === 'BLDG_WINDOWS_DARK' || /^BLDG_WINDOWS_DARK_\d+$/.test(n.name))
+  );
+  if (litWinNodes.length === 0) {
+    throw new Error('Expected BLDG_WINDOWS node (lit night windows) to be generated!');
+  }
+  if (darkWinNodes.length === 0) {
+    throw new Error('Expected BLDG_WINDOWS_DARK node (dark night windows) to be generated!');
+  }
+  for (const wn of litWinNodes) {
+    const mName = built.kn5Scene.materials[wn.mesh!.materialId]?.name;
+    if (mName !== 'bldg_window_glass') {
+      throw new Error(`Node '${wn.name}' expected material 'bldg_window_glass', got '${mName}'!`);
+    }
+  }
+  for (const wn of darkWinNodes) {
+    const mName = built.kn5Scene.materials[wn.mesh!.materialId]?.name;
+    if (mName !== 'bldg_window_glass_dark') {
+      throw new Error(`Node '${wn.name}' expected material 'bldg_window_glass_dark', got '${mName}'!`);
+    }
+  }
+  for (let f = 0; f <= 5; f++) {
+    const fMat = materialByName.get(`facade_${f}`);
+    if (!fMat) throw new Error(`Missing facade_${f} material!`);
+    const amb = fMat.shaderProperties.find((p) => p.name === 'ksAmbient')?.valueA ?? 1;
+    const dif = fMat.shaderProperties.find((p) => p.name === 'ksDiffuse')?.valueA ?? 1;
+    if (amb > 0.25 || dif > 0.27) {
+      throw new Error(`Material 'facade_${f}' midday lighting too bright (ksAmbient=${amb}, ksDiffuse=${dif})!`);
+    }
+  }
+  if (!Array.isArray(built.villageLightPositions) || built.villageLightPositions.length === 0 || built.villageLightPositions.length > 80) {
+    throw new Error(
+      `Expected villageLightPositions to contain 1..80 village lights for Katerinice fixture, got ${built.villageLightPositions?.length}!`
+    );
+  }
+  console.log(
+    `Verified v0.6.0 KN5/DDS/Shaders: detailNMMult.valueB active, DXT5 asphalt_mask/base/aged/edge/marking, renormalized NM mips, terrain shadows ON, ksPerPixelAT_NM asphalt_edge, planar road UVs, BLDG_WINDOWS (${litWinNodes.length}) + BLDG_WINDOWS_DARK (${darkWinNodes.length}) split, ${built.villageLightPositions.length} village-only lights!`
+  );
+
   const outZip = path.resolve(process.cwd(), 'output', '_selftest_v3.zip');
   const zipBytes = await packageAssettoCorsaZip('selftest_v3', req, built, kn5Buf, null, outZip);
   if (!fs.existsSync(outZip) || zipBytes < 100_000) {
     throw new Error(`ZIP archive creation failed (size=${zipBytes})`);
   }
-  // Verify surfaces.ini inside ZIP does NOT define KEY=WALL (defining KEY=WALL breaks hardcoded AC 1WALL solid collision!)
   const AdmZip = (await import('adm-zip')).default;
   const z = new AdmZip(outZip);
+
+  // Verify data/lighting.ini: standard AC SUN_PITCH_ANGLE & SUN_HEADING_ANGLE, NO legacy SUN_ANGLE=
+  const lightingEntry = z.getEntry('content/tracks/selftest_v3/data/lighting.ini');
+  if (!lightingEntry) throw new Error('data/lighting.ini missing from ZIP!');
+  const lightingText = lightingEntry.getData().toString('utf8');
+  if (!/SUN_PITCH_ANGLE\s*=/i.test(lightingText) || !/SUN_HEADING_ANGLE\s*=/i.test(lightingText)) {
+    throw new Error('data/lighting.ini must contain SUN_PITCH_ANGLE and SUN_HEADING_ANGLE!');
+  }
+  if (/(^|\r?\n)\s*SUN_ANGLE\s*=/i.test(lightingText)) {
+    throw new Error('data/lighting.ini MUST NOT contain legacy SUN_ANGLE=!');
+  }
+
+  // Verify data/surfaces.ini: CSP Extended Physics, ROAD_AGED, _EXT_SURFACE_TYPE=GRAVEL, and STILL omits KEY=WALL!
   const surfEntry = z.getEntry('content/tracks/selftest_v3/data/surfaces.ini');
   if (!surfEntry) throw new Error('surfaces.ini missing from ZIP!');
   const surfText = surfEntry.getData().toString('utf8');
   if (/KEY\s*=\s*WALL/i.test(surfText)) {
     throw new Error('surfaces.ini MUST NOT contain KEY=WALL (breaks AC solid 1WALL collision)!');
   }
-  console.log('Verified: surfaces.ini omits KEY=WALL so AC hardcoded 1WALL_* solid collision is 100% active!');
+  if (!/WAV_PITCH\s*=\s*extended-0/i.test(surfText)) {
+    throw new Error('surfaces.ini must contain WAV_PITCH=extended-0 for CSP Extended Physics!');
+  }
+  if (!/KEY\s*=\s*ROAD_AGED/i.test(surfText)) {
+    throw new Error('surfaces.ini must define KEY=ROAD_AGED surface!');
+  }
+  if (!/_EXT_SURFACE_TYPE\s*=\s*GRAVEL/i.test(surfText)) {
+    throw new Error('surfaces.ini must contain _EXT_SURFACE_TYPE=GRAVEL!');
+  }
+
+  // Verify extension/ext_config.ini: Water, Double-Sided Shadows, Wind, Seasons, Window Reflections, clean RainFX & GrassFX
+  const extEntry = z.getEntry('content/tracks/selftest_v3/extension/ext_config.ini');
+  if (!extEntry) throw new Error('extension/ext_config.ini missing from ZIP!');
+  const extText = extEntry.getData().toString('utf8');
+  for (const requiredSnippet of [
+    '[Material_Water]',
+    'DOUBLESIDED_SHADOWS = 1',
+    '[WIND]',
+    'SEASON_AUTUMN',
+    'SEASON_WINTER',
+    'ksPerPixelReflection',
+    'MASK_MAIN_THRESHOLD=0.03',
+    'COLOR_SHIFT_MATERIALS=terrain_main',
+  ]) {
+    if (!extText.includes(requiredSnippet)) {
+      throw new Error(`extension/ext_config.ini missing required v0.6.0 entry: '${requiredSnippet}'!`);
+    }
+  }
+  const rainFxMatch = extText.match(/\[RAIN_FX\]([\s\S]*?)(?=\r?\n\[|$)/);
+  if (!rainFxMatch) throw new Error('extension/ext_config.ini missing [RAIN_FX] section!');
+  const rainFxSection = rainFxMatch[1];
+  for (const deadMat of ['verge_tuft', 'guardrail', 'kerb', 'retaining', 'fence', 'road_post', 'turn_chevron', 'verge_stone']) {
+    if (new RegExp(`\\b${deadMat}\\b`, 'i').test(rainFxSection)) {
+      throw new Error(`extension/ext_config.ini [RAIN_FX] still contains dead material '${deadMat}'!`);
+    }
+  }
+  if (/\b(verge_tuft|guardrail)\b/i.test(extText)) {
+    throw new Error('extension/ext_config.ini MUST NOT reference dead materials verge_tuft or guardrail!');
+  }
+  const grassFxMatch = extText.match(/\[GRASS_FX\]([\s\S]*?)(?=\r?\n\[|$)/);
+  if (!grassFxMatch) throw new Error('extension/ext_config.ini missing [GRASS_FX] section!');
+  if (/\b(asphalt_edge|shoulder|1GRAVEL_|ROAD_EDGE_DECAL)\b/i.test(grassFxMatch[1])) {
+    throw new Error('extension/ext_config.ini [GRASS_FX] must NOT occlude asphalt_edge / shoulder / 1GRAVEL_* / ROAD_EDGE_DECAL!');
+  }
+  const winNightMatch = extText.match(/\[MATERIAL_ADJUSTMENT_WINDOWS_NIGHT\]([\s\S]*?)(?=\r?\n\[|$)/);
+  if (!winNightMatch || !winNightMatch[1].includes('bldg_window_glass') || winNightMatch[1].includes('bldg_window_glass_dark')) {
+    throw new Error('extension/ext_config.ini [MATERIAL_ADJUSTMENT_WINDOWS_NIGHT] must apply ONLY to bldg_window_glass (NOT bldg_window_glass_dark)!');
+  }
+
+  // Verify data/cameras.ini: track-aimed TV cameras (not all hardcoded FORWARD=0,0,1) + WorldLaps clip/shadow/exposure settings
+  const camEntry = z.getEntry('content/tracks/selftest_v3/data/cameras.ini');
+  if (!camEntry) throw new Error('data/cameras.ini missing from ZIP!');
+  const camText = camEntry.getData().toString('utf8');
+  const forwardMatches = Array.from(camText.matchAll(/FORWARD\s*=\s*([^\r\n]+)/g)).map((m) => m[1].trim());
+  if (forwardMatches.length < 6) {
+    throw new Error(`data/cameras.ini expected at least 6 cameras, found ${forwardMatches.length}!`);
+  }
+  const nonDefaultForwards = forwardMatches.filter((f) => {
+    const parts = f.split(',').map((s) => Number(s.trim()));
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+      throw new Error(`Invalid camera FORWARD vector: '${f}'`);
+    }
+    const len = Math.hypot(parts[0], parts[1], parts[2]);
+    if (Math.abs(len - 1.0) > 0.02) {
+      throw new Error(`Camera FORWARD vector not unit-length: '${f}' (len=${len.toFixed(4)})`);
+    }
+    return !(Math.abs(parts[0]) < 1e-4 && Math.abs(parts[1]) < 1e-4 && Math.abs(parts[2] - 1) < 1e-4);
+  });
+  if (nonDefaultForwards.length === 0) {
+    throw new Error('data/cameras.ini cameras are all hardcoded FORWARD=0,0,1 (not track-aimed)!');
+  }
+  for (const camProp of ['FAR_PLANE=35000', 'SHADOW_SPLIT0=50', 'SHADOW_SPLIT1=100', 'SHADOW_SPLIT2=380', 'MIN_EXPOSURE=0.2', 'MAX_EXPOSURE=0.45']) {
+    if (!camText.includes(camProp)) {
+      throw new Error(`data/cameras.ini missing expected WorldLaps camera setting '${camProp}'!`);
+    }
+  }
+
+  console.log(
+    `Verified v0.6.0 ZIP configs: lighting.ini (SUN_PITCH/HEADING), surfaces.ini (extended-0 + ROAD_AGED + GRAVEL, 0 KEY=WALL), ext_config.ini (Water/Shadows/Wind/Seasons/Reflections, clean RainFX/GrassFX), cameras.ini (${forwardMatches.length} aimed cameras)!`
+  );
   console.log(`ZIP package created successfully: ${outZip} (${(zipBytes / 1024).toFixed(1)} KB)`);
   fs.unlinkSync(outZip);
 

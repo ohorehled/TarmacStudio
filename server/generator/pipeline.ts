@@ -9,9 +9,14 @@ import {
 } from '../../shared/types.js';
 import { fetchOsmData, reverseGeocode } from '../services/osm.js';
 import { ElevationProvider } from '../services/elevation.js';
-import { fetchSatelliteTexture, SatelliteTexture } from '../services/satellite.js';
+import { expandBoundsByMeters, fetchSatelliteTexture, SatelliteTexture } from '../services/satellite.js';
 import { generateTrackTextures } from './textures.js';
-import { buildTerrainMultilayerMask, buildTrackGeometry, extractTrackVillageNames } from './geometry.js';
+import {
+  buildTerrainMultilayerMask,
+  buildTrackGeometry,
+  extractTrackVillageNames,
+  TERRAIN_PAD_METERS,
+} from './geometry.js';
 import { validateTrackGeometryIntegrity } from './validator.js';
 import { validateKn5Buffer, writeKn5Buffer } from './kn5Writer.js';
 import { packageAssettoCorsaZip } from './acPackager.js';
@@ -113,15 +118,23 @@ export function startTrackGenerationJob(req: TrackGenerationRequest): Generation
       );
       pushLog(`Zvolený biom & charakter tratě: ${biome.label}`);
 
+      const paddedTerrainBounds = expandBoundsByMeters(req.bounds, TERRAIN_PAD_METERS);
       let satellite: SatelliteTexture | null = null;
       if (req.options.includeSatelliteTexture) {
         setStage(30, 'Stahuji HD ortofoto terénu (ČÚZK ČR / Esri)...');
-        satellite = await fetchSatelliteTexture(req.bounds, 2048, pushLog);
+        satellite = await fetchSatelliteTexture(paddedTerrainBounds, 2048, pushLog);
       }
 
-      setStage(45, 'Vytvářím RGBA masku krajiny, obecní cedule, značky a CC0 PBR DDS textury...');
-      const terrainMaskSize = 256;
-      const terrainMaskRgba = buildTerrainMultilayerMask(req, osm, elevation, terrainMaskSize, satellite);
+      setStage(45, 'Vytvářím 512×512 RGBA masku krajiny, obecní cedule, značky a CC0 PBR DDS textury...');
+      const terrainMaskSize = 512;
+      const terrainMaskRgba = buildTerrainMultilayerMask(
+        req,
+        osm,
+        elevation,
+        terrainMaskSize,
+        satellite,
+        TERRAIN_PAD_METERS
+      );
       const villageNames = extractTrackVillageNames(osm, req);
       const texSet = generateTrackTextures(satellite, terrainMaskRgba, terrainMaskSize, biome, villageNames);
 

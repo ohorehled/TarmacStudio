@@ -17,7 +17,7 @@ Převádí libovolnou reálnou oblast nebo silniční trasu z mapy na plně hrat
 - **Výstup:** binární `.kn5` (verze 5), `ai/fast_lane.ai`, `data/surfaces.ini`, `data/lighting.ini`, `data/cameras.ini`, `extension/ext_config.ini` (Custom Shaders Patch: GrassFX, RainFX, noční svícení oken, kalibrace materiálů), `ui/ui_track.json` + `.zip` pro Content Manager a **1-Click instalace** přímo do složky Assetto Corsy.
 - **Auto-updater:** `electron-updater` přes GitHub Releases.
 - **Repozitář:** `https://github.com/ohorehled/TarmacStudio`
-- **Aktuální vydaná verze:** **`v0.5.1`**
+- **Aktuální vydaná verze:** **`v0.6.0`**
 
 ---
 
@@ -115,6 +115,11 @@ Převádí libovolnou reálnou oblast nebo silniční trasu z mapy na plně hrat
   - **Plně 3D větvené stromy s jemným CC0 listím:** nahrazeny ploché „kartonové“ X-plochy a čtvercový strop koruny za skutečné 3D kmeny a 3D větve (`TREE_BRANCHES`, `TREE_BRANCHES_BIRCH`) s jemnými vzdušnými trsy listí (CC0 textury s drobnými lístky 11–26 px a prosvítajícím nebem) a kalibrovaným `ksTree` osvětlením podle WorldLaps (`ksAmbient=0.34`, `ksDiffuse=0.16`).
   - **Čisté mosty a přirozené potoky:** 3D mostní zídky jen u explicitních `bridge=yes` nebo širokých řek (`>= 8 m`), zvětralý tmavě šedý beton místo světlé omítky, a tmavá zemitá voda potoků zapuštěná `-42 cm` do koryta místo azurové „bazénové“ vody.
   - **Maximální detail terénu natvrdo:** odstraněn přepínač „Detail terénu“ z UI, generátor vždy používá nejvyšší adaptivní rozlišení (`3,5 m` krok, až `460 × 460` mřížka).
+- **`v0.6.0`** — **Fáze 1: Oprava AC/CSP shaderů, terénních UV, stínů, vody, větru a fyziky:**
+  - **Asfalt & DDS opravný balík (`ddsEncoder.ts`, `textures.ts`, `geometry.ts`):** opraven `detailNMMult.valueB` (`[18,18]`, `[22,22]`, `[tileMult,tileMult]`) takže normal mapy asfaltu a terénu konečně fungují; přepnuto `asphalt_mask.dds` (512×512 izotropní 4-kanálová maska, `R+G+B+A=255`), `asphalt_base.dds` a `asphalt_aged.dds` na **DXT5** s organickou Fresnel alfou `[64..98]` (konec 2× přepálení a plastového lesku); 4 odlišné detaily zrna asfaltu; **world-space planární UV** `(x/24, z/24)` bez švů v křižovatkách; normal-mapovaná krajnice `asphalt_edge` (`ksPerPixelAT_NM`); re-normalizované mipmapy všech normal map + 4×4 Bayer dithering v DXT1.
+  - **Terén, stíny a čáry:** ortofoto a `512×512` měkce rozostřená maska (`terrain_mask.dds`) pokrývají i `±180 m` přesah terénu (konec rozmazaného prstence kolem mapy); `1GRASS_TERRAIN` má `castShadows: true`; silniční značení sníženo na `+6 mm` se zvětralou DXT5 texturou a automatickou plnou čarou v ostrých zatáčkách.
+  - **Domy & noční světla:** zklidněné polední fasády (`ksAmbient=0.21, ksDiffuse=0.25`), 2×2 atlas oken se záclonami/žaluziemi, zrcadlová okna (`ksPerPixelReflection`), realistické rozdělení `BLDG_WINDOWS` (~45 % svítí v noci) vs `BLDG_WINDOWS_DARK` (~55 % tma) a noční pouliční světla `[LIGHT_*]` jen v obcích (0 světel v lese).
+  - **CSP & fyzika (`acPackager.ts`):** živá zvlněná voda `[Material_Water]`, vítr na stromech `[WIND]`, `DOUBLESIDED_SHADOWS = 1`, funkční `SEASON_AUTUMN` / `SEASON_WINTER`, opravené `lighting.ini` (`SUN_PITCH_ANGLE` / `SUN_HEADING_ANGLE`), TV kamery mířící na trať (`cameras.ini`), vyladěný `[GRASS_FX]` + `[RAIN_FX]` a `surfaces.ini` s `WAV_PITCH=extended-0`, `KEY=ROAD_AGED` a `_EXT_SURFACE_TYPE=GRAVEL` (stále bez `KEY=WALL`).
 
 ---
 

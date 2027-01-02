@@ -197,100 +197,196 @@ function buildPreviewPng(built: BuiltTrackResult, satellite: SatelliteTexture | 
 }
 
 function buildSurfacesIni(): string {
-  return `[SURFACE_0]
-KEY=ROAD
-FRICTION=0.98
-DAMPING=0
-WAV=
-WAV_PITCH=0
-FF_EFFECT=NULL
-DIRT_ADDITIVE=0
-IS_VALID_TRACK=1
-BLACK_FLAG_TIME=0
-SIN_HEIGHT=0
-SIN_LENGTH=0
-IS_PITLANE=0
-VIBRATION_GAIN=0
-VIBRATION_LENGTH=0
-
-[SURFACE_1]
-KEY=KERB
-FRICTION=0.92
-DAMPING=0
-WAV=kerb.wav
-WAV_PITCH=1.0
-FF_EFFECT=1
-DIRT_ADDITIVE=0
-IS_VALID_TRACK=1
-BLACK_FLAG_TIME=0
-SIN_HEIGHT=0
-SIN_LENGTH=0
-IS_PITLANE=0
-VIBRATION_GAIN=0.35
-VIBRATION_LENGTH=0.8
-
-[SURFACE_2]
-KEY=GRAVEL
-FRICTION=0.72
-DAMPING=0.05
-WAV=sand.wav
-WAV_PITCH=0.95
-FF_EFFECT=1
-DIRT_ADDITIVE=0.8
-IS_VALID_TRACK=1
-BLACK_FLAG_TIME=0
-SIN_HEIGHT=0.012
-SIN_LENGTH=0.8
-IS_PITLANE=0
-VIBRATION_GAIN=0.22
-VIBRATION_LENGTH=0.55
-
-[SURFACE_3]
-KEY=GRASS
-FRICTION=0.60
-DAMPING=0.08
-WAV=grass.wav
-WAV_PITCH=0.9
-FF_EFFECT=NULL
-DIRT_ADDITIVE=1.0
-IS_VALID_TRACK=0
-BLACK_FLAG_TIME=0
-SIN_HEIGHT=0.025
-SIN_LENGTH=1.0
-IS_PITLANE=0
-VIBRATION_GAIN=0.20
-VIBRATION_LENGTH=0.6
-
-[SURFACE_4]
-KEY=WATER
-FRICTION=0.25
-DAMPING=1.0
-WAV=
-WAV_PITCH=0
-FF_EFFECT=NULL
-DIRT_ADDITIVE=0
-IS_VALID_TRACK=0
-BLACK_FLAG_TIME=0
-SIN_HEIGHT=0
-SIN_LENGTH=0
-IS_PITLANE=0
-VIBRATION_GAIN=0
-VIBRATION_LENGTH=0
-`;
+  // CRITICAL AC INVARIANT: Never define KEY=WALL here!
+  // Defining a surface with KEY for walls overrides AC's hardcoded solid collision on 1WALL_* meshes.
+  return [
+    '[SURFACE_0]',
+    'KEY=ROAD',
+    'FRICTION=0.98',
+    'DAMPING=0',
+    'WAV=',
+    'WAV_PITCH=extended-0',
+    'FF_EFFECT=NULL',
+    'DIRT_ADDITIVE=0',
+    'IS_VALID_TRACK=1',
+    'BLACK_FLAG_TIME=0',
+    'SIN_HEIGHT=0',
+    'SIN_LENGTH=0',
+    'IS_PITLANE=0',
+    'VIBRATION_GAIN=0',
+    'VIBRATION_LENGTH=0',
+    '',
+    '[SURFACE_1]',
+    'KEY=ROAD_AGED',
+    'FRICTION=0.95',
+    'DAMPING=0',
+    'WAV=',
+    'WAV_PITCH=extended-0',
+    'FF_EFFECT=NULL',
+    'DIRT_ADDITIVE=0.02',
+    'IS_VALID_TRACK=1',
+    'BLACK_FLAG_TIME=0',
+    'SIN_HEIGHT=0.0010',
+    'SIN_LENGTH=1.2',
+    'IS_PITLANE=0',
+    'VIBRATION_GAIN=0.025',
+    'VIBRATION_LENGTH=0.45',
+    '',
+    '[SURFACE_2]',
+    'KEY=KERB',
+    'FRICTION=0.92',
+    'DAMPING=0',
+    'WAV=kerb.wav',
+    'WAV_PITCH=1.0',
+    'FF_EFFECT=1',
+    'DIRT_ADDITIVE=0',
+    'IS_VALID_TRACK=1',
+    'BLACK_FLAG_TIME=0',
+    'SIN_HEIGHT=0',
+    'SIN_LENGTH=0',
+    'IS_PITLANE=0',
+    'VIBRATION_GAIN=0.35',
+    'VIBRATION_LENGTH=0.8',
+    '',
+    '[SURFACE_3]',
+    'KEY=GRAVEL',
+    'FRICTION=0.72',
+    'DAMPING=0.05',
+    'WAV=sand.wav',
+    'WAV_PITCH=0.95',
+    'FF_EFFECT=1',
+    'DIRT_ADDITIVE=0.8',
+    'IS_VALID_TRACK=1',
+    'BLACK_FLAG_TIME=0',
+    'SIN_HEIGHT=0.012',
+    'SIN_LENGTH=0.8',
+    'IS_PITLANE=0',
+    'VIBRATION_GAIN=0.22',
+    'VIBRATION_LENGTH=0.55',
+    '_EXT_SURFACE_TYPE=GRAVEL',
+    '',
+    '[SURFACE_4]',
+    'KEY=DIRT',
+    'FRICTION=0.76',
+    'DAMPING=0.01',
+    'WAV=sand.wav',
+    'WAV_PITCH=0',
+    'FF_EFFECT=NULL',
+    'DIRT_ADDITIVE=0.8',
+    'IS_VALID_TRACK=0',
+    'BLACK_FLAG_TIME=0',
+    'SIN_HEIGHT=0.015',
+    'SIN_LENGTH=0.8',
+    'IS_PITLANE=0',
+    'VIBRATION_GAIN=0.20',
+    'VIBRATION_LENGTH=0.50',
+    '_EXT_SURFACE_TYPE=GRAVEL',
+    '',
+    '[SURFACE_5]',
+    'KEY=GRASS',
+    'FRICTION=0.60',
+    'DAMPING=0.08',
+    'WAV=grass.wav',
+    'WAV_PITCH=0.9',
+    'FF_EFFECT=NULL',
+    'DIRT_ADDITIVE=1.0',
+    'IS_VALID_TRACK=0',
+    'BLACK_FLAG_TIME=0',
+    'SIN_HEIGHT=0.025',
+    'SIN_LENGTH=1.0',
+    'IS_PITLANE=0',
+    'VIBRATION_GAIN=0.20',
+    'VIBRATION_LENGTH=0.6',
+    '',
+    '[SURFACE_6]',
+    'KEY=WATER',
+    'FRICTION=0.25',
+    'DAMPING=1.0',
+    'WAV=',
+    'WAV_PITCH=0',
+    'FF_EFFECT=NULL',
+    'DIRT_ADDITIVE=0',
+    'IS_VALID_TRACK=0',
+    'BLACK_FLAG_TIME=0',
+    'SIN_HEIGHT=0',
+    'SIN_LENGTH=0',
+    'IS_PITLANE=0',
+    'VIBRATION_GAIN=0',
+    'VIBRATION_LENGTH=0',
+    '',
+  ].join('\r\n');
 }
 
 function buildLightingIni(): string {
-  return `[LIGHTING]
-SUN_ANGLE=36.0
-TIME_MULT=1.0
-CLOUD_SPEED=0.2
-SUN_PITCH_ANGLE=44.0
-`;
+  // Standard AC sun angles aligned with +X=East, -Z=North local projection for accurate Pure/Sol geography
+  return [
+    '[LIGHTING]',
+    'SUN_PITCH_ANGLE=45',
+    'SUN_HEADING_ANGLE=0',
+    'TIME_MULT=1.0',
+    'CLOUD_SPEED=0.2',
+    '',
+  ].join('\r\n');
 }
 
 function buildCamerasIni(built: BuiltTrackResult): string {
-  const pathPts = built.routePath;
-  const camCount = Math.min(8, Math.max(1, Math.floor(pathPts.length / 20)));
+  type Pt3 = { x: number; y: number; z: number };
+
+  let pts: Pt3[];
+  if (built.spine3D.length >= 2) {
+    pts = built.spine3D;
+  } else if (built.routePath.length >= 2) {
+    pts = built.routePath.map((p) => ({ x: p[0], y: p[1], z: p[2] }));
+  } else {
+    const b = built.boundsMeters;
+    const cx = (b.minX + b.maxX) * 0.5;
+    const cz = (b.minZ + b.maxZ) * 0.5;
+    const cy = (b.minY + b.maxY) * 0.5;
+    const span = Math.max(60, Math.min(300, Math.hypot(b.maxX - b.minX, b.maxZ - b.minZ) * 0.4));
+    pts = [
+      { x: cx - span * 0.5, y: cy, z: cz },
+      { x: cx + span * 0.5, y: cy, z: cz },
+    ];
+  }
+
+  // Precompute cumulative arc-length along the route
+  const cumDist: number[] = [0];
+  for (let i = 1; i < pts.length; i++) {
+    const d = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y, pts[i].z - pts[i - 1].z);
+    cumDist.push(cumDist[i - 1] + d);
+  }
+  const totalLen = Math.max(1, cumDist[cumDist.length - 1]);
+
+  // Emit one track-aimed TV camera roughly every 200-250 m (clamped to [6, 36])
+  const camCount = Math.min(36, Math.max(6, Math.round(totalLen / 225)));
+
+  const sampleAtDist = (distRaw: number): { x: number; y: number; z: number; tx: number; tz: number } => {
+    const d = Math.max(0, Math.min(totalLen, distRaw));
+    let lo = 0;
+    let hi = cumDist.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cumDist[mid] <= d) lo = mid;
+      else hi = mid;
+    }
+    const segLen = Math.max(1e-6, cumDist[hi] - cumDist[lo]);
+    const t = Math.max(0, Math.min(1, (d - cumDist[lo]) / segLen));
+    const a = pts[lo];
+    const b = pts[hi];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const hLen = Math.hypot(dx, dz);
+    return {
+      x: a.x + dx * t,
+      y: a.y + (b.y - a.y) * t,
+      z: a.z + dz * t,
+      tx: hLen > 1e-5 ? dx / hLen : 0,
+      tz: hLen > 1e-5 ? dz / hLen : 1,
+    };
+  };
+
+  const segSpan = totalLen / camCount;
+  const latDist = Math.max(10.5, (built.mainRouteHalfWidth || 3.5) + 7.5);
   const lines = [
     '[HEADER]',
     'VERSION=3',
@@ -300,35 +396,79 @@ function buildCamerasIni(built: BuiltTrackResult): string {
   ];
 
   for (let i = 0; i < camCount; i++) {
-    const idx = Math.min(pathPts.length - 1, Math.floor((i / camCount) * pathPts.length));
-    const p = pathPts[idx] ?? [0, 2, 0];
     const inPt = i / camCount;
     const outPt = (i + 1) / camCount;
+    const midDist = ((i + 0.5) / camCount) * totalLen;
+    const target = sampleAtDist(midDist);
+
+    // Choose outside of curves for clear apex sightlines, alternating sides on straights
+    const lookSpan = Math.min(25, Math.max(8, segSpan * 0.2));
+    const sPrev = sampleAtDist(Math.max(0, midDist - lookSpan));
+    const sNext = sampleAtDist(Math.min(totalLen, midDist + lookSpan));
+    const turn = sPrev.tx * sNext.tz - sPrev.tz * sNext.tx;
+    const side = Math.abs(turn) > 0.06 ? (turn < 0 ? 1 : -1) : i % 2 === 0 ? 1 : -1;
+
+    // Position camera slightly down-route and laterally offset so it aims across the track apex/midpoint
+    const lead = Math.min(28, segSpan * 0.22);
+    const camAnchor = sampleAtDist(Math.min(totalLen, midDist + lead));
+    const rx = -camAnchor.tz;
+    const rz = camAnchor.tx;
+    const camX = camAnchor.x + rx * side * latDist;
+    const camZ = camAnchor.z + rz * side * latDist;
+    const sampledGround =
+      typeof built.sampleCarvedTerrainY === 'function' ? built.sampleCarvedTerrainY(camX, camZ) : camAnchor.y;
+    const groundY = Number.isFinite(sampledGround) ? sampledGround : camAnchor.y;
+    const camY = Math.max(camAnchor.y + 5.2, target.y + 4.8, groundY + 3.8);
+
+    // Compute exact orthonormal FORWARD & UP vectors aimed at track apex/midpoint at car height
+    const aimDx = target.x - camX;
+    const aimDy = target.y + 1.2 - camY;
+    const aimDz = target.z - camZ;
+    const aimLen = Math.hypot(aimDx, aimDy, aimDz) || 1;
+    const fx = aimDx / aimLen;
+    const fy = aimDy / aimLen;
+    const fz = aimDz / aimLen;
+
+    // Gram-Schmidt orthogonalized world-up (0, 1, 0) perpendicular to FORWARD
+    let ux = -fx * fy;
+    let uy = 1 - fy * fy;
+    let uz = -fz * fy;
+    const uLen = Math.hypot(ux, uy, uz);
+    if (uLen > 1e-4) {
+      ux /= uLen;
+      uy /= uLen;
+      uz /= uLen;
+    } else {
+      ux = 0;
+      uy = 1;
+      uz = 0;
+    }
+
     lines.push(
       `[CAMERA_${i}]`,
-      `NAME=TV_CAM_${i}`,
-      `POSITION=${(p[0] + 12).toFixed(2)},${(p[1] + 4.5).toFixed(2)},${(p[2] + 12).toFixed(2)}`,
-      'FORWARD=0,0,1',
-      'UP=0,1,0',
-      'MIN_FOV=18',
-      'MAX_FOV=55',
-      `IN_POINT=${inPt.toFixed(3)}`,
-      `OUT_POINT=${outPt.toFixed(3)}`,
-      'SHADOW_SPLIT0=1.8',
-      'SHADOW_SPLIT1=20',
-      'SHADOW_SPLIT2=180',
-      'NEAR_PLANE=0.1',
-      'FAR_PLANE=2500',
-      'MIN_EXPOSURE=0',
-      'MAX_EXPOSURE=10000',
-      'DOF_FACTOR=10',
-      'DOF_RANGE=10000',
-      'DOF_FOCUS=0',
+      `NAME=TV_CAM_${String(i).padStart(2, '0')}`,
+      `POSITION=${camX.toFixed(3)},${camY.toFixed(3)},${camZ.toFixed(3)}`,
+      `FORWARD=${fx.toFixed(5)},${fy.toFixed(5)},${fz.toFixed(5)}`,
+      `UP=${ux.toFixed(5)},${uy.toFixed(5)},${uz.toFixed(5)}`,
+      'MIN_FOV=8',
+      'MAX_FOV=42',
+      `IN_POINT=${i === 0 ? '0' : inPt.toFixed(5)}`,
+      `OUT_POINT=${i === camCount - 1 ? '1' : outPt.toFixed(5)}`,
+      'SHADOW_SPLIT0=50',
+      'SHADOW_SPLIT1=100',
+      'SHADOW_SPLIT2=380',
+      'NEAR_PLANE=1',
+      'FAR_PLANE=35000',
+      'MIN_EXPOSURE=0.2',
+      'MAX_EXPOSURE=0.45',
+      'DOF_FACTOR=1',
+      'DOF_RANGE=250',
+      'DOF_FOCUS=20',
       'DOF_MANUAL=0',
       'SPLINE=',
       'SPLINE_ROTATION=0',
-      'FOV_GAMMA=1',
-      'SPLINE_ANIMATION_LENGTH=15',
+      'FOV_GAMMA=0.5',
+      'SPLINE_ANIMATION_LENGTH=10',
       'IS_FIXED=0',
       ''
     );
@@ -341,9 +481,20 @@ function buildCspExtConfig(req: TrackGenerationRequest, built: BuiltTrackResult)
   const lon = ((req.bounds.west + req.bounds.east) * 0.5).toFixed(4);
   const b = built.biome;
 
+  // Realistic biome-calibrated GrassFX blade height (2.4-2.8 for Central European / rural stages) & tidiness (0.28-0.35)
+  const grassShapeSize = Math.min(2.8, Math.max(b.id === 'urban' ? 2.0 : 2.4, b.grassShapeSize));
+  const grassShapeTidyByBiome: Record<typeof b.id, number> = {
+    central_europe: 0.30,
+    alpine: 0.28,
+    japan_touge: 0.30,
+    mediterranean: 0.32,
+    urban: 0.35,
+  };
+  const grassShapeTidy = grassShapeTidyByBiome[b.id] ?? 0.30;
+
   const lines = [
-    '; WorldLaps-calibrated Custom Shaders Patch configuration generated by TrackForge AC v3.0',
-    '[INCLUDE: common/conditions.ini]',
+    '; WorldLaps-calibrated Custom Shaders Patch configuration generated by TarmacStudio (v0.6.0)',
+    '[INCLUDE: common/conditions.ini, common/materials_track.ini]',
     '',
     '[LIGHTING]',
     'LIT_MULT=1',
@@ -356,21 +507,34 @@ function buildCspExtConfig(req: TrackGenerationRequest, built: BuiltTrackResult)
     `LONGITUDE=${lon}`,
     'SUPPORTS_WIND=1',
     '',
+    '[TRACK_ADJUSTMENTS]',
+    'DOUBLESIDED_SHADOWS = 1',
+    '',
+    '[WIND]',
+    'DYNAMIC_FLAGS = AUTO',
+    '',
+    '; Live animated rippling & sky-reflecting CSP creek/pond water',
+    '[Material_Water]',
+    'Materials = water',
+    'Type = POND',
+    'UseRecommendedTextures = 1',
+    '',
     '; WorldLaps-calibrated GrassFX growing flush right up to ragged asphalt edges (strictly off asphalt, buildings & water)',
     '[GRASS_FX]',
     'GRASS_MATERIALS=terrain_main',
-    'OCCLUDING_MATERIALS=asphalt, asphalt_aged, markings, kerb, bridge_concrete, water, bldg_plinth, facade_0, facade_1, facade_2, facade_3, facade_4, facade_5',
-    'OCCLUDING_MESHES=1ROAD_*, 1KERB_*, ROAD_MARKINGS*, 1WALL_*, BRIDGE_DECK*, WATER_SURFACE*',
-    'MASK_BLUR=0.35',
-    'MASK_MAIN_THRESHOLD=-1',
-    'MASK_RED_THRESHOLD=0',
+    'OCCLUDING_MATERIALS=asphalt, asphalt_aged, markings, bridge_concrete, water, bldg_plinth, facade_0, facade_1, facade_2, facade_3, facade_4, facade_5',
+    'OCCLUDING_MESHES=1ROAD_*, ROAD_MARKINGS*, 1WALL_*, BRIDGE_DECK*, WATER_SURFACE*',
+    'MASK_BLUR=0.85',
+    'MASK_MAIN_THRESHOLD=0.03',
+    'MASK_RED_THRESHOLD=0.05',
     `TEXTURE_BRIGHTNESS=${b.grassBrightness.toFixed(2)}`,
-    'MASK_MIN_LUMINANCE=0.004',
+    'MASK_MIN_LUMINANCE=0.012',
     'MASK_MAX_LUMINANCE=0.68',
-    `SHAPE_SIZE=${Math.min(1.8, b.grassShapeSize).toFixed(1)}`,
-    'SHAPE_TIDY=0.42',
+    'COLOR_SHIFT_MATERIALS=terrain_main',
+    `SHAPE_SIZE=${grassShapeSize.toFixed(1)}`,
+    `SHAPE_TIDY=${grassShapeTidy.toFixed(2)}`,
     'SHAPE_CUT=0',
-    'SHAPE_WIDTH=0.90',
+    'SHAPE_WIDTH=0.95',
     'TEXTURE=grass_fx/highlands.dds',
     'TEXTURE_GRID=8, 3',
     'TEXTURE_BASE_CHANCE=1',
@@ -386,15 +550,15 @@ function buildCspExtConfig(req: TrackGenerationRequest, built: BuiltTrackResult)
     '',
     '[RAIN_FX]',
     'PUDDLES_MATERIALS=asphalt, asphalt_aged',
-    'PUDDLES_AMOUNT=0.6',
-    'SOAKING_MATERIALS=kerb, retaining, bridge_concrete, bldg_plinth, bldg_chimney, facade_0, facade_1, facade_2, facade_3, facade_4, facade_5',
-    'ROUGH_MATERIALS=terrain_main, shoulder, verge_stone, verge_tuft',
-    'SMOOTH_MATERIALS=water, guardrail, fence, gantry, road_post, turn_chevron',
+    'PUDDLES_AMOUNT=0.65',
+    'SOAKING_MATERIALS=asphalt, asphalt_aged, asphalt_edge, bridge_concrete, bldg_plinth, bldg_chimney, bldg_trim, bldg_door, facade_0, facade_1, facade_2, facade_3, facade_4, facade_5, roof_tile, roof_slate',
+    'ROUGH_MATERIALS=terrain_main',
+    'SMOOTH_MATERIALS=water, bldg_window_glass, bldg_window_glass_dark, bldg_metal, gantry',
     'LINES_MATERIALS=markings',
     '',
     '; WorldLaps-calibrated ksTree foliage & asphalt lighting (natural soft volume, never black or neon!)',
     '[MATERIAL_ADJUSTMENT_FOLIAGE]',
-    'MATERIALS=nt_leaves_decid, nt_leaves_decid_dark, nt_leaves_pine, nt_leaves_bush, verge_tuft',
+    'MATERIALS=nt_leaves_decid, nt_leaves_decid_dark, nt_leaves_pine, nt_leaves_bush',
     'KEY_0=ksAmbient',
     'VALUE_0=0.34',
     'KEY_1=ksDiffuse',
@@ -407,28 +571,75 @@ function buildCspExtConfig(req: TrackGenerationRequest, built: BuiltTrackResult)
     'KEY_1=ksSpecularEXP',
     'VALUE_1=8',
     '',
-    '; Warm lit village & city windows at night (ONLY glazing glows, clean plaster walls stay dark!)',
+    '; Seasonal material adjustments for Pure / Sol Autumn & Winter presets',
+    '[MATERIAL_ADJUSTMENT_SEASON_AUTUMN_FOLIAGE]',
+    'ACTIVE=1',
+    'DESCRIPTION=Autumn deciduous foliage and undergrowth coloration',
+    'MATERIALS=nt_leaves_decid, nt_leaves_decid_dark, nt_leaves_bush',
+    'KEY_0=seasonAutumn',
+    'VALUE_0=0.85',
+    'OFF_VALUE_0=ORIGINAL',
+    'CONDITION=SEASON_AUTUMN',
+    '',
+    '[MATERIAL_ADJUSTMENT_SEASON_AUTUMN_TERRAIN]',
+    'ACTIVE=1',
+    'DESCRIPTION=Autumn terrain and conifer seasonal hue shift',
+    'MATERIALS=terrain_main, nt_leaves_pine',
+    'KEY_0=seasonAutumn',
+    'VALUE_0=0.40',
+    'OFF_VALUE_0=ORIGINAL',
+    'CONDITION=SEASON_AUTUMN',
+    '',
+    '[MATERIAL_ADJUSTMENT_SEASON_WINTER_NATURE]',
+    'ACTIVE=1',
+    'DESCRIPTION=Winter snow and frost on terrain and foliage',
+    'MATERIALS=terrain_main, nt_leaves_decid, nt_leaves_decid_dark, nt_leaves_bush, nt_leaves_pine',
+    'KEY_0=seasonWinter',
+    'VALUE_0=0.95',
+    'OFF_VALUE_0=ORIGINAL',
+    'CONDITION=SEASON_WINTER',
+    '',
+    '[MATERIAL_ADJUSTMENT_SEASON_WINTER_ROOFS]',
+    'ACTIVE=1',
+    'DESCRIPTION=Winter snow accumulation on village roofs',
+    'MATERIALS=roof_tile, roof_slate',
+    'KEY_0=seasonWinter',
+    'VALUE_0=0.85',
+    'OFF_VALUE_0=ORIGINAL',
+    'CONDITION=SEASON_WINTER',
+    '',
+    '; Daytime reflective window glass (Fresnel sky reflections on both lit and dark panes)',
+    '[SHADER_REPLACEMENT_WINDOWS]',
+    'MATERIALS=bldg_window_glass, bldg_window_glass_dark',
+    'SHADER=ksPerPixelReflection',
+    'PROP_0=fresnelC, 0.06',
+    'PROP_1=fresnelMaxLevel, 0.80',
+    'PROP_2=fresnelEXP, 3.5',
+    'PROP_3=ksAmbient, 0.25',
+    'PROP_4=ksDiffuse, 0.20',
+    'PROP_5=ksSpecular, 0.65',
+    'PROP_6=ksSpecularEXP, 80',
+    '',
+    '; Warm lit village & city windows at night (~45% lit panes glow warmly; bldg_window_glass_dark stays dark reflective glass)',
     '[MATERIAL_ADJUSTMENT_WINDOWS_NIGHT]',
     'MATERIALS=bldg_window_glass',
     'KEY_0=ksEmissive',
     'VALUE_0=0.45, 0.36, 0.22',
-    'CONDITION=NIGHT_SMOOTH',
-    '',
-    '[MATERIAL_ADJUSTMENT_SIGNS_NIGHT]',
-    'MATERIALS=turn_chevron, road_post, village_sign, road_sign',
-    'KEY_0=ksEmissive',
-    'VALUE_0=0.28, 0.28, 0.28',
+    'OFF_VALUE_0=0, 0, 0',
     'CONDITION=NIGHT_SMOOTH',
     '',
   ];
 
-  built.lampPositions.slice(0, 120).forEach((pos, idx) => {
+  // Restrict night streetlamp spotlights exclusively to village/settlement areas (zero floating forest spotlights!)
+  const villageLights = built.villageLightPositions ?? [];
+
+  villageLights.slice(0, 80).forEach((pos, idx) => {
     lines.push(
       `[LIGHT_${idx}]`,
       'DESCRIPTION=streetlamp',
-      `POSITION=${pos[0].toFixed(2)}, ${pos[1].toFixed(2)}, ${pos[2].toFixed(2)}`,
+      `POSITION=${pos.x.toFixed(2)}, ${pos.y.toFixed(2)}, ${pos.z.toFixed(2)}`,
       'COLOR=255, 214, 170, 0.05',
-      'RANGE=24',
+      'RANGE=22',
       'RANGE_GRADIENT_OFFSET=0.2',
       'SPOT=150',
       'SPOT_SHARPNESS=0.5',

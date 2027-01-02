@@ -26,6 +26,8 @@ import {
   makeDummyTransform,
 } from './kn5Writer.js';
 
+export const TERRAIN_PAD_METERS = 180;
+
 interface Vec2 {
   x: number;
   z: number;
@@ -253,9 +255,9 @@ function addJunctionApron(
   }
   if (clean.length < 3) return;
 
-  const centerIdx = acc.addVertex(cx, y, cz, 0, 1, 0, 0.5, 0.5, 1, 0, 0);
+  const centerIdx = acc.addVertex(cx, y, cz, 0, 1, 0, cx / 24.0, cz / 24.0, 1, 0, 0);
   const ringIdx = clean.map((p) =>
-    acc.addVertex(p.x, y, p.z, 0, 1, 0, 0.5 + (p.x - cx) / 10, 0.5 + (p.z - cz) / 10, 1, 0, 0)
+    acc.addVertex(p.x, y, p.z, 0, 1, 0, p.x / 24.0, p.z / 24.0, 1, 0, 0)
   );
   // In AC right-handed (X right, Y up, Z forward), ascending atan2(z, x) goes clockwise from +Y;
   // check cross product Y = e1z*e2x - e1x*e2z > 0 to guarantee 100% upward +Y normals!
@@ -962,14 +964,15 @@ function addRoadRibbon(
   shoulderOuterVertIndices?: number[],
   bridgeSupportSites?: BridgeSupportSite[],
   isInJunction?: (x: number, z: number) => boolean,
-  roadLayer = 0
+  roadLayer = 0,
+  useWorldPlanarUv = true
 ): number {
   if (pts.length < 2) return 0;
 
   const isLoop = closed && pts.length >= 3;
   const ringCount = isLoop ? pts.length + 1 : pts.length;
   const halfW = width * 0.5;
-  const edgeW = 0.55; // Ragged feathered asphalt_edge blending straight into flush grass!
+  const edgeW = 0.62; // Ragged normal-mapped feathered asphalt_edge blending straight into flush grass!
   const shoulderW = 0.65; // Subtle flush earth verge only where needed (zero wide brown ramps!)
   const defaultShoulderDrop = -0.14;
   let totalDist = 0;
@@ -993,7 +996,17 @@ function addRoadRibbon(
   const rightKerbInner: number[] = [];
   const rightKerbOuter: number[] = [];
 
-  const segMeta: Array<{ p: Vec3; rx: number; rz: number; py: number; dist: number; isBridge: boolean; localHalfW: number }> = [];
+  const segMeta: Array<{
+    p: Vec3;
+    rx: number;
+    rz: number;
+    py: number;
+    basePy: number;
+    crown: number;
+    dist: number;
+    isBridge: boolean;
+    localHalfW: number;
+  }> = [];
 
   for (let r = 0; r < ringCount; r++) {
     const i = r % pts.length;
@@ -1051,7 +1064,7 @@ function addRoadRibbon(
       }
     }
 
-    segMeta.push({ p, rx, rz, py: py + crown, dist: totalDist, isBridge: ptIsBridge, localHalfW });
+    segMeta.push({ p, rx, rz, py: py + crown, basePy: py, crown, dist: totalDist, isBridge: ptIsBridge, localHalfW });
 
     let lRoadX = p.x - rx * localHalfW;
     let lRoadZ = p.z - rz * localHalfW;
@@ -1086,9 +1099,16 @@ function addRoadRibbon(
       }
     }
 
-    leftRoadIdx.push(acc.addVertex(lRoadX, py, lRoadZ, -rx * 0.012, 0.9999, -rz * 0.012, 0.0, vCoord, rx, 0, rz));
-    centerRoadIdx.push(acc.addVertex(p.x, py + crown, p.z, 0, 1, 0, 0.5, vCoord, rx, 0, rz));
-    rightRoadIdx.push(acc.addVertex(rRoadX, py, rRoadZ, rx * 0.012, 0.9999, rz * 0.012, 1.0, vCoord, rx, 0, rz));
+    if (useWorldPlanarUv) {
+      // World-space planar UVs (x/24, z/24) + world +X tangent eliminate ALL junction UV seams & hairpin stretching!
+      leftRoadIdx.push(acc.addVertex(lRoadX, py, lRoadZ, -rx * 0.012, 0.9999, -rz * 0.012, lRoadX / 24.0, lRoadZ / 24.0, 1, 0, 0));
+      centerRoadIdx.push(acc.addVertex(p.x, py + crown, p.z, 0, 1, 0, p.x / 24.0, p.z / 24.0, 1, 0, 0));
+      rightRoadIdx.push(acc.addVertex(rRoadX, py, rRoadZ, rx * 0.012, 0.9999, rz * 0.012, rRoadX / 24.0, rRoadZ / 24.0, 1, 0, 0));
+    } else {
+      leftRoadIdx.push(acc.addVertex(lRoadX, py, lRoadZ, -rx * 0.012, 0.9999, -rz * 0.012, 0.0, vCoord, rx, 0, rz));
+      centerRoadIdx.push(acc.addVertex(p.x, py + crown, p.z, 0, 1, 0, 0.5, vCoord, rx, 0, rz));
+      rightRoadIdx.push(acc.addVertex(rRoadX, py, rRoadZ, rx * 0.012, 0.9999, rz * 0.012, 1.0, vCoord, rx, 0, rz));
+    }
 
     // Feathered alpha-tested ragged asphalt edge blending onto gravel/grass
     if (edgeAcc && !hasSidewalk) {
@@ -1301,37 +1321,78 @@ function addRoadRibbon(
     }
   }
 
-  // Separate crisp lane markings ONLY on roads wide enough for markings!
+  // Separate crisp lane markings ONLY on roads qualifying by highway class, lanes & width!
+  // Solid edge lines + dashed centerline switching automatically to SOLID centerline on tight curves (|curvature| > 0.012)!
   if (hasMarkings && markingAcc && segMeta.length >= 2) {
     const lineHalfW = 0.065;
-    const yMark = 0.022;
-    const edgeOff = halfW - 0.22;
+    const yMark = 0.006;
+    const nSeg = segMeta.length;
+    const rawCurv = new Float32Array(nSeg);
 
-    for (let i = 0; i < segMeta.length - 1; i++) {
+    for (let i = 0; i < nSeg; i++) {
+      let iPrev = i - 1;
+      let iNext = i + 1;
+      if (isLoop) {
+        const baseN = pts.length;
+        iPrev = (i - 1 + baseN) % baseN;
+        iNext = (i + 1) % baseN;
+      } else if (i === 0 || i === nSeg - 1) {
+        continue;
+      }
+      const pPrev = segMeta[iPrev].p;
+      const pCurr = segMeta[i].p;
+      const pNext = segMeta[iNext].p;
+      const v1x = pCurr.x - pPrev.x, v1z = pCurr.z - pPrev.z;
+      const v2x = pNext.x - pCurr.x, v2z = pNext.z - pCurr.z;
+      const l1 = Math.hypot(v1x, v1z);
+      const l2 = Math.hypot(v2x, v2z);
+      const ds = (l1 + l2) * 0.5;
+      if (l1 > 0.1 && l2 > 0.1 && ds > 0.2) {
+        const cosA = Math.max(-1, Math.min(1, (v1x * v2x + v1z * v2z) / (l1 * l2)));
+        rawCurv[i] = Math.acos(cosA) / ds;
+      }
+    }
+    const smoothCurv = new Float32Array(nSeg);
+    for (let i = 0; i < nSeg; i++) {
+      const cPrev = rawCurv[Math.max(0, i - 1)];
+      const cCurr = rawCurv[i];
+      const cNext = rawCurv[Math.min(nSeg - 1, i + 1)];
+      smoothCurv[i] = Math.max(cCurr, (cPrev + cCurr + cNext) / 3);
+    }
+
+    for (let i = 0; i < nSeg - 1; i++) {
       const m0 = segMeta[i];
       const m1 = segMeta[i + 1];
       if (isInJunction && isInJunction((m0.p.x + m1.p.x) * 0.5, (m0.p.z + m1.p.z) * 0.5)) continue;
 
-      // Solid edge stripes
+      const vUv0 = m0.dist / 2.5;
+      const vUv1 = m1.dist / 2.5;
+      const edgeOff0 = Math.max(0.5, m0.localHalfW - 0.22);
+      const edgeOff1 = Math.max(0.5, m1.localHalfW - 0.22);
+      const edgeY0 = m0.basePy + m0.crown * Math.max(0, 1 - edgeOff0 / Math.max(0.5, m0.localHalfW)) + yMark;
+      const edgeY1 = m1.basePy + m1.crown * Math.max(0, 1 - edgeOff1 / Math.max(0.5, m1.localHalfW)) + yMark;
+
+      // Solid edge stripes sitting cleanly +0.006 m above local crowned asphalt height
       for (const side of [-1, 1] as const) {
-        const ax = m0.p.x + m0.rx * edgeOff * side;
-        const az = m0.p.z + m0.rz * edgeOff * side;
-        const bx = m1.p.x + m1.rx * edgeOff * side;
-        const bz = m1.p.z + m1.rz * edgeOff * side;
-        const v0 = markingAcc.addVertex(ax - m0.rx * lineHalfW, m0.py + yMark - 0.02, az - m0.rz * lineHalfW, 0, 1, 0, 0, 0);
-        const v1 = markingAcc.addVertex(ax + m0.rx * lineHalfW, m0.py + yMark - 0.02, az + m0.rz * lineHalfW, 0, 1, 0, 1, 0);
-        const v2 = markingAcc.addVertex(bx + m1.rx * lineHalfW, m1.py + yMark - 0.02, bz + m1.rz * lineHalfW, 0, 1, 0, 1, 1);
-        const v3 = markingAcc.addVertex(bx - m1.rx * lineHalfW, m1.py + yMark - 0.02, bz - m1.rz * lineHalfW, 0, 1, 0, 0, 1);
-        markingAcc.addQuad(v0, v1, v2, v3);
+        const ax = m0.p.x + m0.rx * edgeOff0 * side;
+        const az = m0.p.z + m0.rz * edgeOff0 * side;
+        const bx = m1.p.x + m1.rx * edgeOff1 * side;
+        const bz = m1.p.z + m1.rz * edgeOff1 * side;
+        const v0 = markingAcc.addVertex(ax - m0.rx * lineHalfW, edgeY0, az - m0.rz * lineHalfW, 0, 1, 0, 0, vUv0);
+        const v1 = markingAcc.addVertex(ax + m0.rx * lineHalfW, edgeY0, az + m0.rz * lineHalfW, 0, 1, 0, 1, vUv0);
+        const v2 = markingAcc.addVertex(bx + m1.rx * lineHalfW, edgeY1, bz + m1.rz * lineHalfW, 0, 1, 0, 1, vUv1);
+        const v3 = markingAcc.addVertex(bx - m1.rx * lineHalfW, edgeY1, bz - m1.rz * lineHalfW, 0, 1, 0, 0, vUv1);
+        markingAcc.addUpwardQuad(v0, v1, v2, v3);
       }
 
-      // Dashed center line (3m dash / 5m gap)
-      if ((m0.dist % 8.5) < 3.6) {
-        const v0 = markingAcc.addVertex(m0.p.x - m0.rx * lineHalfW, m0.py + yMark, m0.p.z - m0.rz * lineHalfW, 0, 1, 0, 0, 0);
-        const v1 = markingAcc.addVertex(m0.p.x + m0.rx * lineHalfW, m0.py + yMark, m0.p.z + m0.rz * lineHalfW, 0, 1, 0, 1, 0);
-        const v2 = markingAcc.addVertex(m1.p.x + m1.rx * lineHalfW, m1.py + yMark, m1.p.z + m1.rz * lineHalfW, 0, 1, 0, 1, 1);
-        const v3 = markingAcc.addVertex(m1.p.x - m1.rx * lineHalfW, m1.py + yMark, m1.p.z - m1.rz * lineHalfW, 0, 1, 0, 0, 1);
-        markingAcc.addQuad(v0, v1, v2, v3);
+      // Dashed centerline on straights (3.6m dash / 4.9m gap), switching to SOLID no-overtaking line on tight curves (|curvature| > 0.012)!
+      const isTightCurve = Math.max(smoothCurv[i], smoothCurv[i + 1]) > 0.012;
+      if (isTightCurve || (m0.dist % 8.5) < 3.6) {
+        const v0 = markingAcc.addVertex(m0.p.x - m0.rx * lineHalfW, m0.py + yMark, m0.p.z - m0.rz * lineHalfW, 0, 1, 0, 0, vUv0);
+        const v1 = markingAcc.addVertex(m0.p.x + m0.rx * lineHalfW, m0.py + yMark, m0.p.z + m0.rz * lineHalfW, 0, 1, 0, 1, vUv0);
+        const v2 = markingAcc.addVertex(m1.p.x + m1.rx * lineHalfW, m1.py + yMark, m1.p.z + m1.rz * lineHalfW, 0, 1, 0, 1, vUv1);
+        const v3 = markingAcc.addVertex(m1.p.x - m1.rx * lineHalfW, m1.py + yMark, m1.p.z - m1.rz * lineHalfW, 0, 1, 0, 0, vUv1);
+        markingAcc.addUpwardQuad(v0, v1, v2, v3);
       }
     }
   }
@@ -2344,6 +2405,7 @@ function splitLongBuildingFootprint(
 interface BuildingDetailAccumulators {
   plinthAcc: MeshAccumulator;
   windowAcc: MeshAccumulator;
+  windowDarkAcc: MeshAccumulator;
   trimAcc: MeshAccumulator;
   doorAcc: MeshAccumulator;
   metalAcc: MeshAccumulator;
@@ -2478,6 +2540,18 @@ function addDetailedBuilding(
 
   const seedHash = (n: number) => (((Math.abs(parcel.parcelId * 97 + n * 31) * 2654435761) >>> 0) / 4294967296);
 
+  const windowHash = (edgeIdx: number, floorIdx: number, bayIdx: number, salt: number): number => {
+    let h =
+      Math.imul(parcel.parcelId + 17, 374761393) +
+      Math.imul(edgeIdx + 3, 668265263) +
+      Math.imul(floorIdx + 5, 1442695041) +
+      Math.imul(bayIdx + 7, 2246822519) +
+      Math.imul(salt, 1274126177);
+    h = (h ^ (h >>> 13)) >>> 0;
+    h = Math.imul(h, 1274126177) >>> 0;
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+
   // Helper: emit an outward-wound wall quad along wall (a -> b) at signed outward offset `outOff`
   const emitWallQuad = (
     acc: MeshAccumulator,
@@ -2485,17 +2559,18 @@ function addDetailedBuilding(
     s0: number, s1: number, y0: number, y1: number,
     outOff: number,
     tileW: number, tileH: number, yRef: number,
-    unitUV = false
+    unitUV = false,
+    uvRect?: [number, number, number, number]
   ) => {
     if (s1 - s0 < 0.02 || y1 - y0 < 0.02) return;
     const x0 = a.x + tx * s0 + nx * outOff;
     const z0 = a.z + tz * s0 + nz * outOff;
     const x1 = a.x + tx * s1 + nx * outOff;
     const z1 = a.z + tz * s1 + nz * outOff;
-    const u0 = unitUV ? 0 : s0 / tileW;
-    const u1 = unitUV ? 1 : s1 / tileW;
-    const vBot = unitUV ? 1 : (yRef - y0) / tileH;
-    const vTop = unitUV ? 0 : (yRef - y1) / tileH;
+    const u0 = uvRect ? uvRect[0] : unitUV ? 0 : s0 / tileW;
+    const u1 = uvRect ? uvRect[1] : unitUV ? 1 : s1 / tileW;
+    const vTop = uvRect ? uvRect[2] : unitUV ? 0 : (yRef - y1) / tileH;
+    const vBot = uvRect ? uvRect[3] : unitUV ? 1 : (yRef - y0) / tileH;
     const v0 = acc.addVertex(x0, y0, z0, nx, 0, nz, u0, vBot, tx, 0, tz);
     const v1 = acc.addVertex(x1, y0, z1, nx, 0, nz, u1, vBot, tx, 0, tz);
     const v2 = acc.addVertex(x1, y1, z1, nx, 0, nz, u1, vTop, tx, 0, tz);
@@ -2707,7 +2782,8 @@ function addDetailedBuilding(
 
       // Emit wall columns cleanly across [0..edgeLen] around each opening (ZERO overlap, ZERO Z-fighting!)
       let cursorS = 0;
-      for (const op of openings) {
+      for (let oi = 0; oi < openings.length; oi++) {
+        const op = openings[oi];
         // Solid full-height pier strip to the left of opening
         if (op.s0 > cursorS + 0.02) {
           emitWallQuad(facadeAcc, a, tx, tz, nx, nz, cursorS, op.s0, wallBot, flTop, 0, PLASTER_TILE, PLASTER_TILE, yTop);
@@ -2727,7 +2803,19 @@ function addDetailedBuilding(
           emitDoorTrim(a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, DOOR_RECESS);
         } else {
           emitRecessJambs(facadeAcc, a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, WIN_RECESS, true);
-          emitWallQuad(detail.windowAcc, a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, -WIN_RECESS, 1, 1, op.y1, true);
+          // Split windows deterministically ~45% lit (BLDG_WINDOWS) vs ~55% dark (BLDG_WINDOWS_DARK) + random 2x2 curtain/blind atlas quadrant!
+          const winAcc = windowHash(i, fl, oi, 1) < 0.45 ? detail.windowAcc : detail.windowDarkAcc;
+          const q = Math.floor(windowHash(i, fl, oi, 2) * 4) & 3;
+          const qx = q & 1;
+          const qy = (q >> 1) & 1;
+          const qPad = 0.012;
+          const uvRect: [number, number, number, number] = [
+            qx * 0.5 + qPad,
+            (qx + 1) * 0.5 - qPad,
+            qy * 0.5 + qPad,
+            (qy + 1) * 0.5 - qPad,
+          ];
+          emitWallQuad(winAcc, a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, -WIN_RECESS, 1, 1, op.y1, true, uvRect);
           emitWindowTrimAndSill(a, tx, tz, nx, nz, op.s0, op.s1, op.y0, op.y1, WIN_RECESS);
         }
         cursorS = op.s1;
@@ -2847,10 +2935,25 @@ function addDetailedBuilding(
         const uG = endSide === -1 ? minU : maxU;
         const gx = axisX * endSide, gz = axisZ * endSide;
         const awPos = toWorld(uG, midV, awY);
-        // Subtle 3D framed attic window sitting cleanly on the smooth gable
+        // Subtle 3D framed attic window sitting cleanly on the smooth gable with single 2x2 atlas quadrant & lit/dark split
         addBox(detail.trimAcc, awPos[0] + gx * 0.03, awPos[1], awPos[2] + gz * 0.03, awW * 0.5 + 0.05, awH * 0.5 + 0.05, 0.035, gx, gz, 1);
         addBox(detail.trimAcc, awPos[0] + gx * 0.05, awPos[1] - awH * 0.5 - 0.06, awPos[2] + gz * 0.05, awW * 0.5 + 0.09, 0.03, 0.06, gx, gz, 1);
-        addBox(detail.windowAcc, awPos[0] + gx * 0.055, awPos[1], awPos[2] + gz * 0.055, awW * 0.45, awH * 0.45, 0.015, gx, gz, 1);
+        const atticWinAcc = windowHash(99, actualFloors, endSide + 2, 1) < 0.45 ? detail.windowAcc : detail.windowDarkAcc;
+        const aq = Math.floor(windowHash(99, actualFloors, endSide + 2, 2) * 4) & 3;
+        const aqx = aq & 1;
+        const aqy = (aq >> 1) & 1;
+        const aPad = 0.012;
+        const au0 = aqx * 0.5 + aPad, au1 = (aqx + 1) * 0.5 - aPad;
+        const avTop = aqy * 0.5 + aPad, avBot = (aqy + 1) * 0.5 - aPad;
+        // Outward right-handed tangent T = (gz, 0, -gx) so cross(T, Up) = (gx, 0, gz) = +N!
+        const atx = gz, atz = -gx;
+        const ahw = awW * 0.45, ahh = awH * 0.45;
+        const agx = awPos[0] + gx * 0.070, agz = awPos[2] + gz * 0.070;
+        const av0 = atticWinAcc.addVertex(agx - atx * ahw, awPos[1] - ahh, agz - atz * ahw, gx, 0, gz, au0, avBot, atx, 0, atz);
+        const av1 = atticWinAcc.addVertex(agx + atx * ahw, awPos[1] - ahh, agz + atz * ahw, gx, 0, gz, au1, avBot, atx, 0, atz);
+        const av2 = atticWinAcc.addVertex(agx + atx * ahw, awPos[1] + ahh, agz + atz * ahw, gx, 0, gz, au1, avTop, atx, 0, atz);
+        const av3 = atticWinAcc.addVertex(agx - atx * ahw, awPos[1] + ahh, agz - atz * ahw, gx, 0, gz, au0, avTop, atx, 0, atz);
+        atticWinAcc.addQuad(av0, av1, av2, av3);
       }
     }
 
@@ -3111,24 +3214,100 @@ function addRoadTrafficSign(
 }
 
 /**
+ * Fast deterministic 2D value noise + 2-octave FBM for organic terrain mask edge breakup.
+ */
+function maskHash2D(xi: number, zi: number, seed: number): number {
+  let n = Math.imul(xi, 374761393) + Math.imul(zi, 668265263) + Math.imul(seed, 1442695041);
+  n = (n ^ (n >>> 13)) >>> 0;
+  n = Math.imul(n, 1274126177) >>> 0;
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+
+function maskValueNoise2D(x: number, z: number, seed: number): number {
+  const xi = Math.floor(x);
+  const zi = Math.floor(z);
+  const fx = x - xi;
+  const fz = z - zi;
+  const u = fx * fx * (3 - 2 * fx);
+  const v = fz * fz * (3 - 2 * fz);
+  const n00 = maskHash2D(xi, zi, seed);
+  const n10 = maskHash2D(xi + 1, zi, seed);
+  const n01 = maskHash2D(xi, zi + 1, seed);
+  const n11 = maskHash2D(xi + 1, zi + 1, seed);
+  return (n00 * (1 - u) + n10 * u) * (1 - v) + (n01 * (1 - u) + n11 * u) * v;
+}
+
+function maskFbm2D(x: number, z: number, seed: number): number {
+  return (
+    maskValueNoise2D(x, z, seed) * 0.65 +
+    maskValueNoise2D(x * 2.13 + 17.3, z * 2.13 - 9.1, seed + 53) * 0.35
+  );
+}
+
+/**
  * Generates an RGBA terrain multilayer blend mask (R=grass, G=forest floor, B=dry soil/farmland, A=rocky slope)
- * from OSM forests/landuses, real terrain slope, and optional HD Ortofoto bare-soil color detection!
+ * covering the full padded terrain extent [bMeters ± padMeters] with organic FBM edge breakup and
+ * a fast 2-pixel separable soft blur so forest/field/meadow/rock borders transition organically!
  */
 export function buildTerrainMultilayerMask(
   req: TrackGenerationRequest,
   osm: OsmMapData,
   elevation: ElevationProvider,
-  maskSize = 256,
-  satellite?: SatelliteTexture | null
+  maskSize = 512,
+  satellite?: SatelliteTexture | null,
+  padMeters = TERRAIN_PAD_METERS
 ): Uint8Array {
   const proj = LocalProjection.fromBounds(req.bounds);
-  const b = proj.boundsToMeters(req.bounds);
-  const forestPolys = osm.forests.map((f) => f.polygon.map((p) => proj.toLocal(p.lat, p.lon)));
-  const farmPolys = osm.landuses
-    .filter((l) => l.kind === 'farmland' || l.kind === 'industrial')
-    .map((l) => l.polygon.map((p) => proj.toLocal(p.lat, p.lon)));
+  const bRaw = proj.boundsToMeters(req.bounds);
+  const b = {
+    minX: bRaw.minX - padMeters,
+    maxX: bRaw.maxX + padMeters,
+    minZ: bRaw.minZ - padMeters,
+    maxZ: bRaw.maxZ + padMeters,
+    width: bRaw.width + padMeters * 2,
+    height: bRaw.height + padMeters * 2,
+  };
+  const satBounds = satellite?.bounds ? proj.boundsToMeters(satellite.bounds) : b;
 
-  const out = new Uint8Array(maskSize * maskSize * 4);
+  const packPolys = (polys: Vec2[][]) =>
+    polys
+      .filter((poly) => poly.length >= 3)
+      .map((poly) => {
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        for (const p of poly) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.z < minZ) minZ = p.z;
+          if (p.z > maxZ) maxZ = p.z;
+        }
+        return { poly, minX, maxX, minZ, maxZ };
+      });
+
+  const forestPolys = packPolys(osm.forests.map((f) => f.polygon.map((p) => proj.toLocal(p.lat, p.lon))));
+  const farmPolys = packPolys(
+    osm.landuses
+      .filter((l) => l.kind === 'farmland' || l.kind === 'industrial')
+      .map((l) => l.polygon.map((p) => proj.toLocal(p.lat, p.lon)))
+  );
+
+  const inAnyPoly = (
+    px: number,
+    pz: number,
+    list: Array<{ poly: Vec2[]; minX: number; maxX: number; minZ: number; maxZ: number }>
+  ): boolean => {
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (px < it.minX || px > it.maxX || pz < it.minZ || pz > it.maxZ) continue;
+      if (pointInPolygon(px, pz, it.poly)) return true;
+    }
+    return false;
+  };
+
+  const pixelCount = maskSize * maskSize;
+  const rBuf = new Float32Array(pixelCount);
+  const gBuf = new Float32Array(pixelCount);
+  const bBuf = new Float32Array(pixelCount);
+  const aBuf = new Float32Array(pixelCount);
   const exag = req.options.elevationExaggeration ?? 1.0;
 
   for (let y = 0; y < maskSize; y++) {
@@ -3147,48 +3326,48 @@ export function buildTerrainMultilayerMask(
       const hZ = elevation.sampleRelative(llZ.lat, llZ.lon, exag);
       const slope = Math.hypot(hX - h0, hZ - h0) / 8.0;
 
-      let wGrass = 0.85;
+      // Organic multi-scale FBM domain warp breaks up sharp vector OSM forest/field edges into feathery natural borders!
+      const nX = maskFbm2D(wx * 0.038, z * 0.038, 101);
+      const nZ = maskFbm2D(wx * 0.038 + 31.7, z * 0.038 - 19.3, 211);
+      const mottle = maskFbm2D(wx * 0.075 - 11.4, z * 0.075 + 23.1, 307);
+      const qx = wx + (nX - 0.5) * 20.0;
+      const qz = z + (nZ - 0.5) * 20.0;
+
+      let wGrass = 0.84 + (mottle - 0.5) * 0.08;
       let wForest = 0.05;
-      let wDry = 0.10;
+      let wDry = 0.11 - (mottle - 0.5) * 0.06;
       let wRock = 0.0;
 
-      // Check OSM forest polygons
-      for (let i = 0; i < forestPolys.length; i++) {
-        if (pointInPolygon(wx, z, forestPolys[i])) {
-          wForest = 0.82;
-          wGrass = 0.14;
-          wDry = 0.04;
-          break;
-        }
-      }
-
-      // Check OSM farmland polygons
-      if (wForest < 0.5) {
-        for (let i = 0; i < farmPolys.length; i++) {
-          if (pointInPolygon(wx, z, farmPolys[i])) {
-            wDry = 0.68;
-            wGrass = 0.30;
-            wForest = 0.02;
-            break;
-          }
-        }
+      if (inAnyPoly(qx, qz, forestPolys)) {
+        wForest = 0.80 + (mottle - 0.5) * 0.08;
+        wGrass = 0.16 - (mottle - 0.5) * 0.06;
+        wDry = 0.04;
+      } else if (inAnyPoly(qx, qz, farmPolys)) {
+        wDry = 0.66 + (mottle - 0.5) * 0.10;
+        wGrass = 0.32 - (mottle - 0.5) * 0.08;
+        wForest = 0.02;
       }
 
       // Ortofoto soil/field enhancement: bare warm-brown ploughed fields get dry soil detail instead of lush grass!
       if (satellite && wForest < 0.5) {
-        const sx = Math.min(satellite.width - 1, Math.max(0, Math.floor(u * satellite.width)));
-        const sy = Math.min(satellite.height - 1, Math.max(0, Math.floor(v * satellite.height)));
-        const si = (sy * satellite.width + sx) * 4;
-        const r = satellite.rgba[si], g = satellite.rgba[si + 1], bVal = satellite.rgba[si + 2];
-        if (r > g + 9 && g > bVal + 8 && r > 80) {
-          wDry = Math.max(wDry, 0.72);
-          wGrass = Math.min(wGrass, 0.26);
+        const su = (wx - satBounds.minX) / (satBounds.width || 1);
+        const sv = (z - satBounds.minZ) / (satBounds.height || 1);
+        if (su >= 0 && su <= 1 && sv >= 0 && sv <= 1) {
+          const sx = Math.min(satellite.width - 1, Math.max(0, Math.floor(su * satellite.width)));
+          const sy = Math.min(satellite.height - 1, Math.max(0, Math.floor(sv * satellite.height)));
+          const si = (sy * satellite.width + sx) * 4;
+          const r = satellite.rgba[si], g = satellite.rgba[si + 1], bVal = satellite.rgba[si + 2];
+          if (r > g + 9 && g > bVal + 8 && r > 80) {
+            wDry = Math.max(wDry, 0.72);
+            wGrass = Math.min(wGrass, 0.26);
+          }
         }
       }
 
-      // Steep terrain slopes get rocky cliff detail (A channel)!
-      if (slope > 0.42) {
-        const rockFactor = Math.min(0.92, (slope - 0.42) * 2.2);
+      // Steep terrain slopes get rocky cliff detail (A channel) with subtle organic noise breakup!
+      const rockThresh = 0.42 + (mottle - 0.5) * 0.08;
+      if (slope > rockThresh) {
+        const rockFactor = Math.min(0.92, (slope - rockThresh) * 2.2);
         wRock = rockFactor;
         wGrass *= 1 - rockFactor;
         wForest *= 1 - rockFactor;
@@ -3196,12 +3375,74 @@ export function buildTerrainMultilayerMask(
       }
 
       const sum = wGrass + wForest + wDry + wRock || 1;
-      const idx = (y * maskSize + x) * 4;
-      out[idx] = Math.round((wGrass / sum) * 255);
-      out[idx + 1] = Math.round((wForest / sum) * 255);
-      out[idx + 2] = Math.round((wDry / sum) * 255);
-      out[idx + 3] = Math.round((wRock / sum) * 255);
+      const pIdx = y * maskSize + x;
+      rBuf[pIdx] = wGrass / sum;
+      gBuf[pIdx] = wForest / sum;
+      bBuf[pIdx] = wDry / sum;
+      aBuf[pIdx] = wRock / sum;
     }
+  }
+
+  // Fast 2-pixel separable soft blur ([1, 4, 6, 4, 1] / 16) for feathery organic transitions!
+  const blurChannel = (src: Float32Array): Float32Array => {
+    const tmp = new Float32Array(pixelCount);
+    const dst = new Float32Array(pixelCount);
+    const last = maskSize - 1;
+    // Horizontal pass
+    for (let y = 0; y < maskSize; y++) {
+      const row = y * maskSize;
+      for (let x = 0; x < maskSize; x++) {
+        const xm2 = x > 1 ? x - 2 : 0;
+        const xm1 = x > 0 ? x - 1 : 0;
+        const xp1 = x < last ? x + 1 : last;
+        const xp2 = x + 2 <= last ? x + 2 : last;
+        tmp[row + x] =
+          (src[row + xm2] + src[row + xm1] * 4 + src[row + x] * 6 + src[row + xp1] * 4 + src[row + xp2]) * 0.0625;
+      }
+    }
+    // Vertical pass
+    for (let y = 0; y < maskSize; y++) {
+      const ym2 = (y > 1 ? y - 2 : 0) * maskSize;
+      const ym1 = (y > 0 ? y - 1 : 0) * maskSize;
+      const y0 = y * maskSize;
+      const yp1 = (y < last ? y + 1 : last) * maskSize;
+      const yp2 = (y + 2 <= last ? y + 2 : last) * maskSize;
+      for (let x = 0; x < maskSize; x++) {
+        dst[y0 + x] =
+          (tmp[ym2 + x] + tmp[ym1 + x] * 4 + tmp[y0 + x] * 6 + tmp[yp1 + x] * 4 + tmp[yp2 + x]) * 0.0625;
+      }
+    }
+    return dst;
+  };
+
+  const rBlur = blurChannel(rBuf);
+  const gBlur = blurChannel(gBuf);
+  const bBlur = blurChannel(bBuf);
+  const aBlur = blurChannel(aBuf);
+
+  const out = new Uint8Array(pixelCount * 4);
+  for (let pIdx = 0; pIdx < pixelCount; pIdx++) {
+    const vr = rBlur[pIdx];
+    const vg = gBlur[pIdx];
+    const vb = bBlur[pIdx];
+    const va = aBlur[pIdx];
+    const sum = vr + vg + vb + va || 1;
+    let r = Math.max(0, Math.min(255, Math.round((vr / sum) * 255)));
+    let g = Math.max(0, Math.min(255, Math.round((vg / sum) * 255)));
+    let bCh = Math.max(0, Math.min(255, Math.round((vb / sum) * 255)));
+    let a = Math.max(0, Math.min(255, Math.round((va / sum) * 255)));
+    const diff = 255 - (r + g + bCh + a);
+    if (diff !== 0) {
+      if (r >= g && r >= bCh && r >= a) r = Math.max(0, Math.min(255, r + diff));
+      else if (g >= bCh && g >= a) g = Math.max(0, Math.min(255, g + diff));
+      else if (bCh >= a) bCh = Math.max(0, Math.min(255, bCh + diff));
+      else a = Math.max(0, Math.min(255, a + diff));
+    }
+    const idx = pIdx * 4;
+    out[idx] = r;
+    out[idx + 1] = g;
+    out[idx + 2] = bCh;
+    out[idx + 3] = a;
   }
   return out;
 }
@@ -3231,6 +3472,8 @@ export interface BuiltTrackResult {
   junctionCount: number;
   stats: Omit<TrackStats, 'kn5SizeBytes' | 'zipSizeBytes'>;
   lampPositions: [number, number, number][];
+  /** Road/street night light coordinates strictly inside villages or within 30 m of buildings (max 80, spaced ~58-70 m). */
+  villageLightPositions: Array<{ x: number; y: number; z: number }>;
   biome: BiomeProfile;
 }
 
@@ -3245,7 +3488,9 @@ function makeKsMaterial(
     specular?: number;
     specularExp?: number;
     alphaTested?: boolean;
+    alphaRef?: number;
     blendMode?: Kn5BlendMode;
+    depthMode?: Kn5DepthMode;
   } = {}
 ): Kn5Material {
   const props: Kn5ShaderProperty[] = [
@@ -3254,7 +3499,7 @@ function makeKsMaterial(
     { name: 'ksSpecular', valueA: opts.specular ?? 0.06 },
     { name: 'ksSpecularEXP', valueA: opts.specularExp ?? 14 },
     { name: 'ksEmissive', valueA: 0, valueC: [0, 0, 0] },
-    ...(opts.alphaTested ? [{ name: 'ksAlphaRef', valueA: 0.40 }] : []),
+    ...(opts.alphaTested ? [{ name: 'ksAlphaRef', valueA: opts.alphaRef ?? 0.40 }] : []),
     ...extraProps,
   ];
   return {
@@ -3262,7 +3507,7 @@ function makeKsMaterial(
     shaderName,
     blendMode: opts.blendMode ?? Kn5BlendMode.Opaque,
     alphaTested: opts.alphaTested ?? false,
-    depthMode: Kn5DepthMode.DepthNormal,
+    depthMode: opts.depthMode ?? Kn5DepthMode.DepthNormal,
     shaderProperties: props,
     textureMappings: mappings,
   };
@@ -3284,11 +3529,21 @@ export function buildTrackGeometry(
   const exag = req.options.elevationExaggeration ?? 1.0;
   const roadScale = req.options.roadWidthScale ?? 1.0;
 
-  // Ortofoto pixel sampler (used for real roof color classification & aerial canopy affinity!)
+  // Ortofoto pixel sampler aligned to padded satellite bounds (used for real roof color classification!)
+  const satMeters = satellite?.bounds
+    ? proj.boundsToMeters(satellite.bounds)
+    : {
+        minX: bMeters.minX - TERRAIN_PAD_METERS,
+        maxX: bMeters.maxX + TERRAIN_PAD_METERS,
+        minZ: bMeters.minZ - TERRAIN_PAD_METERS,
+        maxZ: bMeters.maxZ + TERRAIN_PAD_METERS,
+        width: bMeters.width + TERRAIN_PAD_METERS * 2,
+        height: bMeters.height + TERRAIN_PAD_METERS * 2,
+      };
   const sampleOrthoRGB = (x: number, z: number): [number, number, number] | null => {
-    if (!satellite || bMeters.width <= 0 || bMeters.height <= 0) return null;
-    const u = (x - bMeters.minX) / bMeters.width;
-    const v = (z - bMeters.minZ) / bMeters.height;
+    if (!satellite || satMeters.width <= 0 || satMeters.height <= 0) return null;
+    const u = (x - satMeters.minX) / satMeters.width;
+    const v = (z - satMeters.minZ) / satMeters.height;
     if (u < 0 || u >= 1 || v < 0 || v >= 1) return null;
     const sx = Math.min(satellite.width - 1, Math.floor(u * satellite.width));
     const sy = Math.min(satellite.height - 1, Math.floor(v * satellite.height));
@@ -3324,6 +3579,7 @@ export function buildTrackGeometry(
   const facadePeachAcc = new MeshAccumulator();
   const plinthAcc = new MeshAccumulator();
   const windowAcc = new MeshAccumulator();
+  const windowDarkAcc = new MeshAccumulator();
   const trimAcc = new MeshAccumulator();
   const doorAcc = new MeshAccumulator();
   const bldgMetalAcc = new MeshAccumulator();
@@ -3334,6 +3590,7 @@ export function buildTrackGeometry(
   const buildingDetailAcc: BuildingDetailAccumulators = {
     plinthAcc,
     windowAcc,
+    windowDarkAcc,
     trimAcc,
     doorAcc,
     metalAcc: bldgMetalAcc,
@@ -3518,6 +3775,38 @@ export function buildTrackGeometry(
     hasMarkings: boolean;
     hasSidewalk: boolean;
   }
+  const MAJOR_MARKED_HIGHWAYS = new Set([
+    'motorway',
+    'trunk',
+    'primary',
+    'secondary',
+    'raceway',
+    'motorway_link',
+    'trunk_link',
+    'primary_link',
+    'secondary_link',
+  ]);
+  const RURAL_UNMARKED_HIGHWAYS = new Set([
+    'unclassified',
+    'residential',
+    'living_street',
+    'service',
+    'track',
+    'road',
+  ]);
+  const shouldRoadHaveMarkings = (road: (typeof osm.roads)[number], widthM: number, isGravelRoad: boolean): boolean => {
+    if (isGravelRoad || widthM < 5.8) return false;
+    const hw = road.highway;
+    const lanes = road.lanes ?? 0;
+    if (MAJOR_MARKED_HIGHWAYS.has(hw)) {
+      return widthM >= 6.0 || (lanes >= 2 && widthM >= 5.8);
+    }
+    if (RURAL_UNMARKED_HIGHWAYS.has(hw)) {
+      return lanes >= 2 && widthM >= Math.max(6.8, biome.markingMinWidthMeters);
+    }
+    return widthM >= Math.max(6.2, biome.markingMinWidthMeters) || (lanes >= 2 && widthM >= 6.2);
+  };
+
   const preparedRuns: PreparedOsmRun[] = [];
   for (const road of orderedRoads) {
     const localPts = road.points.map((p) => proj.toLocal(p.lat, p.lon));
@@ -3532,7 +3821,7 @@ export function buildTrackGeometry(
     const w = road.widthMeters * roadScale;
     const isGravel = road.surface === 'gravel' || road.surface === 'dirt';
     const useAged = biome.preferAgedAsphaltOnNarrow && w < 6.4;
-    const hasMarkings = !isGravel && w >= biome.markingMinWidthMeters;
+    const hasMarkings = shouldRoadHaveMarkings(road, w, isGravel);
     const prio = roadPriority(road.highway);
     const layer = road.layer ?? 0;
 
@@ -3904,7 +4193,8 @@ export function buildTrackGeometry(
           undefined,
           bridgeSupportSites,
           isInJunctionZone,
-          layer
+          layer,
+          !isGravel
         );
         totalRoadLength += len;
         roads2D.push({ points: segPts, width: w, isMainRoute: false });
@@ -3965,7 +4255,8 @@ export function buildTrackGeometry(
         undefined,
         bridgeSupportSites,
         isInJunctionZone,
-        layer
+        layer,
+        !isGravel
       );
 
       totalRoadLength += len;
@@ -4078,7 +4369,7 @@ export function buildTrackGeometry(
   //    Terrain meets EVERY asphalt edge DEAD FLUSH (-0.035 m) so roads sit naturally IN the grass (ZERO floating roads/trenches!)
   onLog?.('Vytvářím vysoce detailní 3D terén (3,5 m krok, silnice zapuštěné přímo do trávy)...');
   const targetSpacing = 3.5;
-  const padTerrain = 180;
+  const padTerrain = TERRAIN_PAD_METERS;
   const tMinX = bMeters.minX - padTerrain, tMaxX = bMeters.maxX + padTerrain;
   const tMinZ = bMeters.minZ - padTerrain, tMaxZ = bMeters.maxZ + padTerrain;
   const tWidth = tMaxX - tMinX, tHeight = tMaxZ - tMinZ;
@@ -4254,11 +4545,12 @@ export function buildTrackGeometry(
       const nLen = Math.hypot(nx, ny, nz) || 1;
       nx /= nLen; ny /= nLen; nz /= nLen;
 
+      // Map UVs cleanly across the FULL padded terrain [tMinX..tMaxX, tMinZ..tMaxZ] (zero border clamping / zero 180 m smear!)
       const u = hasSatelliteTexture
-        ? Math.max(0, Math.min(1, (x - bMeters.minX) / (bMeters.width || 1)))
+        ? (x - tMinX) / (tWidth || 1)
         : x / 22.0;
       const v = hasSatelliteTexture
-        ? Math.max(0, Math.min(1, (z - bMeters.minZ) / (bMeters.height || 1)))
+        ? (z - tMinZ) / (tHeight || 1)
         : z / 22.0;
 
       terrainAcc.addVertex(x, y, z, nx, ny, nz, u, v, 1, 0, 0);
@@ -4577,6 +4869,90 @@ export function buildTrackGeometry(
         }
         buildingFootprints.push({ pts, minX: bMinX, maxX: bMaxX, minZ: bMinZ, maxZ: bMaxZ });
         buildingCount++;
+      }
+    }
+  }
+
+  // 7b. Village-Only Night Streetlights (ONLY road/street points inside residential village polygons OR within 30 m of a placed building!)
+  //     Spaced ~58-70 m apart, max 80 lights — zero ghostly floating spotlights in empty dark forests!
+  const villageLightPositions: Array<{ x: number; y: number; z: number }> = [];
+  {
+    const MIN_LIGHT_SPACING = 58.0;
+    const MAX_VILLAGE_LIGHTS = 80;
+    const BLDG_RADIUS = 30.0;
+
+    const isInsideVillageOrNearBuilding = (x: number, z: number): boolean => {
+      for (let i = 0; i < residentialPolysPre.length; i++) {
+        if (pointInPolygon(x, z, residentialPolysPre[i])) return true;
+      }
+      for (let i = 0; i < buildingFootprints.length; i++) {
+        const bf = buildingFootprints[i];
+        if (
+          x < bf.minX - BLDG_RADIUS ||
+          x > bf.maxX + BLDG_RADIUS ||
+          z < bf.minZ - BLDG_RADIUS ||
+          z > bf.maxZ + BLDG_RADIUS
+        ) {
+          continue;
+        }
+        if (pointInPolygon(x, z, bf.pts)) return true;
+        const n = bf.pts.length;
+        for (let e = 0; e < n; e++) {
+          const p0 = bf.pts[e];
+          const p1 = bf.pts[(e + 1) % n];
+          if (pointToSegDist2D(x, z, p0.x, p0.z, p1.x, p1.z).dist <= BLDG_RADIUS) return true;
+        }
+      }
+      return false;
+    };
+
+    const sortedRoadsForLights = [...roads3D].sort((a, b) => {
+      if (a.isMainRoute !== b.isMainRoute) return a.isMainRoute ? -1 : 1;
+      return b.width - a.width;
+    });
+
+    for (const rd of sortedRoadsForLights) {
+      if (villageLightPositions.length >= MAX_VILLAGE_LIGHTS) break;
+      const pts = rd.points;
+      if (pts.length < 2) continue;
+      const hw = rd.width * 0.5;
+      let distSinceTry = MIN_LIGHT_SPACING;
+      for (let i = 1; i < pts.length; i++) {
+        if (villageLightPositions.length >= MAX_VILLAGE_LIGHTS) break;
+        const a = pts[i - 1];
+        const b = pts[i];
+        const segD = Math.hypot(b.x - a.x, b.z - a.z);
+        distSinceTry += segD;
+        if (distSinceTry < 14.0 || rd.isBridgeFlags[i]) continue;
+        if (!isInsideVillageOrNearBuilding(b.x, b.z)) continue;
+
+        const fx = (b.x - a.x) / (segD || 1);
+        const fz = (b.z - a.z) / (segD || 1);
+        const rx = -fz;
+        const rz = fx;
+        const side = villageLightPositions.length % 2 === 0 ? 1 : -1;
+        const lx = b.x + rx * (hw + 1.2) * side;
+        const ly = b.y + 6.5;
+        const lz = b.z + rz * (hw + 1.2) * side;
+
+        let tooClose = false;
+        for (let k = 0; k < villageLightPositions.length; k++) {
+          const ex = villageLightPositions[k];
+          const dx = lx - ex.x;
+          const dz = lz - ex.z;
+          if (dx * dx + dz * dz < MIN_LIGHT_SPACING * MIN_LIGHT_SPACING) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) continue;
+
+        villageLightPositions.push({
+          x: Math.round(lx * 100) / 100,
+          y: Math.round(ly * 100) / 100,
+          z: Math.round(lz * 100) / 100,
+        });
+        distSinceTry = 0;
       }
     }
   }
@@ -5288,53 +5664,58 @@ export function buildTrackGeometry(
     addDummy('AC_TIME_1_R', [t1x + rx * 12, spawnAnchor.pos.y + 0.5, t1z + rz * 12], spawnAnchor.forward);
   }
 
-  // 10. WORLDLAPS-EXACT KN5 MATERIALS (ksMultilayer_fresnel_nm with txDetailNM[21], ksTree, ksPerPixelAT!)
+  // 10. WORLDLAPS-EXACT KN5 MATERIALS (ksMultilayer_fresnel_nm with txDetailNM[21] + valid detailNMMult.valueB!)
   const kn5Textures: Kn5Texture[] = [];
   for (const [name, data] of texturesMap.entries()) {
     kn5Textures.push({ name, active: true, data });
   }
 
-  const terrainTileMult = hasSatelliteTexture ? Math.max(40, Math.round(bMeters.width / 4.5)) : 8;
+  const asphaltDetailR = 'asphalt_grain.dds';
+  const asphaltDetailG = texturesMap.has('asphalt_grain_coarse.dds') ? 'asphalt_grain_coarse.dds' : asphaltDetailR;
+  const asphaltDetailB = texturesMap.has('asphalt_grain_dark.dds') ? 'asphalt_grain_dark.dds' : asphaltDetailR;
+  const asphaltDetailA = texturesMap.has('asphalt_grain_dust.dds') ? 'asphalt_grain_dust.dds' : asphaltDetailR;
+
+  const terrainTileMult = hasSatelliteTexture ? Math.max(40, Math.round(tWidth / 4.5)) : 8;
 
   const materials: Kn5Material[] = [
-    /* 0: Clean Asphalt (ksMultilayer_fresnel_nm, exact WorldLaps slots!) */
+    /* 0: Clean Asphalt (ksMultilayer_fresnel_nm, 4 distinct detail channels + world-space planar UVs + real detailNMMult.valueB!) */
     makeKsMaterial(
       'asphalt',
       'ksMultilayer_fresnel_nm',
       [
         { name: 'txDiffuse', slot: 0, texture: 'asphalt_base.dds' },
         { name: 'txMask', slot: 1, texture: 'asphalt_mask.dds' },
-        { name: 'txDetailR', slot: 2, texture: 'asphalt_grain.dds' },
-        { name: 'txDetailG', slot: 3, texture: 'asphalt_grain.dds' },
-        { name: 'txDetailB', slot: 4, texture: 'asphalt_grain.dds' },
-        { name: 'txDetailA', slot: 5, texture: 'asphalt_grain.dds' },
+        { name: 'txDetailR', slot: 2, texture: asphaltDetailR },
+        { name: 'txDetailG', slot: 3, texture: asphaltDetailG },
+        { name: 'txDetailB', slot: 4, texture: asphaltDetailB },
+        { name: 'txDetailA', slot: 5, texture: asphaltDetailA },
         { name: 'txDetailNM', slot: 21, texture: 'asphalt_nm.dds' },
       ],
       [
-        { name: 'multR', valueA: 14.0 },
-        { name: 'multG', valueA: 14.0 },
-        { name: 'multB', valueA: 14.0 },
-        { name: 'multA', valueA: 14.0 },
+        { name: 'multR', valueA: 16.0 },
+        { name: 'multG', valueA: 16.0 },
+        { name: 'multB', valueA: 16.0 },
+        { name: 'multA', valueA: 16.0 },
         { name: 'magicMult', valueA: 1.15 },
         { name: 'fresnelC', valueA: 0.0 },
         { name: 'fresnelEXP', valueA: 5.0 },
-        { name: 'fresnelMaxLevel', valueA: 0.42 },
+        { name: 'fresnelMaxLevel', valueA: 0.44 },
         { name: 'tarmacSpecularMultiplier', valueA: 0.80 },
-        { name: 'detailNMMult', valueA: 0.0 },
+        { name: 'detailNMMult', valueA: 0.0, valueB: [18, 18] },
       ],
       { ambient: 0.26, diffuse: 0.26, specular: 0.0, specularExp: 8 }
     ),
-    /* 1: Aged Rural Asphalt (narrow village/rally stages, NO fake stripes!) */
+    /* 1: Aged Rural Asphalt (narrow village/rally stages, 4 distinct detail channels + real detailNMMult.valueB!) */
     makeKsMaterial(
       'asphalt_aged',
       'ksMultilayer_fresnel_nm',
       [
         { name: 'txDiffuse', slot: 0, texture: 'asphalt_aged.dds' },
         { name: 'txMask', slot: 1, texture: 'asphalt_mask.dds' },
-        { name: 'txDetailR', slot: 2, texture: 'asphalt_grain.dds' },
-        { name: 'txDetailG', slot: 3, texture: 'asphalt_grain.dds' },
-        { name: 'txDetailB', slot: 4, texture: 'asphalt_grain.dds' },
-        { name: 'txDetailA', slot: 5, texture: 'asphalt_grain.dds' },
+        { name: 'txDetailR', slot: 2, texture: asphaltDetailR },
+        { name: 'txDetailG', slot: 3, texture: asphaltDetailG },
+        { name: 'txDetailB', slot: 4, texture: asphaltDetailB },
+        { name: 'txDetailA', slot: 5, texture: asphaltDetailA },
         { name: 'txDetailNM', slot: 21, texture: 'asphalt_aged_nm.dds' },
       ],
       [
@@ -5347,17 +5728,29 @@ export function buildTrackGeometry(
         { name: 'fresnelEXP', valueA: 5.0 },
         { name: 'fresnelMaxLevel', valueA: 0.36 },
         { name: 'tarmacSpecularMultiplier', valueA: 0.80 },
-        { name: 'detailNMMult', valueA: 0.0 },
+        { name: 'detailNMMult', valueA: 0.0, valueB: [22, 22] },
       ],
       { ambient: 0.27, diffuse: 0.27, specular: 0.0, specularExp: 8 }
     ),
-    /* 2: Feathered Alpha-Tested Asphalt Edge */
-    makeKsMaterial('asphalt_edge', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'asphalt_edge.dds' }], [], {
-      ambient: 0.26, diffuse: 0.26, specular: 0.02, specularExp: 8, alphaTested: true,
-    }),
-    /* 3: Road Markings (separate mesh!) */
+    /* 2: Feathered Normal-Mapped Alpha-Tested Asphalt Edge */
+    makeKsMaterial(
+      'asphalt_edge',
+      'ksPerPixelAT_NM',
+      [
+        { name: 'txDiffuse', slot: 0, texture: 'asphalt_edge.dds' },
+        { name: 'txNormal', slot: 1, texture: 'asphalt_aged_nm.dds' },
+      ],
+      [],
+      { ambient: 0.26, diffuse: 0.26, specular: 0.02, specularExp: 8, alphaTested: true, alphaRef: 0.45 }
+    ),
+    /* 3: Road Markings (weathered alpha-blended paint lines over tarmac!) */
     makeKsMaterial('markings', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'marking.dds' }], [], {
-      ambient: 0.56, diffuse: 0.56, specular: 0.06, specularExp: 12,
+      ambient: 0.52,
+      diffuse: 0.54,
+      specular: 0.06,
+      specularExp: 12,
+      blendMode: Kn5BlendMode.AlphaBlend,
+      depthMode: Kn5DepthMode.DepthNoWrite,
     }),
     /* 4: Gravel / Shoulder */
     makeKsMaterial(
@@ -5381,7 +5774,7 @@ export function buildTrackGeometry(
       [],
       { ambient: 0.28, diffuse: 0.28, specular: 0.06, specularExp: 14 }
     ),
-    /* 6: Multilayer Terrain (ČÚZK Ortofoto/Esri + Landuse/Slope RGBA Mask + 4 CC0 Photo Details + txDetailNM[21]!) */
+    /* 6: Multilayer Terrain (ČÚZK Ortofoto/Esri + 512×512 Soft-Edge RGBA Mask + 4 CC0 Photo Details + real detailNMMult.valueB!) */
     makeKsMaterial(
       'terrain_main',
       'ksMultilayer_fresnel_nm',
@@ -5403,17 +5796,17 @@ export function buildTrackGeometry(
         { name: 'fresnelC', valueA: 0.0 },
         { name: 'fresnelEXP', valueA: 4.0 },
         { name: 'fresnelMaxLevel', valueA: 0.0 },
-        { name: 'detailNMMult', valueA: 0.0 },
+        { name: 'detailNMMult', valueA: 0.0, valueB: [terrainTileMult, terrainTileMult] },
       ],
       { ambient: 0.46, diffuse: 0.25, specular: 0.0, specularExp: 5 }
     ),
-    /* 7..12: Building Plinth (sokl), Window Glass, Trim/Frames/Sills & Clean Pastel Facades 0..2 */
-    makeKsMaterial('bldg_plinth', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_plinth_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bldg_plinth_nm.dds' }], [], { ambient: 0.28, diffuse: 0.30, specular: 0.03, specularExp: 8 }),
+    /* 7..12: Building Plinth (sokl), Window Glass, Trim/Frames/Sills & WorldLaps-Calibrated Pastel Facades 0..2 */
+    makeKsMaterial('bldg_plinth', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_plinth_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bldg_plinth_nm.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('bldg_window_glass', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_window_glass.dds' }], [], { ambient: 0.34, diffuse: 0.28, specular: 0.72, specularExp: 72 }),
-    makeKsMaterial('bldg_trim', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_trim_diff.dds' }], [], { ambient: 0.34, diffuse: 0.36, specular: 0.12, specularExp: 18 }),
-    makeKsMaterial('facade_0', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_warm_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
-    makeKsMaterial('facade_1', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_modern_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.31, diffuse: 0.35, specular: 0.03, specularExp: 8 }),
-    makeKsMaterial('facade_2', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.26, diffuse: 0.30, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('bldg_trim', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_trim_diff.dds' }], [], { ambient: 0.24, diffuse: 0.28, specular: 0.12, specularExp: 18 }),
+    makeKsMaterial('facade_0', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_warm_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_1', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_modern_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_2', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
     /* 13..14: CC0 Normal-Mapped Clay & Slate Roofs */
     makeKsMaterial('roof_tile', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'roof_tile_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'roof_tile_nm.dds' }], [], { ambient: 0.48, diffuse: 0.48, specular: 0.06, specularExp: 12 }),
     makeKsMaterial('roof_slate', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'roof_slate_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'roof_slate_nm.dds' }], [], { ambient: 0.45, diffuse: 0.45, specular: 0.08, specularExp: 16 }),
@@ -5434,21 +5827,22 @@ export function buildTrackGeometry(
     makeKsMaterial('barrier', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'barrier_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.12, specularExp: 22 }),
     makeKsMaterial('gantry', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'gantry_diff.dds' }], [], { ambient: 0.46, diffuse: 0.52, specular: 0.18, specularExp: 32 }),
     makeKsMaterial('horizon', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'horizon.dds' }], [], { ambient: 0.44, diffuse: 0.22, specular: 0.0, specularExp: 4, alphaTested: true }),
-    /* 28..36: Timber Doors, Zinc Gutters/Metal, Pastel Ochre/Sage/Peach Facades, Bridge Concrete, Water, Bush, Chimneys */
+    /* 28..36: Timber Doors, Zinc Gutters/Metal, WorldLaps-Calibrated Ochre/Sage/Peach Facades, Bridge Concrete, Water, Bush, Chimneys */
     makeKsMaterial('bldg_door', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_door_diff.dds' }], [], { ambient: 0.28, diffuse: 0.32, specular: 0.10, specularExp: 18 }),
     makeKsMaterial('bldg_metal', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_metal_diff.dds' }], [], { ambient: 0.32, diffuse: 0.34, specular: 0.38, specularExp: 36 }),
-    makeKsMaterial('facade_3', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_ochre_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
-    makeKsMaterial('facade_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_3', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_ochre_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('facade_4', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_sage_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('bridge_concrete', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'bridge_concrete_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'bridge_concrete_nm.dds' }], [], { ambient: 0.34, diffuse: 0.36, specular: 0.05, specularExp: 10 }),
     makeKsMaterial('water', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'water_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'water_nm.dds' }], [], { ambient: 0.24, diffuse: 0.22, specular: 0.24, specularExp: 42 }),
     makeKsMaterial('nt_leaves_bush', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_bush.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }),
-    makeKsMaterial('facade_5', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_peach_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.30, diffuse: 0.34, specular: 0.03, specularExp: 8 }),
-    makeKsMaterial('bldg_chimney', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.28, diffuse: 0.32, specular: 0.04, specularExp: 10 }),
-    /* 37..40: Silver Birch Bark, Darker Broadleaf Shade, Czech Village Signs & European Traffic Signs */
+    makeKsMaterial('facade_5', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_peach_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'plaster_clean_nm.dds' }], [], { ambient: 0.21, diffuse: 0.25, specular: 0.03, specularExp: 8 }),
+    makeKsMaterial('bldg_chimney', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'facade_brick_diff.dds' }, { name: 'txNormal', slot: 1, texture: 'facade_brick_nm.dds' }], [], { ambient: 0.26, diffuse: 0.30, specular: 0.04, specularExp: 10 }),
+    /* 37..41: Silver Birch Bark, Darker Broadleaf Shade, Czech Village Signs, European Traffic Signs, Dark Unlit Window Glass */
     makeKsMaterial('nt_bark_birch', 'ksPerPixelNM', [{ name: 'txDiffuse', slot: 0, texture: 'nt_bark_birch.dds' }, { name: 'txNormal', slot: 1, texture: 'nt_bark_nm.dds' }], [], { ambient: 0.30, diffuse: 0.32, specular: 0.03, specularExp: 8 }),
     makeKsMaterial('nt_leaves_decid_dark', 'ksTree', [{ name: 'txDiffuse', slot: 0, texture: 'nt_leaves_decid_dark.dds' }], [], { ambient: 0.34, diffuse: 0.16, specular: 0.0, specularExp: 20, alphaTested: true }),
     makeKsMaterial('village_sign', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'village_signs.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.16, specularExp: 24 }),
     makeKsMaterial('road_sign', 'ksPerPixelAT', [{ name: 'txDiffuse', slot: 0, texture: 'road_signs.dds' }], [], { ambient: 0.42, diffuse: 0.44, specular: 0.18, specularExp: 26, alphaTested: true }),
+    makeKsMaterial('bldg_window_glass_dark', 'ksPerPixel', [{ name: 'txDiffuse', slot: 0, texture: 'bldg_window_glass.dds' }], [], { ambient: 0.24, diffuse: 0.20, specular: 0.72, specularExp: 72 }),
   ];
 
   // 11. Assemble KN5 Scene Nodes
@@ -5457,10 +5851,10 @@ export function buildTrackGeometry(
     ...roadCleanAcc.toKn5Nodes('1ROAD_NET', 0, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
     ...roadAgedAcc.toKn5Nodes('1ROAD_AGED', 1, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
     ...asphaltEdgeAcc.toKn5Nodes('ROAD_EDGE_DECAL', 2, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...markingAcc.toKn5Nodes('ROAD_MARKINGS', 3, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...markingAcc.toKn5Nodes('ROAD_MARKINGS', 3, { castShadows: false, isVisible: true, isTransparent: true, isRenderable: true }),
     ...gravelAcc.toKn5Nodes('1GRAVEL_SHOULDER', 4, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
     ...kerbAcc.toKn5Nodes('1KERB_NET', 5, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
-    ...terrainAcc.toKn5Nodes('1GRASS_TERRAIN', 6, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...terrainAcc.toKn5Nodes('1GRASS_TERRAIN', 6, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...waterAcc.toKn5Nodes('WATER_SURFACE', 33, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
     ...bridgeDeckAcc.toKn5Nodes('BRIDGE_DECK', 32, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...bridgeParapetAcc.toKn5Nodes('1WALL_BRIDGE', 32, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
@@ -5472,6 +5866,7 @@ export function buildTrackGeometry(
     ...facadeSageAcc.toKn5Nodes('1WALL_FACADE_4', 31, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...facadePeachAcc.toKn5Nodes('1WALL_FACADE_5', 35, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true }),
     ...windowAcc.toKn5Nodes('BLDG_WINDOWS', 8, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
+    ...windowDarkAcc.toKn5Nodes('BLDG_WINDOWS_DARK', 41, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true }),
     ...trimAcc.toKn5Nodes('BLDG_TRIM', 9, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
     ...doorAcc.toKn5Nodes('BLDG_DOORS', 28, { castShadows: false, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 420 }),
     ...bldgMetalAcc.toKn5Nodes('BLDG_METAL', 29, { castShadows: true, isVisible: true, isTransparent: false, isRenderable: true, lodOut: 380 }),
@@ -5526,7 +5921,7 @@ export function buildTrackGeometry(
   pushChunk(roadAgedAcc.toPreviewChunk('RoadsAged', 'road_aged', '#ffffff', 'road_aged'));
   pushChunk(routeAcc.toPreviewChunk('MainRoute', 'route', '#ffffff', mainRouteUseAged ? 'road_aged' : 'road'));
   pushChunk(asphaltEdgeAcc.toPreviewChunk('AsphaltEdge', 'asphalt_edge', '#ffffff', 'asphalt_edge', true, false));
-  pushChunk(markingAcc.toPreviewChunk('Markings', 'markings', '#ffffff', 'markings'));
+  pushChunk(markingAcc.toPreviewChunk('Markings', 'markings', '#ffffff', 'markings', true, false));
   pushChunk(kerbAcc.toPreviewChunk('Sidewalks', 'kerb', '#ffffff', 'kerb'));
   pushChunk(plinthAcc.toPreviewChunk('BldgPlinth', 'building_plinth', '#ffffff', 'building_plinth'));
   pushChunk(facadeWarmAcc.toPreviewChunk('BldgWarm', 'building_warm', '#ffffff', 'building_warm'));
@@ -5536,6 +5931,7 @@ export function buildTrackGeometry(
   pushChunk(facadeSageAcc.toPreviewChunk('BldgSage', 'building_sage', '#ffffff', 'building_sage'));
   pushChunk(facadePeachAcc.toPreviewChunk('BldgPeach', 'building_peach', '#ffffff', 'building_peach'));
   pushChunk(windowAcc.toPreviewChunk('BldgWindows', 'building_window', '#ffffff', 'building_window'));
+  pushChunk(windowDarkAcc.toPreviewChunk('BldgWindowsDark', 'building_window', '#ffffff', 'building_window'));
   pushChunk(trimAcc.toPreviewChunk('BldgTrim', 'building_trim', '#ffffff', 'building_trim'));
   pushChunk(doorAcc.toPreviewChunk('BldgDoors', 'building_door', '#ffffff', 'building_door'));
   pushChunk(bldgMetalAcc.toPreviewChunk('BldgMetal', 'building_metal', '#ffffff', 'building_metal'));
@@ -5601,6 +5997,7 @@ export function buildTrackGeometry(
     buildingFootprints,
     junctionCount: junctions.length,
     lampPositions,
+    villageLightPositions,
     biome,
     stats: {
       areaKm2: Math.round(((bMeters.width * bMeters.height) / 1_000_000) * 1000) / 1000,
